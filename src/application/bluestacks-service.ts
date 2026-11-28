@@ -281,4 +281,14 @@ export class BluestacksService {
     runDirectPostsForSheet(this.ctx, input);
   runDirectPosterForSheet = (input: Parameters<typeof runDirectPosterForSheet>[1]) =>
     runDirectPosterForSheet(this.ctx, input);
+  listEvidence = () =>
+    this.ctx.extra?.evidenceStore
+      ? this.ctx.extra.evidenceStore.list()
+      : Promise.resolve({ items: [], total: 0 });
+  readEvidenceImage = (fileName: string) =>
+    this.ctx.extra?.evidenceStore
+      ? this.ctx.extra.evidenceStore.readImage(fileName)
+      : Promise.resolve(null);
+  clearEvidence = () =>
+    this.ctx.extra?.evidenceStore ? this.ctx.extra.evidenceStore.clear() : Promise.resolve(0);
 }

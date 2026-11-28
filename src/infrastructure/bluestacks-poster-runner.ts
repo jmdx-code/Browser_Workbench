@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type { BluestacksPosterRunnerPort } from '../application/bluestacks/bs-types.js';
-import { resolveEffectiveBsAccountId, type BluestacksInstance } from '../shared/bluestacks.js';
+import {
+  isFacebookShareUrl,
+  resolveEffectiveBsAccountId,
+  type BluestacksInstance,
+} from '../shared/bluestacks.js';
 import type { BumperTarget } from '../shared/group-bumper.js';
 import {
   canPosterMaterialUseColorBackground,
@@ -9,10 +13,9 @@ import {
   type PosterLog,
   type PosterMaterial,
 } from '../shared/group-poster.js';
+import { switchGroupSortToNewest } from './bluestacks-bumper-runner.js';
 import {
-  GALLERY_NEXT_RE,
   createScreenOps,
-  extractGalleryGridTiles,
   filterClickableNodes,
   type BluestacksDeviceManager,
   type ScreenOps,
@@ -25,7 +28,6 @@ import {
   findTextInputNode,
   flattenLiteNodes,
   getRegionSignature,
-  isGalleryCameraTile,
   isLikeButtonBlue,
   isSolidBlueButton,
   makeCanonicalRect,
@@ -41,7 +43,6 @@ const PENDING_APPROVAL_RE =
 const POST_CONFIRM_TOAST_RE =
   /已发布|已發佈|已分享|分享成功|发布成功|發佈成功|posted|shared|yourpostisnowlive|postpublished|မျှဝေပြီး|တင်ပြီး|เผยแพร่แล้ว|แชร์แล้ว|đãđăng|đãchiasẻ/i;
 const RECENT_POST_RE = /刚刚|剛剛|justnow|1分钟前|1m\b|ယခုလေးတင်|vừaxong|เมื่อสักครู่/i;
-const CAMERA_TILE_RE = /相机|相機|camera|拍照|录像|錄影|ကင်မရာ|máyảnh|กล้อง/i;
 const URL_IN_NODE_RE = /https?:\/\/(?:www\.|m\.|mbasic\.)?facebook\.com\/[^\s"'<>]+/i;
 export interface BluestacksPosterLogSink {
   recordPost(input: PosterLog): Promise<boolean> | boolean;
@@ -170,68 +171,9 @@ export class BluestacksGroupPosterRunner {
   private async attachNewestGalleryMedia(
     ops: ScreenOps,
     mediaKind: PosterMaterial['mediaKind'],
-    signal: AbortSignal,
+    _signal: AbortSignal,
   ): Promise<boolean> {
-    let gridTiles: LiteXmlNode[] = [];
-    let pickerPng: Buffer | null = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (attempt > 0) await ops.wait(900);
-      const { xml: pickerXml, png } = await ops.capture();
-      pickerPng = png;
-      gridTiles = extractGalleryGridTiles(pickerXml);
-      if (gridTiles.length > 0) break;
-    }
-    if (gridTiles.length === 0 || !pickerPng) return ops.attachMedia(true);
-    let firstNonCamera: LiteXmlNode | null = null;
-    let videoTile: LiteXmlNode | null = null;
-    for (let i = 0; i < Math.min(8, gridTiles.length); i++) {
-      const tile = gridTiles[i];
-      if (!tile) continue;
-      const tileTxt = await ops.ocr(pickerPng, tile.bounds).catch(() => '');
-      const nodeText = `${tile.text} ${tile.contentDesc}`.replace(/\s+/g, '');
-      if (CAMERA_TILE_RE.test(tileTxt) || CAMERA_TILE_RE.test(nodeText)) continue;
-      if (i === 0 && (await isGalleryCameraTile(pickerPng, tile.bounds))) continue;
-      firstNonCamera ??= tile;
-      if (mediaKind === 'video' && /\d+:\d{2}/.test(tileTxt + nodeText)) {
-        videoTile = tile;
-        break;
-      }
-      if (mediaKind !== 'video') break;
-    }
-    const chosenTile = videoTile ?? firstNonCamera;
-    if (!chosenTile) return ops.attachMedia(true);
-    await ops.tap(chosenTile.bounds.cx, chosenTile.bounds.cy, 1600);
-    const { xml: galXml, png: galPng } = await ops.capture();
-    if (findTextInputNode(galXml) !== null) return true;
-    const nextBtns = filterClickableNodes(
-      galXml,
-      (n) =>
-        (n.bounds.x1 >= 560 && n.bounds.y1 <= 200 && n.bounds.h >= 34 && n.bounds.h <= 125) ||
-        (n.bounds.y1 >= 1340 &&
-          n.bounds.y2 <= 1600 &&
-          (n.bounds.x1 >= 540 || n.bounds.w >= 260) &&
-          n.bounds.h >= 38 &&
-          n.bounds.h <= 135),
-      (a, b) => b.bounds.y1 - a.bounds.y1 || b.bounds.x2 - a.bounds.x2,
-    );
-    let nextBtn =
-      nextBtns.find((n) => /multipicker_next/i.test(n.resourceId)) ??
-      (await matchNodeXmlOrOcr(ops, galPng, nextBtns, GALLERY_NEXT_RE));
-    if (!nextBtn) {
-      for (const cand of nextBtns) {
-        if (await isSolidBlueButton(galPng, cand.bounds)) {
-          nextBtn = cand;
-          break;
-        }
-      }
-    }
-    if (nextBtn) {
-      await ops.tap(nextBtn.bounds.cx, nextBtn.bounds.cy, 2200);
-      if (findTextInputNode(await ops.xml()) !== null) return true;
-      await ops.wait(900);
-      return findTextInputNode(await ops.xml()) !== null || !signal.aborted;
-    }
-    return await ops.attachMedia(true);
+    return ops.attachMedia(true, mediaKind === 'video' ? 'video' : 'image');
   }
   private async extractPostUrlFromScreen(
     xml: LiteXmlNode | null,
@@ -242,7 +184,9 @@ export class BluestacksGroupPosterRunner {
     if (!xml) return null;
     const mode = targetInfo.isTimeline ? 'page' : 'group',
       tryResolve = (raw: string) =>
-        resolveSharePostUrl(raw, targetInfo.groupId, mode).catch(() => null);
+        isFacebookShareUrl(raw)
+          ? resolveSharePostUrl(raw, targetInfo.groupId, mode).catch(() => null)
+          : Promise.resolve(null);
     for (const n of flattenLiteNodes(xml)) {
       const m = URL_IN_NODE_RE.exec(`${n.text} ${n.contentDesc}`);
       if (m?.[0]) {
@@ -274,10 +218,12 @@ export class BluestacksGroupPosterRunner {
     note?: string;
   }> {
     const pushedRemote: string[] = [];
-    const abortComposer = async (note: string) => (
-      await ops.dismissDiscard(),
-      { submitted: false as const, note }
-    );
+    let lastCaptured: { xml?: LiteXmlNode | null; png?: Buffer; ocrText?: string } = {};
+    const abortComposer = async (note: string, stage = 'poster-abort') => {
+      await ops.captureFailureEvidence?.(stage, note, lastCaptured);
+      await ops.dismissDiscard();
+      return { submitted: false as const, note };
+    };
     try {
       const expectsMedia = material.mediaSource.trim().length > 0,
         candidateMediaPath =
@@ -295,8 +241,12 @@ export class BluestacksGroupPosterRunner {
         );
       }
       let { xml: compXml, png: compPng } = await ops.capture();
+      lastCaptured = { xml: compXml, png: compPng };
       const inputNode = findTextInputNode(compXml);
-      if (!inputNode) return { submitted: false, note: '未检测到发帖输入框' };
+      if (!inputNode) {
+        await ops.captureFailureEvidence?.('poster-no-input', '未检测到发帖输入框', lastCaptured);
+        return { submitted: false, note: '未检测到发帖输入框' };
+      }
       if (
         !hasLocalMedia &&
         canPosterMaterialUseColorBackground({
@@ -368,8 +318,9 @@ export class BluestacksGroupPosterRunner {
           return await abortComposer('未能从模拟器相册附加图片/视频，已取消发布防发空帖');
       }
       ({ xml: compXml, png: compPng } = await ops.capture());
+      lastCaptured = { xml: compXml, png: compPng };
       if (findTextInputNode(compXml) === null)
-        return await abortComposer('未回到发帖编辑框，已取消发布');
+        return await abortComposer('未回到发帖编辑框，已取消发布', 'poster-composer-lost');
       const postBtns = filterClickableNodes(
         compXml,
         ({ bounds: b }) =>
@@ -396,7 +347,7 @@ export class BluestacksGroupPosterRunner {
         submitBtn.bounds.y1 <= 155 && submitBtn.bounds.w > 180
           ? Math.min(868, Math.max(submitBtn.bounds.cx, submitBtn.bounds.x2 - 52))
           : submitBtn.bounds.cx;
-      await ops.tap(submitTapX, submitBtn.bounds.cy, hasLocalMedia ? 4500 : 3200);
+      await ops.tap(submitTapX, submitBtn.bounds.cy, 1100);
       const captionNorm = material.caption.replace(/\s+/g, '').slice(0, 14);
       const ok = (note?: string, pending = false, postId?: string, postUrl?: string) => ({
         submitted: true,
@@ -424,23 +375,35 @@ export class BluestacksGroupPosterRunner {
       const verifyDeadline =
         Date.now() +
         (hasLocalMedia && material.mediaKind === 'video'
-          ? 30_000
+          ? 45_000
           : hasLocalMedia
-            ? 22_000
-            : 10_000);
+            ? 24_000
+            : 12_000);
       let sawNullXml = false,
         sawInputPresent = false,
-        didScrollTimeline = false;
+        didScrollTimeline = false,
+        didSwitchGroupSort = false,
+        didRefreshGroupVideo = false,
+        didCheckOwnTimeline = false;
       for (;;) {
         ops.guard();
         const { xml: afterXml, png: afterPng } = await ops.capture(),
           postAbnormal = await ops.abnormal(afterXml, afterPng);
-        if (postAbnormal) throw new Error(`账号异常 (${postAbnormal})，已中止发帖`);
+        lastCaptured = { xml: afterXml, png: afterPng };
+        if (postAbnormal) {
+          await ops.captureFailureEvidence?.(
+            'poster-abnormal',
+            `账号异常: ${postAbnormal}`,
+            lastCaptured,
+          );
+          throw new Error(`账号异常 (${postAbnormal})，已中止发帖`);
+        }
         const afterCompact = (
           await ops.ocr(afterPng, makeCanonicalRect(0, 120, 900, 1480))
         ).replace(/\s+/g, '');
+        lastCaptured.ocrText = afterCompact;
         if (POST_ERROR_OCR_RE.test(afterCompact))
-          return await abortComposer('该小组发帖受限或发布失败');
+          return await abortComposer('该小组发帖受限或发布失败', 'poster-error-ocr');
         if (PENDING_APPROVAL_RE.test(afterCompact)) return ok('已提交（等待小组管理员审核）', true);
         sawNullXml ||= afterXml === null;
         sawInputPresent = afterXml !== null && findTextInputNode(afterXml) !== null;
@@ -466,6 +429,35 @@ export class BluestacksGroupPosterRunner {
           await ops.swipe(450, 980, 450, 440, 420, 1400);
           continue;
         }
+        if (
+          !targetInfo.isTimeline &&
+          onFeedScreen &&
+          !hasToast &&
+          !hasFeedReadback &&
+          !didSwitchGroupSort &&
+          !/正在发布|正在發佈|正在上传|正在上傳|posting|uploading/i.test(afterCompact) &&
+          Date.now() + 4500 < verifyDeadline
+        ) {
+          didSwitchGroupSort = true;
+          if (material.mediaKind === 'video') await ops.wait(2800);
+          await switchGroupSortToNewest(ops);
+          continue;
+        }
+        if (
+          !targetInfo.isTimeline &&
+          material.mediaKind === 'video' &&
+          onFeedScreen &&
+          didSwitchGroupSort &&
+          !didRefreshGroupVideo &&
+          !hasToast &&
+          !hasFeedReadback &&
+          Date.now() + 4500 < verifyDeadline
+        ) {
+          didRefreshGroupVideo = true;
+          await ops.wait(3500);
+          await ops.swipe(450, 420, 450, 1280, 420, 2200);
+          continue;
+        }
         if (!hasFeedReadback && (onFeedScreen || hasToast) && Date.now() + 1200 < verifyDeadline) {
           await ops.wait(1200);
           const { xml: feedXml, png: feedPng } = await ops.capture(),
@@ -482,13 +474,50 @@ export class BluestacksGroupPosterRunner {
           readbackXml = feedXml ?? readbackXml;
           hasFeedReadback = hasReadbackEvidence(feedXml, feedCompact);
         }
+        if (
+          targetInfo.isTimeline &&
+          onFeedScreen &&
+          !hasToast &&
+          !hasFeedReadback &&
+          !didCheckOwnTimeline &&
+          !/正在发布|正在發佈|正在上传|正在上傳|posting|uploading/i.test(afterCompact)
+        ) {
+          didCheckOwnTimeline = true;
+          const ownProf = await ops.openOwnProfileTimeline?.().catch(() => null);
+          if (ownProf) {
+            const profAbnormal = await ops.abnormal(ownProf.xml, ownProf.png);
+            if (profAbnormal) throw new Error(`账号异常 (${profAbnormal})，已中止时间线核验`);
+            const profCompact = (
+              await ops.ocr(ownProf.png, makeCanonicalRect(0, 120, 900, 1480))
+            ).replace(/\s+/g, '');
+            lastCaptured = { xml: ownProf.xml, png: ownProf.png, ocrText: profCompact };
+            if (POST_ERROR_OCR_RE.test(profCompact))
+              return await abortComposer('时间线发帖受限或发布失败', 'poster-error-ocr');
+            if (hasReadbackEvidence(ownProf.xml, profCompact)) {
+              readbackXml = ownProf.xml;
+              hasFeedReadback = true;
+            }
+          }
+        }
         if (hasToast || hasFeedReadback) {
-          const extracted = await this.extractPostUrlFromScreen(
-            readbackXml,
-            targetInfo,
-            ops,
-            signal,
-          );
+          let extracted = await this.extractPostUrlFromScreen(readbackXml, targetInfo, ops, signal);
+          if (!extracted?.postUrl && targetInfo.isTimeline && !didCheckOwnTimeline) {
+            didCheckOwnTimeline = true;
+            const ownProf = await ops.openOwnProfileTimeline?.().catch(() => null);
+            if (ownProf?.xml) {
+              const profCompact = (
+                await ops.ocr(ownProf.png, makeCanonicalRect(0, 120, 900, 1480))
+              ).replace(/\s+/g, '');
+              if (hasReadbackEvidence(ownProf.xml, profCompact) || hasToast) {
+                extracted = await this.extractPostUrlFromScreen(
+                  ownProf.xml,
+                  targetInfo,
+                  ops,
+                  signal,
+                );
+              }
+            }
+          }
           return extracted?.postUrl
             ? ok(undefined, false, extracted.postId, extracted.postUrl)
             : ok('已提交发布，未提取到帖子链接（待审核/待核验）', true);
@@ -496,12 +525,15 @@ export class BluestacksGroupPosterRunner {
         if (Date.now() >= verifyDeadline) break;
         await ops.wait(2200);
       }
-      if (sawInputPresent) return await abortComposer('发帖框未关闭，未能确认发布成功');
+      if (sawInputPresent)
+        return await abortComposer('发帖框未关闭，未能确认发布成功', 'poster-composer-unclosed');
+      const unconfirmedNote = sawNullXml
+        ? 'UNKNOWN: 未获取到界面节点树，未能确认发布结果'
+        : 'UNKNOWN: 未检测到发布成功提示或帖子回读证据';
+      await ops.captureFailureEvidence?.('poster-unconfirmed', unconfirmedNote, lastCaptured);
       return {
         submitted: false,
-        note: sawNullXml
-          ? 'UNKNOWN: 未获取到界面节点树，未能确认发布结果'
-          : 'UNKNOWN: 未检测到发布成功提示或帖子回读证据',
+        note: unconfirmedNote,
       };
     } finally {
       if (pushedRemote.length > 0)
@@ -552,8 +584,13 @@ export class BluestacksGroupPosterRunner {
       const opened = isTimeline
         ? await this.openOwnTimelineComposer(ops, callbacks.status)
         : await this.openGroupAndEnterComposer(ops, target.group, callbacks.status);
-      if (!opened)
+      if (!opened) {
+        await ops.captureFailureEvidence?.(
+          'poster-open-entry',
+          isTimeline ? '未能打开时间线发帖入口' : `未能打开小组发帖入口: ${target.group.id}`,
+        );
         return failTarget(isTimeline ? '未能打开时间线发帖入口' : '未能打开小组发帖入口');
+      }
       const groupId = isTimeline ? '__page_timeline__' : target.group.id;
       const res = await this.fillAndSubmitComposer(
         ops,

@@ -751,6 +751,12 @@ export async function runFeedBumperFlow(
         );
       }
       if (feedStats.bumped === 0) {
+        if (feedStats.cardsSeen === 0 || feedStats.missingActionBarSkips > 0) {
+          await ops.captureFailureEvidence?.(
+            'bumper-zero-bumps',
+            `顶贴未命中有效贴文 (cards=${feedStats.cardsSeen}, missingBar=${feedStats.missingActionBarSkips})`,
+          );
+        }
         devDiag.emit('WARN', 'TASK_RUNNER', 'BLUESTACKS_BUMPER_FEED_ZERO_BUMPS', {
           data: {
             instanceId,

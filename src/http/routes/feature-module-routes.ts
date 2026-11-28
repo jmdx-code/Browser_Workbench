@@ -138,6 +138,26 @@ export async function handleFeatureModuleRoutes(ctx: FeatureModuleRouteContext):
     const action = route.slice('/api/workspace/bluestacks/'.length);
     if (req.method === 'GET' && action === 'state')
       return ok(await bluestacks.state(queryUrl().searchParams.get('refresh') === '1'));
+    if (req.method === 'GET' && action === 'evidence') return ok(await bluestacks.listEvidence());
+    if (req.method === 'GET' && action.startsWith('evidence/')) {
+      const fileName = decodeURIComponent(action.slice('evidence/'.length));
+      const img = await bluestacks.readEvidenceImage(fileName);
+      if (!img) {
+        res.writeHead(404, { 'content-type': 'application/json;charset=utf-8' });
+        res.end(
+          JSON.stringify({ code: 'EVIDENCE_NOT_FOUND', error: '取证截图不存在或已被轮转清理' }),
+        );
+        return true;
+      }
+      res.writeHead(200, {
+        'content-type': 'image/jpeg',
+        'content-length': String(img.length),
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(img);
+      return true;
+    }
     const stopIds = () => bluestacks.parseStopInput(input);
     return postDispatch(action, {
       ...mapInput(bluestacks, {
@@ -169,6 +189,7 @@ export async function handleFeatureModuleRoutes(ctx: FeatureModuleRouteContext):
         'inviter/start': 'startInviter',
       }),
       refresh: () => bluestacks.state(true),
+      'evidence/clear': async () => ({ cleared: await bluestacks.clearEvidence() }),
       'batch-login/stop': () => bluestacks.stopBatchLogin(),
       'health-check/stop': () => bluestacks.stopHealthCheck(),
       'bumper/stop': () => bluestacks.stopBumper(stopIds(), 'group'),

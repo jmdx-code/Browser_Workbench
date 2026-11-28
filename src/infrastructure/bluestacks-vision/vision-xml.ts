@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Canvas, SKRSContext2D } from '@napi-rs/canvas';
+import { isFacebookShareUrl } from '../../shared/bluestacks.js';
 export const CANONICAL_WIDTH = 900;
 export const CANONICAL_HEIGHT = 1600;
 export interface RectBounds {
@@ -431,10 +432,13 @@ export async function resolveSharePostUrl(
   const direct = extractFromUrl(cleaned);
   if (direct) return direct;
   if (/^https?:\/\//i.test(cleaned)) {
+    if (!isFacebookShareUrl(cleaned)) return { postId: '', postUrl: '' };
     try {
       const loc = await fetchRedirectLocation(cleaned);
       if (loc) {
-        const resolved = extractFromUrl(new URL(loc, cleaned).href);
+        const nextHref = new URL(loc, cleaned).href;
+        if (!isFacebookShareUrl(nextHref)) return { postId: '', postUrl: '' };
+        const resolved = extractFromUrl(nextHref);
         if (resolved) return resolved;
       }
     } catch {}

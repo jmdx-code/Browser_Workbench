@@ -215,9 +215,12 @@ export async function loadSheetColumnIndexMap(
   link: GoogleSheetLink,
   colIndex: number,
 ): Promise<Map<string, number> | null> {
-  const readCol = ctx.deps.sheetsApi.readColumnValues;
-  if (!readCol || colIndex < 0) return null;
-  const col = await readCol(link.spreadsheetId, link.sheetName, colIndex);
+  if (!ctx.deps.sheetsApi.readColumnValues || colIndex < 0) return null;
+  const col = await ctx.deps.sheetsApi.readColumnValues(
+    link.spreadsheetId,
+    link.sheetName,
+    colIndex,
+  );
   const map = new Map<string, number>();
   for (let i = 1; i < col.length; i++) {
     const v = (col[i] ?? '').trim();

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { isFacebookShareUrl } from '../../shared/bluestacks.js';
 import {
   classifyAbnormalScreenText,
   detectHomeTabBar,
@@ -42,6 +43,7 @@ const FB_MEDIA_PERMS = [
   'android.permission.WRITE_EXTERNAL_STORAGE',
   'android.permission.READ_MEDIA_IMAGES',
   'android.permission.READ_MEDIA_VIDEO',
+  'android.permission.CAMERA',
 ];
 async function runMediaCmd(
   ctx: DeviceRuntimeContext,
@@ -535,7 +537,7 @@ export async function copyLinkFromMoreMenu(
       }
       sheetMayBeOpen = false;
       const clip = await getHostClipboard().catch(() => '');
-      if (!clip || !/^https?:\/\//i.test(clip)) return null;
+      if (!clip || !isFacebookShareUrl(clip)) return null;
       if (markerApplied && clip === marker) return null;
       if (!markerApplied && prevClip !== null && clip === prevClip) return null;
       return clip;

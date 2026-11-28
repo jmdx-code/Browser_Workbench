@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import type http from 'node:http';
 import path from 'node:path';
 import type { AutoSchedulerService } from '../../application/auto-scheduler-service.js';
 import { BluestacksService } from '../../application/bluestacks-service.js';
+import type { ActiveResourceMaterialLease } from '../../application/bluestacks/bs-types.js';
 import type { FeatureExecutionRegistry } from '../../application/feature-execution-registry.js';
 import type { GoogleSheetsService } from '../../application/google-sheets-service.js';
 import type { GroupBumperService } from '../../application/group-bumper-service.js';
@@ -12,15 +15,19 @@ import type { ProfileInspectionService } from '../../application/profile-inspect
 import type { TaskService } from '../../application/task-service.js';
 import type { WorkspaceService } from '../../application/workspace-service.js';
 import type { Core } from '../../bridge/core.js';
+import { resourceEffectiveRow } from '../../domain/resource-materials.js';
+import { hasResource, resourceSupportsDestination } from '../../domain/resource-table.js';
 import { ProductError } from '../../domain/workspace.js';
 import type { BrowserWindowPort } from '../../shared/browser-window.js';
 import type { PosterMaterial } from '../../shared/group-poster.js';
+import { ResourceMaterialOrigin } from '../../shared/resource-materials.js';
 import type { ReloadResult } from '../../shared/software-update.js';
 import type { WindowLayoutPort } from '../../shared/window-layout.js';
 import type { ActiveAccountRuntime } from '../active-account-runtime.js';
 import { syncProductAiWorkspaceDirectory } from '../ai-workspace.js';
 import { BluestacksActiveRunner } from '../bluestacks-active-runner.js';
 import { BluestacksGroupBumperRunner } from '../bluestacks-bumper-runner.js';
+import { BluestacksEvidenceRecorder } from '../bluestacks-device/bs-evidence-recorder.js';
 import { BluestacksDeviceManager } from '../bluestacks-device-manager.js';
 import { BluestacksGroupInviterRunner } from '../bluestacks-inviter-runner.js';
 import { BluestacksGroupPosterRunner } from '../bluestacks-poster-runner.js';
@@ -28,7 +35,11 @@ import { WindowsOcrClient } from '../bluestacks-vision.js';
 import { BrowserLifecycleManager } from '../browser-lifecycle-manager.js';
 import type { KernelBridge } from '../kernel-bridge.js';
 import type { LocalBrowserLabels } from '../local-browser-labels.js';
+import { materialUsageSourceKey } from '../material-usage-store.js';
 import type { BridgeStorePort, WorkspaceStorePort } from '../persistence-port.js';
+import { PublicDriveDownloader } from '../public-drive-download.js';
+import { FilesystemResourceMaterialVerifier } from '../resource-material-verifier.js';
+import { checkKnownFacebookVideoPath } from '../video-metadata.js';
 import {
   cleanupAllLocalBrowserProfiles,
   cleanupOfflineRegisteredProfiles,
@@ -70,9 +81,111 @@ export function createBluestacksRuntime(
   featureExecution: FeatureExecutionRegistry,
   posterMediaSource?:
     GroupPosterService | ((mediaSource: string) => Promise<{ localFilePath: string }>),
+  evidenceDataDir?: string,
 ) {
   const ocrClient = new WindowsOcrClient();
-  const devices = new BluestacksDeviceManager(repository.bluestacks, ocrClient);
+  const evidenceRecorder = evidenceDataDir
+    ? new BluestacksEvidenceRecorder(evidenceDataDir)
+    : undefined;
+  const devices = new BluestacksDeviceManager(repository.bluestacks, ocrClient, evidenceRecorder);
+  const claimedBsResourceKeys = new Set<string>();
+  const acquireActiveResourceMaterial = async (input: {
+    combinationId: string;
+    accountId: string;
+    allowRepeat: boolean;
+    destination: 'post' | 'story';
+    signal: AbortSignal;
+  }): Promise<ActiveResourceMaterialLease | null> => {
+    const table = await repository.resourceTables.read(input.combinationId);
+    const candidates = table.rows.filter(
+      (r) => hasResource(r) && resourceSupportsDestination(r, input.destination),
+    );
+    for (const row of candidates) {
+      if (input.signal.aborted) throw new Error('TASK_STOPPED');
+      const origin = ResourceMaterialOrigin.parse({
+        version: 1,
+        combinationId: input.combinationId,
+        revision: table.revision,
+        row,
+      });
+      const usageKey = materialUsageSourceKey(origin);
+      let claimed = false;
+      if (!input.allowRepeat) {
+        if (claimedBsResourceKeys.has(usageKey)) continue;
+        if (await repository.tasks.isMaterialSourceUsed(usageKey)) continue;
+        claimedBsResourceKeys.add(usageKey);
+        claimed = true;
+      }
+      const downloadDir = evidenceDataDir
+        ? path.join(evidenceDataDir, 'drive-cache', randomUUID())
+        : null;
+      const cleanup = async () => {
+        if (claimed) claimedBsResourceKeys.delete(usageKey);
+        if (downloadDir && row.media.some((m) => m.kind === 'drive')) {
+          await rm(downloadDir, { recursive: true, force: true }).catch(() => {});
+        }
+      };
+      try {
+        const downloader = downloadDir ? new PublicDriveDownloader(downloadDir) : undefined;
+        const verifier = new FilesystemResourceMaterialVerifier(
+          undefined,
+          undefined,
+          downloader,
+          checkKnownFacebookVideoPath,
+        );
+        const guard = () => {
+          if (input.signal.aborted) throw new Error('TASK_STOPPED');
+        };
+        const material = await verifier.snapshot(row, guard);
+        if (
+          input.accountId &&
+          (await repository.tasks.hasAccountPublishedFingerprint(
+            input.accountId,
+            material.fingerprint,
+          ))
+        ) {
+          await cleanup();
+          continue;
+        }
+        const effective = resourceEffectiveRow(row, material);
+        const firstMedia = effective.media[0];
+        const firstFile = material.files[0];
+        const background = effective.background === 'color' ? 'color' : 'plain';
+        return {
+          caption: material.text,
+          ...(firstMedia?.source ? { mediaPath: firstMedia.source } : {}),
+          mediaKind:
+            firstFile?.role === 'video' ? 'video' : firstFile?.role === 'image' ? 'image' : 'none',
+          background,
+          commitSuccess: async (postId: string) => {
+            await repository.tasks.recordDirectPublication({
+              jobId: `bs_active_${input.combinationId}`,
+              stepId: `bs_${input.destination}`,
+              accountId: input.accountId || 'bluestacks',
+              combinationId: input.combinationId,
+              fingerprint: material.fingerprint,
+              postId,
+              usageSourceKey: usageKey,
+              allowRepeat: input.allowRepeat,
+              resourceOrigin: origin,
+            });
+            if (!input.allowRepeat) {
+              await repository.resourceTables.removePublishedRow(
+                input.combinationId,
+                row,
+                Date.now(),
+              );
+            }
+          },
+          cleanup,
+        };
+      } catch (err) {
+        await cleanup();
+        if (err instanceof Error && err.message === 'TASK_STOPPED') throw err;
+      }
+    }
+    return null;
+  };
   const ensurePosterMaterialLocal = posterMediaSource
     ? async (mat: PosterMaterial) => {
         if (!mat.mediaSource.trim()) return mat;
@@ -106,6 +219,8 @@ export function createBluestacksRuntime(
       inviterRunner: new BluestacksGroupInviterRunner(devices, ocrClient, {
         recordInvites: (entries) => repository.groupInviter.recordInvites(entries),
       }),
+      ...(evidenceRecorder ? { evidenceStore: evidenceRecorder } : {}),
+      acquireActiveResourceMaterial,
       listCombinations: () => repository.combinations(),
       listPosterMaterials: () => repository.groupPoster.materials(),
       hasGroupPostedMaterial: (gid, mid) => repository.groupPoster.hasGroupPostedMaterial(gid, mid),

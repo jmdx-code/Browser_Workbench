@@ -301,7 +301,11 @@ export type RunnerDevicePort = Pick<
   Partial<
     Pick<
       BluestacksDeviceManager,
-      'pasteIntoFocused' | 'detectAbnormalScreen' | 'isLoginOrLoggedOutXml'
+      | 'pasteIntoFocused'
+      | 'detectAbnormalScreen'
+      | 'isLoginOrLoggedOutXml'
+      | 'getEvidenceRecorder'
+      | 'openOwnProfileTimeline'
     >
   >;
 export function isTaskStoppedError(err: unknown, signal?: AbortSignal): boolean {
@@ -413,11 +417,66 @@ export async function dismissComposerWithDiscard(
 export const GALLERY_NEXT_RE =
   /继续|繼續|continue|下一步|完成|确定|確定|next|done|ရှေ့ဆက်|tiếp|ถัดไป/i;
 const GALLERY_CAMERA_RE = /相机|相機|camera|拍照|录像|錄影|ကင်မရာ|máyảnh|กล้อง/i;
+const MEDIA_PERM_SCREEN_RE =
+  /allowfacebookliteto|allowaccess|accessyourcamera|accessyourphotos|accessphotos|takepictures|permissioncontroller|允许.*访问|使用.*相机|访问.*照片|访问.*媒体|权限/i;
+const MEDIA_PERM_ALLOW_RE =
+  /allowaccess|whileusingtheapp|onlythistime|allowall|^allow$|允许访问|使用该应用时允许|仅在使用该应用时允许|始终允许|^允许$|继续|continue/i;
+const MEDIA_PERM_DENY_RE = /notnow|deny|don'?tallow|以后再说|暂不|拒绝|不允许|禁止/i;
+export async function dismissMediaPermissionPrompts(
+  devices: Pick<RunnerDevicePort, 'screencap' | 'dumpXml' | 'tap900'>,
+  ocr: OcrRecognizer,
+  serial: string,
+  sw: number,
+  sh: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  let dismissedAny = false;
+  for (let round = 0; round < 4; round++) {
+    const { xml, png } = await captureScreenAndXml(devices, serial, sw, sh, signal);
+    const fullText = await ocrCompact(ocr, png, makeCanonicalRect(0, 120, 900, 1560)).catch(
+      () => '',
+    );
+    if (!MEDIA_PERM_SCREEN_RE.test(fullText)) break;
+    const cands = flattenLiteNodes(xml)
+      .filter(
+        (n) =>
+          n.clickable &&
+          n.bounds.w >= 110 &&
+          n.bounds.w <= 760 &&
+          n.bounds.h >= 38 &&
+          n.bounds.h <= 150 &&
+          n.bounds.y1 >= 420 &&
+          n.bounds.y2 <= 1540,
+      )
+      .sort((a, b) => b.bounds.y1 - a.bounds.y1 || b.bounds.x2 - a.bounds.x2);
+    let allowBtn: LiteXmlNode | null = null;
+    for (const c of cands) {
+      const txt = await ocrCompact(ocr, png, c.bounds).catch(() => '');
+      const combined = `${c.text}${c.contentDesc}${txt}`.replace(/\s+/g, '');
+      if (MEDIA_PERM_DENY_RE.test(combined)) continue;
+      if (MEDIA_PERM_ALLOW_RE.test(combined) || (await isSolidBlueButton(png, c.bounds))) {
+        allowBtn = c;
+        break;
+      }
+    }
+    if (!allowBtn) break;
+    dismissedAny = true;
+    await devices.tap900(serial, allowBtn.bounds.cx, allowBtn.bounds.cy, sw, sh, signal);
+    await abortableWait(1700, signal);
+  }
+  return dismissedAny;
+}
+function hasVideoTileDescendant(node: LiteXmlNode): boolean {
+  if (/gallery_item_video_overlay/i.test(node.resourceId)) return true;
+  return node.children.some((ch) => hasVideoTileDescendant(ch));
+}
 export function extractGalleryGridTiles(root: LiteXmlNode | null): LiteXmlNode[] {
   const all = flattenLiteNodes(root);
   const explicit = all.filter(
     (n) =>
-      (/gallery_item_image/i.test(n.resourceId) || /GalleryImageView/i.test(n.className)) &&
+      (/gallery_item_image/i.test(n.resourceId) ||
+        /GalleryImageView/i.test(n.className) ||
+        hasVideoTileDescendant(n)) &&
       n.bounds.y1 >= 95 &&
       n.bounds.y2 <= 1495 &&
       n.bounds.w >= 100 &&
@@ -461,17 +520,23 @@ export async function attachGalleryMedia(
   sh: number,
   signal: AbortSignal,
   scanGrid: boolean,
+  mediaKind: 'image' | 'video' | 'unknown' = 'image',
 ): Promise<boolean> {
+  await dismissMediaPermissionPrompts(devices, ocr, serial, sw, sh, signal);
+  let pickedTile: LiteXmlNode | null = null;
   if (scanGrid) {
-    const { xml: pickerXml, png: pickerPng } = await captureScreenAndXml(
-      devices,
-      serial,
-      sw,
-      sh,
-      signal,
-    );
-    const gridTiles = extractGalleryGridTiles(pickerXml);
-    let pickedTile: LiteXmlNode | null = null;
+    let gridTiles: LiteXmlNode[] = [];
+    let pickerPng: Buffer | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await abortableWait(900, signal);
+      const { xml: pickerXml, png } = await captureScreenAndXml(devices, serial, sw, sh, signal);
+      pickerPng = png;
+      gridTiles = extractGalleryGridTiles(pickerXml);
+      if (gridTiles.length > 0) break;
+    }
+    if (gridTiles.length === 0 || !pickerPng) return false;
+    let firstNonCamera: LiteXmlNode | null = null;
+    let videoTile: LiteXmlNode | null = null;
     for (let i = 0; i < Math.min(8, gridTiles.length); i++) {
       const tile = gridTiles[i];
       if (!tile) continue;
@@ -482,53 +547,72 @@ export async function attachGalleryMedia(
       );
       if (GALLERY_CAMERA_RE.test(nodeText) || GALLERY_CAMERA_RE.test(tileTxt)) continue;
       if (i === 0 && (await isGalleryCameraTile(pickerPng, tile.bounds))) continue;
-      pickedTile = tile;
-      break;
-    }
-    await devices.tap900(
-      serial,
-      pickedTile ? pickedTile.bounds.cx : 150,
-      pickedTile ? pickedTile.bounds.cy : 340,
-      sw,
-      sh,
-      signal,
-    );
-  } else await devices.tap900(serial, 150, 340, sw, sh, signal);
-  await abortableWait(1800, signal);
-  const { xml: galXml, png: galPng } = await captureScreenAndXml(devices, serial, sw, sh, signal);
-  if (scanGrid && findTextInputNode(galXml) !== null) return true;
-  const nextBtns = flattenLiteNodes(galXml)
-    .filter(
-      (n) =>
-        n.clickable &&
-        ((n.bounds.x1 >= 560 && n.bounds.y1 <= 200 && n.bounds.h >= 34 && n.bounds.h <= 125) ||
-          (n.bounds.y1 >= 1340 &&
-            n.bounds.y2 <= 1600 &&
-            (n.bounds.x1 >= 540 || n.bounds.w >= 260) &&
-            n.bounds.h >= 38 &&
-            n.bounds.h <= 135)),
-    )
-    .sort((a, b) => b.bounds.y1 - a.bounds.y1 || b.bounds.x2 - a.bounds.x2);
-  let nextBtn =
-    nextBtns.find(
-      (n) =>
-        /multipicker_next/i.test(n.resourceId) ||
-        GALLERY_NEXT_RE.test(`${n.text} ${n.contentDesc}`.replace(/\s+/g, '')),
-    ) ??
-    (await findOcrNode(ocr, galPng, nextBtns, GALLERY_NEXT_RE))?.node ??
-    null;
-  if (!nextBtn) {
-    for (const cand of nextBtns) {
-      if (await isSolidBlueButton(galPng, cand.bounds)) {
-        nextBtn = cand;
+      firstNonCamera ??= tile;
+      if (
+        mediaKind === 'video' &&
+        (hasVideoTileDescendant(tile) || /\d+:\d{2}/.test(tileTxt + nodeText))
+      ) {
+        videoTile = tile;
         break;
       }
+      if (mediaKind !== 'video') break;
     }
+    pickedTile = videoTile ?? firstNonCamera;
+    if (!pickedTile) return false;
+    await devices.tap900(serial, pickedTile.bounds.cx, pickedTile.bounds.cy, sw, sh, signal);
+  } else {
+    await devices.tap900(serial, 150, 340, sw, sh, signal);
   }
-  if (nextBtn) {
-    await devices.tap900(serial, nextBtn.bounds.cx, nextBtn.bounds.cy, sw, sh, signal);
-    await abortableWait(scanGrid ? 2400 : 2200, signal);
-    return true;
+  await abortableWait(1800, signal);
+  for (let step = 0; step < 3; step++) {
+    const { xml: galXml, png: galPng } = await captureScreenAndXml(devices, serial, sw, sh, signal);
+    const hasPrompt = MEDIA_PERM_SCREEN_RE.test(
+      await ocrCompact(ocr, galPng, makeCanonicalRect(0, 120, 900, 1560)).catch(() => ''),
+    );
+    if (hasPrompt) {
+      await dismissMediaPermissionPrompts(devices, ocr, serial, sw, sh, signal);
+      continue;
+    }
+    if (
+      scanGrid &&
+      findTextInputNode(galXml) !== null &&
+      extractGalleryGridTiles(galXml).length === 0
+    )
+      return true;
+    const nextBtns = flattenLiteNodes(galXml)
+      .filter(
+        (n) =>
+          n.clickable &&
+          ((n.bounds.x1 >= 560 && n.bounds.y1 <= 200 && n.bounds.h >= 34 && n.bounds.h <= 125) ||
+            (n.bounds.y1 >= 1340 &&
+              n.bounds.y2 <= 1600 &&
+              (n.bounds.x1 >= 540 || n.bounds.w >= 260) &&
+              n.bounds.h >= 38 &&
+              n.bounds.h <= 135)),
+      )
+      .sort((a, b) => b.bounds.y1 - a.bounds.y1 || b.bounds.x2 - a.bounds.x2);
+    let nextBtn =
+      nextBtns.find(
+        (n) =>
+          /multipicker_next/i.test(n.resourceId) ||
+          GALLERY_NEXT_RE.test(`${n.text} ${n.contentDesc}`.replace(/\s+/g, '')),
+      ) ??
+      (await findOcrNode(ocr, galPng, nextBtns, GALLERY_NEXT_RE))?.node ??
+      null;
+    if (!nextBtn) {
+      for (const cand of nextBtns) {
+        if (await isSolidBlueButton(galPng, cand.bounds)) {
+          nextBtn = cand;
+          break;
+        }
+      }
+    }
+    if (nextBtn) {
+      await devices.tap900(serial, nextBtn.bounds.cx, nextBtn.bounds.cy, sw, sh, signal);
+      await abortableWait(scanGrid ? 2400 : 2200, signal);
+      continue;
+    }
+    break;
   }
   if (!scanGrid) return true;
   return findTextInputNode(await devices.dumpXml(serial, sw, sh, signal)) !== null;
@@ -631,7 +715,13 @@ export async function waitForComposerReady(
 export function createScreenOps(
   devices: RunnerDevicePort,
   ocr: OcrRecognizer,
-  inst: Pick<BluestacksInstance, 'serial' | 'fbWidth' | 'fbHeight'>,
+  inst: Pick<BluestacksInstance, 'serial' | 'fbWidth' | 'fbHeight'> &
+    Partial<
+      Pick<
+        BluestacksInstance,
+        'id' | 'displayName' | 'instanceKey' | 'fbLiteVersion' | 'accountId' | 'numericAccountId'
+      >
+    >,
   signal: AbortSignal,
 ) {
   const { serial, fbWidth: sw, fbHeight: sh } = inst;
@@ -646,6 +736,38 @@ export function createScreenOps(
     xml: () => devices.dumpXml(serial, sw, sh, signal),
     png: () => devices.screencap(serial, signal),
     capture: () => captureScreenAndXml(devices, serial, sw, sh, signal),
+    captureFailureEvidence: async (
+      stage: string,
+      reason: string,
+      cached?: { xml?: LiteXmlNode | null; png?: Buffer; ocrText?: string; sensitive?: boolean },
+    ) => {
+      const recorder = devices.getEvidenceRecorder?.();
+      if (!recorder || cached?.sensitive) return null;
+      try {
+        const png = cached?.png ?? (await devices.screencap(serial, signal).catch(() => null));
+        if (!png) return null;
+        const xml =
+          cached && 'xml' in cached
+            ? (cached.xml ?? null)
+            : await devices.dumpXml(serial, sw, sh, signal).catch(() => null);
+        const ocrSummary =
+          cached?.ocrText ??
+          (await ocrCompact(ocr, png, makeCanonicalRect(0, 60, 900, 1520)).catch(() => ''));
+        return await recorder.capture({
+          instanceId: inst.id || inst.instanceKey || serial,
+          instanceName: inst.displayName || inst.instanceKey || serial,
+          fbLiteVersion: inst.fbLiteVersion ?? null,
+          stage,
+          reason,
+          png,
+          xml,
+          ocrSummary,
+          sensitive: cached?.sensitive,
+        });
+      } catch {
+        return null;
+      }
+    },
     tap: (x: number, y: number, waitMs = 0) =>
       waitAfter(devices.tap900(serial, x, y, sw, sh, signal), waitMs, signal),
     swipe: (x1: number, y1: number, x2: number, y2: number, durationMs = 500, waitMs = 0) =>
@@ -684,14 +806,32 @@ export function createScreenOps(
     ocr: (png: Buffer, rect: RectBounds) => ocrCompact(ocr, png, rect),
     findOcr: (png: Buffer, nodes: readonly LiteXmlNode[], pat: RegExp, requireBlue = false) =>
       findOcrNode(ocr, png, nodes, pat, requireBlue),
-    attachMedia: (scanGrid: boolean) =>
-      attachGalleryMedia(devices, ocr, serial, sw, sh, signal, scanGrid),
+    attachMedia: (scanGrid: boolean, mediaKind?: 'image' | 'video' | 'unknown') =>
+      attachGalleryMedia(devices, ocr, serial, sw, sh, signal, scanGrid, mediaKind),
+    dismissMediaPermissions: () =>
+      dismissMediaPermissionPrompts(devices, ocr, serial, sw, sh, signal),
     dismissDiscard: () => dismissComposerWithDiscard(devices, ocr, serial, sw, sh, signal),
     dismissComposerInterstitial: () =>
       dismissComposerInterstitial(devices, ocr, serial, sw, sh, signal),
     waitForComposerReady: (maxWaitMs = 14000) =>
       waitForComposerReady(devices, ocr, serial, sw, sh, signal, maxWaitMs),
     tapHomeTab0: (waitMs: number) => tapHomeTab0(devices, serial, sw, sh, waitMs, signal),
+    openOwnProfileTimeline: async () => {
+      if (typeof devices.openOwnProfileTimeline !== 'function') return null;
+      return await devices.openOwnProfileTimeline(
+        {
+          id: inst.id ?? inst.instanceKey ?? serial,
+          serial,
+          fbWidth: sw,
+          fbHeight: sh,
+          accountId: inst.accountId ?? '',
+          numericAccountId: inst.numericAccountId ?? '',
+          displayName: inst.displayName ?? inst.instanceKey ?? serial,
+          instanceKey: inst.instanceKey ?? '',
+        },
+        signal,
+      );
+    },
   };
 }
 export type ScreenOps = ReturnType<typeof createScreenOps>;

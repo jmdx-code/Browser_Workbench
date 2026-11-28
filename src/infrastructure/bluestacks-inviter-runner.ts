@@ -84,6 +84,10 @@ export class BluestacksGroupInviterRunner {
         }
       }
       if (!inviteCta) {
+        await ops.captureFailureEvidence?.('inviter-no-cta', `未找到邀请按钮: ${group.id}`, {
+          xml: groupXml,
+          png: groupPng,
+        });
         outcome.skippedGroups++;
         outcome.notes.push(`${group.name}: 未找到蓝底「邀请」按钮（可能未加入该群或该群关闭邀请）`);
         continue;

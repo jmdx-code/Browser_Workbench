@@ -14,6 +14,7 @@ import {
 import { disposeBlueStacksWin32Helper, generateTotpCode } from './bluestacks-win32.js';
 import * as idInspect from './bluestacks-device/device-identity-and-inspect.js';
 import * as lifecycle from './bluestacks-device/device-instance-lifecycle.js';
+import type { BluestacksEvidenceRecorder } from './bluestacks-device/bs-evidence-recorder.js';
 import {
   type BluestacksDeviceRepo,
   type DeviceRuntimeContext,
@@ -303,7 +304,7 @@ async function loginAccountDetailed(
       const codeInput = inputs[0];
       if (codeInput) {
         const secRem = 30 - (Math.floor(Date.now() / 1000) % 30);
-        if (secRem <= 5) await abortableWait((secRem + 1) * 1000, signal);
+        if (totpAttempts > 0 || secRem <= 5) await abortableWait((secRem + 1) * 1000, signal);
         totpAttempts++;
         onProgress?.(`正在填入 2FA 动态验证码 (第 ${totpAttempts} 次)…`);
         await uiMedia.typeAsciiAt900(
@@ -446,9 +447,14 @@ async function ensureReadyAndLoggedIn(
 }
 export class BluestacksDeviceManager {
   private readonly ctx: DeviceRuntimeContext;
-  constructor(repo: CompatibleRepository<BluestacksDeviceRepo>, ocr: OcrRecognizer) {
-    this.ctx = createDeviceRuntimeContext(repo, ocr);
+  constructor(
+    repo: CompatibleRepository<BluestacksDeviceRepo>,
+    ocr: OcrRecognizer,
+    evidenceRecorder?: BluestacksEvidenceRecorder,
+  ) {
+    this.ctx = createDeviceRuntimeContext(repo, ocr, { evidenceRecorder });
   }
+  getEvidenceRecorder = (): BluestacksEvidenceRecorder | undefined => this.ctx.evidenceRecorder;
   private bind =
     <A extends unknown[], R>(fn: (ctx: DeviceRuntimeContext, ...args: A) => R) =>
     (...args: A): R =>
@@ -483,6 +489,7 @@ export class BluestacksDeviceManager {
   isLoginOrLoggedOutXml = (root: LiteXmlNode | null) => uiMedia.isLoginOrLoggedOutXml(root);
   detectAbnormalScreen = this.bind(uiMedia.detectAbnormalScreen);
   inspectAccount = this.bind(idInspect.inspectAccount);
+  openOwnProfileTimeline = this.bind(idInspect.openOwnProfileTimeline);
   switchIdentity = this.bind(idInspect.switchIdentity);
   loginAccountDetailed = this.bind(loginAccountDetailed);
   ensureReadyAndLoggedIn = this.bind(ensureReadyAndLoggedIn);

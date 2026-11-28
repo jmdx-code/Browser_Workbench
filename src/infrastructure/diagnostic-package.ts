@@ -20,6 +20,7 @@ import type { WindowLayoutService } from '../application/window-layout.js';
 import type { AutoSchedulerService } from '../application/auto-scheduler-service.js';
 import type { GoogleSheetsService } from '../application/google-sheets-service.js';
 import type { PostBumpRecordsPort } from '../shared/post-bump-records.js';
+import { collectRecentBluestacksEvidenceForZip } from './bluestacks-device/bs-evidence-recorder.js';
 type ZipEntryInput = { name: string; data: Buffer | string };
 const pickFields = <T extends object>(src: T, keys: string): Record<string, unknown> => {
   const rec = src as Record<string, unknown>,
@@ -558,6 +559,9 @@ export function createDiagnosticSnapshotBuilder(deps: {
       name: '4-runtime-logs.ndjson',
       data: await collectRecentRuntimeLogs(path.join(deps.dataDir, 'logs'), 3),
     });
+    for (const evEntry of await collectRecentBluestacksEvidenceForZip(deps.dataDir, 10)) {
+      zipEntries.push(evEntry);
+    }
     const zipBuffer = createZipArchive(zipEntries),
       basePrefix = `问题反馈-v${deps.softwareVersion}-${fileStamp}`,
       customTargetDir = assertSafeDir(targetDir),

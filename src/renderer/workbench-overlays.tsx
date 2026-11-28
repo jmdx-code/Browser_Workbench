@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState, type RefObject } from 'react';
 import type { z } from 'zod';
 import type { QuickScheduleSeed } from '../shared/auto-scheduler.js';
+import type { BluestacksEvidenceItem } from '../shared/bluestacks.js';
 import { profileDisplayName, type Profile, type SavedCombination } from '../shared/contracts.js';
 import type { SoftwareUpdateStatus } from '../shared/software-update.js';
 import { api } from './api.js';
@@ -50,12 +51,23 @@ function DiagnosticFeedbackModal({
       filePath: string;
       fileName: string;
       sizeBytes: number;
-    } | null>(null);
+    } | null>(null),
+    [evOpen, setEvOpen] = useState(false),
+    [evItems, setEvItems] = useState<BluestacksEvidenceItem[]>([]),
+    [evBusy, setEvBusy] = useState(false),
+    [previewEv, setPreviewEv] = useState<BluestacksEvidenceItem | null>(null);
   const { busy: gen, error, setError, run } = useBusyTask();
   useEffect(() => {
     setError('');
     setResult(null);
     setNote('');
+    setPreviewEv(null);
+    const ac = new AbortController();
+    void api
+      .bluestacksEvidence(ac.signal)
+      .then((res) => !ac.signal.aborted && setEvItems(res.items))
+      .catch(() => {});
+    return () => ac.abort();
   }, [setError]);
   const updateDir = (dir: string) => {
     setTargetDir(dir);
@@ -67,7 +79,7 @@ function DiagnosticFeedbackModal({
   return (
     <BackdropModal
       label="记录并导出问题反馈包"
-      modalClass="w-[min(460px,92vw)]"
+      modalClass="w-[min(520px,94vw)] max-h-[88vh] overflow-y-auto"
       busy={gen}
       onClose={onClose}
     >
@@ -120,6 +132,81 @@ function DiagnosticFeedbackModal({
             选择目录…
           </Btn>
         </div>
+      </div>
+      <div className="rounded-md border border-[var(--line)] bg-[var(--surface-2)] px-2.5 py-2 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-semibold text-[var(--text)]"
+            onClick={() => setEvOpen((v) => !v)}
+          >
+            <span>
+              {evOpen ? '▾' : '▸'} 蓝蝶失败取证（最新 {evItems.length} 条 · 导出自动附带）
+            </span>
+          </button>
+          {evItems.length > 0 && (
+            <Btn
+              v="ghost"
+              disabled={gen || evBusy}
+              onClick={() => {
+                setEvBusy(true);
+                void api
+                  .clearBluestacksEvidence()
+                  .then((r) => {
+                    setEvItems([]);
+                    setPreviewEv(null);
+                    onNotify(`已清空 ${r.cleared} 条蓝蝶失败取证`);
+                  })
+                  .catch((e) => onNotify(errMsg(e, '清空蓝蝶取证失败')))
+                  .finally(() => setEvBusy(false));
+              }}
+            >
+              清空取证
+            </Btn>
+          )}
+        </div>
+        {evOpen && (
+          <div className="mt-2 grid max-h-[210px] gap-1.5 overflow-y-auto pr-0.5">
+            {evItems.length === 0 ? (
+              <p className="m-0 text-[var(--text-3)]">暂无蓝蝶失败取证记录。</p>
+            ) : (
+              evItems.map((it) => (
+                <div
+                  key={it.id}
+                  className="flex items-center justify-between gap-2 rounded border border-[var(--line)] bg-white px-2 py-1.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium text-[var(--text)]">
+                      {it.instanceName} · {it.stage}
+                    </div>
+                    <div className="truncate text-[11px] text-[var(--text-3)]">
+                      {new Date(it.capturedAt).toLocaleString()} · {it.reason || '未记录原因'}
+                    </div>
+                  </div>
+                  <Btn
+                    disabled={gen}
+                    onClick={() => setPreviewEv((cur) => (cur?.id === it.id ? null : it))}
+                  >
+                    {previewEv?.id === it.id ? '收起' : '查看'}
+                  </Btn>
+                </div>
+              ))
+            )}
+            {previewEv && (
+              <div className="mt-1 rounded border border-[var(--line)] bg-white p-2">
+                <div className="mb-1 text-[11px] font-medium text-[var(--text-2)]">
+                  {previewEv.instanceName} · {previewEv.stage} ·{' '}
+                  {Math.max(1, Math.round(previewEv.sizeBytes / 1024))} KB
+                </div>
+                <img
+                  src={api.bluestacksEvidenceImageUrl(previewEv.fileName)}
+                  alt={`${previewEv.instanceName} ${previewEv.stage}`}
+                  className="max-h-[240px] w-auto rounded border border-[var(--line)] object-contain"
+                />
+              </div>
+            )}
+          </div>
+        )}
       </div>
       {error && (
         <p

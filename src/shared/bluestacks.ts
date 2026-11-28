@@ -506,6 +506,7 @@ export const StartBluestacksActiveInput = strictObj({
   closeWindowOnFinish: z.boolean().optional(),
   quickStep: strictObj({
     type: BluestacksQuickActiveStepType,
+    friendAction: z.enum(['accept', 'add_suggested']).optional(),
     durationMinutes: z.number().min(0.2).max(120).optional(),
     maxLikes: intRange(0, 50).optional(),
     maxAccepts: intRange(0, 50).optional(),
@@ -607,6 +608,24 @@ export interface BluestacksState {
   riskLimitSettings?: BluestacksRiskLimitSettings;
   dailyUsage?: BluestacksDailyUsageOverview;
 }
+export const BluestacksEvidenceItem = strictObj({
+  id: sReq(160),
+  fileName: sReq(140),
+  jsonFileName: sReq(140),
+  capturedAt: z.number().int().nonnegative(),
+  instanceId: sReq(120),
+  instanceName: sReq(120),
+  fbLiteVersion: z.string().nullable(),
+  stage: sReq(80),
+  reason: trimMax(300),
+  sizeBytes: z.number().int().nonnegative(),
+});
+export type BluestacksEvidenceItem = z.infer<typeof BluestacksEvidenceItem>;
+export const BluestacksEvidenceListResponse = strictObj({
+  items: z.array(BluestacksEvidenceItem),
+  total: z.number().int().nonnegative(),
+});
+export type BluestacksEvidenceListResponse = z.infer<typeof BluestacksEvidenceListResponse>;
 const COMPOSITE_BS_RE =
   /^(?:p\d{1,4}|pie\d*\S*|nougat\d*\S*|rvc\d*\S*|bluestacks[^()]*|蓝蝶\s*#?\S*)\s*\([^()]+\)$/i;
 const PLACEHOLDER_BS_RE = /^(?:fb\s*lite|facebook|meta|menu|菜单|菜單|未知|unknown)$/i;
@@ -637,6 +656,17 @@ export const resolveEffectiveBsAccountId = (
     .map((v) => v?.trim() ?? '')
     .find((v) => v && !isCompositePlaceholderBsAccountId(v, inst.displayName, inst.instanceKey)) ||
   inst.id;
+export function isFacebookShareUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw.trim());
+    return (
+      (u.protocol === 'https:' || u.protocol === 'http:') &&
+      /(?:^|\.)(?:facebook\.com|fb\.com|fb\.watch|m\.me)$/i.test(u.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
 export function isBluestacksPortraitResolution(fbWidth: number, fbHeight: number): boolean {
   return fbWidth > 0 && fbHeight > fbWidth;
 }

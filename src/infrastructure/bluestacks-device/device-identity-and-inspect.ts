@@ -2,6 +2,7 @@ import { ProductError, failError } from '../../domain/workspace.js';
 import {
   isBluestacksPortraitResolution,
   isCompositePlaceholderBsAccountId,
+  resolveEffectiveBsAccountId,
   type BluestacksIdentityType,
   type BluestacksInstance,
   type BluestacksManagedIdentity,
@@ -10,6 +11,8 @@ import {
   cropToDataUrl,
   detectBottomSheetIdentityRows,
   detectHomeTabBar,
+  extractActionBars,
+  extractPostCards,
   flattenLiteNodes,
   isBottomSheetOpen,
   makeCanonicalRect,
@@ -77,7 +80,21 @@ export async function resolveOnlinePortraitInstance(
   }
   return { inst, liveSize };
 }
-function findMenuProfileCard(root: LiteXmlNode | null): LiteXmlNode | undefined {
+export function hasHomeFeedStoryStrip(root: LiteXmlNode | null): boolean {
+  return (
+    flattenLiteNodes(root).filter(
+      (n) =>
+        n.clickable &&
+        n.bounds.y1 >= 240 &&
+        n.bounds.y2 <= 860 &&
+        n.bounds.h >= 320 &&
+        n.bounds.w >= 180 &&
+        n.bounds.w <= 340,
+    ).length >= 2
+  );
+}
+export function findMenuProfileCard(root: LiteXmlNode | null): LiteXmlNode | undefined {
+  if (hasHomeFeedStoryStrip(root)) return undefined;
   return flattenLiteNodes(root).find(
     (n) =>
       n.clickable &&
@@ -218,18 +235,17 @@ export async function inspectOrSelectManagedIdentities(
   const identities: BluestacksManagedIdentity[] = [];
   const fallbackType: 'personal' | 'page' = activeType === 'page' ? 'page' : 'personal';
   if (activeName) identities.push({ name: activeName, identityType: fallbackType, active: true });
-  await tap900(
-    ctx,
-    serial,
-    Math.min(865, Math.max(810, cardBounds.x2 - 36)),
-    cardBounds.cy,
-    sw,
-    sh,
-    signal,
-  );
+  const chevronX = Math.min(865, Math.max(810, cardBounds.x2 - 36));
+  await tap900(ctx, serial, chevronX, cardBounds.cy, sw, sh, signal);
   await abortableWait(1400, signal);
-  const dropPng = await screencap(ctx, serial, signal);
-  if (!(await isBottomSheetOpen(dropPng))) return { identities, switchedTo: null };
+  let dropPng = await screencap(ctx, serial, signal);
+  if (!(await isBottomSheetOpen(dropPng))) {
+    await abortableWait(800, signal);
+    await tap900(ctx, serial, chevronX, cardBounds.cy, sw, sh, signal);
+    await abortableWait(1400, signal);
+    dropPng = await screencap(ctx, serial, signal);
+    if (!(await isBottomSheetOpen(dropPng))) return { identities, switchedTo: null };
+  }
   const rawRows: Array<{ name: string; active: boolean; bounds: RectBounds; rawText: string }> = [];
   for (const row of await detectBottomSheetIdentityRows(dropPng)) {
     const rawFull = (await ctx.ocr.recognizeBounds(dropPng, row.fullTextBounds))
@@ -638,7 +654,7 @@ export async function inspectAccount(
     accountState: 'logged-in',
     accountId: resolvedNumericId ?? preservedNonPlaceholderId ?? '',
     accountName: effectiveName,
-    avatarUrl: avatarUrl ?? inst.avatarUrl,
+    avatarUrl: avatarUrl ?? (sameAccount ? inst.avatarUrl : null),
     fbWidth: liveSize.width,
     fbHeight: liveSize.height,
     identityType,
@@ -695,7 +711,7 @@ export async function switchIdentity(
     liveSize.width,
     liveSize.height,
     curXml,
-    false,
+    true,
     signal,
   );
   if (!cardNode)
@@ -724,4 +740,69 @@ export async function switchIdentity(
     );
   await abortableWait(2500, signal);
   return await inspectAccount(ctx, instanceId, signal, { expectedNameHint: switchedTo });
+}
+export async function openOwnProfileTimeline(
+  ctx: DeviceRuntimeContext,
+  inst: Pick<
+    BluestacksInstance,
+    | 'id'
+    | 'serial'
+    | 'fbWidth'
+    | 'fbHeight'
+    | 'accountId'
+    | 'numericAccountId'
+    | 'displayName'
+    | 'instanceKey'
+  >,
+  signal?: AbortSignal,
+): Promise<{ xml: LiteXmlNode | null; png: Buffer }> {
+  const { serial, fbWidth: sw, fbHeight: sh } = inst;
+  const effectiveId = resolveEffectiveBsAccountId(inst);
+  let xml: LiteXmlNode | null = null;
+  if (isValidNumericFbId(effectiveId)) {
+    await openDeepLink(
+      ctx,
+      serial,
+      `https://www.facebook.com/profile.php?id=${encodeURIComponent(effectiveId)}`,
+      sw,
+      sh,
+      signal,
+    );
+    await abortableWait(2400, signal);
+    xml = await dumpXml(ctx, serial, sw, sh, signal);
+  }
+  if (!xml || xml.packageName !== 'com.facebook.lite' || detectHomeTabBar(xml) !== null) {
+    await openDeepLink(ctx, serial, 'https://www.facebook.com/', sw, sh, signal);
+    await abortableWait(1600, signal);
+    const homeXml = await dumpXml(ctx, serial, sw, sh, signal);
+    const tab0 = detectHomeTabBar(homeXml)?.tabs[0];
+    if (tab0) {
+      await tap900(ctx, serial, tab0.cx, tab0.cy, sw, sh, signal);
+      await abortableWait(1200, signal);
+    }
+    const { cardNode } = await openLiteMenuProfileCard(ctx, serial, sw, sh, homeXml, false, signal);
+    if (cardNode) {
+      await tap900(ctx, serial, 300, cardNode.bounds.cy, sw, sh, signal);
+      await abortableWait(2400, signal);
+    }
+  }
+  await swipe900(ctx, serial, 450, 1180, 450, 520, 420, sw, sh, signal).catch(() => null);
+  await abortableWait(1400, signal);
+  let [nextXml, nextPng] = await Promise.all([
+    dumpXml(ctx, serial, sw, sh, signal),
+    screencap(ctx, serial, signal),
+  ]);
+  if (
+    nextXml &&
+    extractPostCards(nextXml).length === 0 &&
+    extractActionBars(nextXml).length === 0
+  ) {
+    await swipe900(ctx, serial, 450, 1120, 450, 560, 420, sw, sh, signal).catch(() => null);
+    await abortableWait(1200, signal);
+    [nextXml, nextPng] = await Promise.all([
+      dumpXml(ctx, serial, sw, sh, signal),
+      screencap(ctx, serial, signal),
+    ]);
+  }
+  return { xml: nextXml, png: nextPng };
 }

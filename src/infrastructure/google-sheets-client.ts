@@ -126,7 +126,7 @@ export class GoogleSheetsRestClient implements GoogleSheetsApiPort {
     );
     return normalizeGridRows(res.values);
   }
-  async getSpreadsheetMeta(spreadsheetId: string): Promise<SpreadsheetMeta> {
+  getSpreadsheetMeta = async (spreadsheetId: string): Promise<SpreadsheetMeta> => {
     const fields =
       'spreadsheetId,spreadsheetUrl,properties.title,sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))';
     const data = await this.requestJson<{
@@ -160,16 +160,19 @@ export class GoogleSheetsRestClient implements GoogleSheetsApiPort {
         `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/edit`,
       tabs,
     };
-  }
-  async readSheetValues(spreadsheetId: string, sheetName: string): Promise<SheetValuesDualRead> {
+  };
+  readSheetValues = async (
+    spreadsheetId: string,
+    sheetName: string,
+  ): Promise<SheetValuesDualRead> => {
     const range = `${quoteSheetName(sheetName)}!A:ZZ`;
     const [formulaRows, formattedRows] = await Promise.all([
       this.readValuesRange(spreadsheetId, range, 'FORMULA'),
       this.readValuesRange(spreadsheetId, range, 'FORMATTED_VALUE'),
     ]);
     return { formulaRows, formattedRows };
-  }
-  async readHeaderRow(spreadsheetId: string, sheetName: string): Promise<string[]> {
+  };
+  readHeaderRow = async (spreadsheetId: string, sheetName: string): Promise<string[]> => {
     return (
       (
         await this.readValuesRange(
@@ -179,12 +182,12 @@ export class GoogleSheetsRestClient implements GoogleSheetsApiPort {
         )
       )[0] ?? []
     );
-  }
-  async readColumnValues(
+  };
+  readColumnValues = async (
     spreadsheetId: string,
     sheetName: string,
     colIndex: number,
-  ): Promise<string[]> {
+  ): Promise<string[]> => {
     if (colIndex < 0) return [];
     const col = columnIndexToA1(colIndex);
     return (
@@ -194,12 +197,12 @@ export class GoogleSheetsRestClient implements GoogleSheetsApiPort {
         'FORMATTED_VALUE',
       )
     ).map((r) => (r[0] ?? '').trim());
-  }
-  async batchUpdateCells(
+  };
+  batchUpdateCells = async (
     spreadsheetId: string,
     sheetName: string,
     updates: ReadonlyArray<{ rowNumber: number; colIndex: number; value: string }>,
-  ): Promise<void> {
+  ): Promise<void> => {
     if (updates.length === 0) return;
     const quoted = quoteSheetName(sheetName);
     for (let i = 0; i < updates.length; i += 200) {
@@ -222,12 +225,12 @@ export class GoogleSheetsRestClient implements GoogleSheetsApiPort {
         { idempotent: true },
       );
     }
-  }
-  async appendRows(
+  };
+  appendRows = async (
     spreadsheetId: string,
     sheetName: string,
     rows: readonly (readonly (string | null)[])[],
-  ): Promise<void> {
+  ): Promise<void> => {
     if (rows.length === 0) return;
     const range = `${quoteSheetName(sheetName)}!A1`;
     const sanitizedRows = rows.map((row) =>
@@ -240,12 +243,12 @@ export class GoogleSheetsRestClient implements GoogleSheetsApiPort {
       false,
       { idempotent: false },
     );
-  }
-  async deleteRowsDescending(
+  };
+  deleteRowsDescending = async (
     spreadsheetId: string,
     numericSheetId: number,
     rowNumbersDesc: readonly number[],
-  ): Promise<void> {
+  ): Promise<void> => {
     const sorted = [...new Set(rowNumbersDesc)].filter((n) => n >= 2).sort((a, b) => b - a);
     if (sorted.length === 0) return;
     const ranges: Array<{ startIndex: number; endIndex: number }> = [];
@@ -282,13 +285,13 @@ export class GoogleSheetsRestClient implements GoogleSheetsApiPort {
       false,
       { idempotent: false },
     );
-  }
-  async ensureHeaderColumn(
+  };
+  ensureHeaderColumn = async (
     spreadsheetId: string,
     sheetName: string,
     headers: readonly string[],
     columnTitle: string,
-  ): Promise<number> {
+  ): Promise<number> => {
     const trimmed = columnTitle.trim();
     const targetNorm = normalizeHeaderKey(trimmed);
     const findMatch = (row: readonly string[]) =>
@@ -326,5 +329,5 @@ export class GoogleSheetsRestClient implements GoogleSheetsApiPort {
       currentHeaders = verified;
     }
     return currentHeaders.length;
-  }
+  };
 }

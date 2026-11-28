@@ -13,6 +13,7 @@ import type {
 import type { BluestacksSavedSettings, DiscoveredInstanceRecord } from '../bluestacks-store.js';
 import type { OcrRecognizer } from '../bluestacks-vision.js';
 import { queryHdPlayerProcessesViaWin32Helper, type RunProcessFn } from '../bluestacks-win32.js';
+import type { BluestacksEvidenceRecorder } from './bs-evidence-recorder.js';
 import {
   COMMON_CONF_PATHS,
   COMMON_INSTALL_DIRS,
@@ -54,13 +55,18 @@ export interface DeviceRuntimeContext {
   lastAdbStartServerAt: number;
   readonly serialRecoveryPromises: Map<string, Promise<void>>;
   readonly consecutiveAdbTimeoutsBySerial: Map<string, number>;
+  readonly evidenceRecorder?: BluestacksEvidenceRecorder;
   readonly runProcOverride?: RunProcessFn;
   readonly adbPathOverride?: string;
 }
 export function createDeviceRuntimeContext(
   repo: CompatibleRepository<BluestacksDeviceRepo>,
   ocr: OcrRecognizer,
-  overrides: { runProc?: RunProcessFn; adbPath?: string } = {},
+  overrides: {
+    runProc?: RunProcessFn;
+    adbPath?: string;
+    evidenceRecorder?: BluestacksEvidenceRecorder;
+  } = {},
 ): DeviceRuntimeContext {
   return {
     repo,
@@ -75,6 +81,7 @@ export function createDeviceRuntimeContext(
     lastAdbStartServerAt: 0,
     serialRecoveryPromises: new Map(),
     consecutiveAdbTimeoutsBySerial: new Map(),
+    ...(overrides.evidenceRecorder ? { evidenceRecorder: overrides.evidenceRecorder } : {}),
     ...(overrides.runProc ? { runProcOverride: overrides.runProc } : {}),
     ...(overrides.adbPath ? { adbPathOverride: overrides.adbPath } : {}),
   };

@@ -365,7 +365,12 @@ export function buildServerAppRoutes({
     () => targetMetadataRefresh.stopRefresh('groups'),
   );
   groupPosterService.setWorkboard(workboard);
-  const bsRuntime = createBluestacksRuntime(repository, featureExecution, groupPosterService);
+  const bsRuntime = createBluestacksRuntime(
+    repository,
+    featureExecution,
+    groupPosterService,
+    dataDir,
+  );
   refs.setBluestacksOcrClient(bsRuntime.ocrClient);
   const bluestacksService = bsRuntime.service;
   bluestacksService.setWorkboard(workboard);

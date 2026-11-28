@@ -3,6 +3,7 @@ import type {
   BluestacksBatchLoginState,
   BluestacksBumperMode,
   BluestacksDailyUsageOverview,
+  BluestacksEvidenceListResponse,
   BluestacksFolder,
   BluestacksHealthCheckState,
   BluestacksInstance,
@@ -34,7 +35,27 @@ export interface BluestacksActiveStepParam {
   caption?: string;
   mediaPath?: string;
   background?: string;
+  sourceMode?: 'direct' | 'resource-table';
+  combinationId?: string;
+  destination?: 'post' | 'story';
+  allowRepeat?: boolean;
+  count?: number;
 }
+export interface ActiveResourceMaterialLease {
+  caption: string;
+  mediaPath?: string;
+  mediaKind?: 'image' | 'video' | 'none';
+  background?: string;
+  commitSuccess(postId: string): Promise<void>;
+  cleanup(): Promise<void>;
+}
+export type AcquireActiveResourceMaterialFn = (input: {
+  combinationId: string;
+  accountId: string;
+  allowRepeat: boolean;
+  destination: 'post' | 'story';
+  signal: AbortSignal;
+}) => Promise<ActiveResourceMaterialLease | null>;
 export interface BluestacksActiveRunnerPort {
   run(
     instanceId: string,
@@ -54,6 +75,7 @@ export interface BluestacksActiveRunnerPort {
       ) =>
         | Promise<{ allowed: boolean; reason: string | null }>
         | { allowed: boolean; reason: string | null };
+      acquireActiveResourceMaterial?: AcquireActiveResourceMaterialFn;
       recordPostResult?: (entry: {
         status: 'success' | 'failed';
         isStory: boolean;
@@ -120,10 +142,17 @@ export interface BluestacksInviterRunnerPort {
     },
   ): Promise<{ invited: number; skippedGroups: number; notes: string[] }>;
 }
+export interface BluestacksEvidenceStorePort {
+  list(): Promise<BluestacksEvidenceListResponse>;
+  readImage(fileName: string): Promise<Buffer | null>;
+  clear(): Promise<number>;
+}
 export interface BluestacksExtraRunners {
   activeRunner?: BluestacksActiveRunnerPort;
   posterRunner?: BluestacksPosterRunnerPort;
   inviterRunner?: BluestacksInviterRunnerPort;
+  evidenceStore?: BluestacksEvidenceStorePort;
+  acquireActiveResourceMaterial?: AcquireActiveResourceMaterialFn;
   listCombinations?: () => Promise<SavedCombination[]> | SavedCombination[];
   listPosterMaterials?: () => Promise<PosterMaterial[]> | PosterMaterial[];
   ensurePosterMaterialLocal?: (material: PosterMaterial) => Promise<PosterMaterial>;

@@ -1,6 +1,6 @@
 import { ActivityStatsResponseSchema, type ActivityStatsQuery } from '../shared/activity-stats.js';
 import type { AutoSchedulerState } from '../shared/auto-scheduler.js';
-import type { BluestacksState } from '../shared/bluestacks.js';
+import type { BluestacksEvidenceListResponse, BluestacksState } from '../shared/bluestacks.js';
 import {
   BridgeConnectionHealth,
   BridgeConnectionRecoveryResult,
@@ -366,6 +366,11 @@ export const api = {
     j<BluestacksState>('/bluestacks/state' + (refresh ? '?refresh=1' : ''), undefined, 15_000, sig),
   bluestacksAction: (act: string, b: unknown = {}) =>
     j<BluestacksState>('/bluestacks/' + act, b, 90_000),
+  bluestacksEvidence: (sig?: Sig) =>
+    j<BluestacksEvidenceListResponse>('/bluestacks/evidence', undefined, 10_000, sig),
+  clearBluestacksEvidence: () => j<{ cleared: number }>('/bluestacks/evidence/clear', {}, 10_000),
+  bluestacksEvidenceImageUrl: (fileName: string) =>
+    `/api/workspace/bluestacks/evidence/${encodeURIComponent(fileName)}`,
   autoSchedulerState: (sig?: Sig) =>
     j<AutoSchedulerState>('/auto-scheduler/state', undefined, 15_000, sig),
   autoSchedulerAction: (act: string, b: unknown = {}) =>

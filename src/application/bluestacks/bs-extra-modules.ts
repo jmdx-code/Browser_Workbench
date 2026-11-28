@@ -196,6 +196,9 @@ export function createBsActiveCallbacks(
         }),
       );
     },
+    ...(ctx.extra?.acquireActiveResourceMaterial
+      ? { acquireActiveResourceMaterial: ctx.extra.acquireActiveResourceMaterial }
+      : {}),
     onProgressDelta: (d) =>
       void ignoreError(ctx.extra?.recordActiveProgress?.({ profileId: id, ...d, at: Date.now() })),
   };
@@ -346,10 +349,16 @@ const describeBsActiveStep = (s: BluestacksActiveStepParam): string =>
       : s.type === 'marketplace'
         ? `浏览商城 (${s.durationMinutes ?? 3}分)`
         : s.type === 'friends'
-          ? `接受好友 (${s.maxAccepts ?? 5}个)`
+          ? s.friendAction === 'add_suggested'
+            ? `加推荐好友 (${s.maxAccepts ?? 5}个)`
+            : `接受好友 (${s.maxAccepts ?? 5}个)`
           : s.type === 'story'
-            ? '发布快拍'
-            : '发时间线贴';
+            ? s.sourceMode === 'resource-table'
+              ? `资源表发快拍 (${s.count ?? 1}条)`
+              : '发布快拍'
+            : s.sourceMode === 'resource-table'
+              ? `资源表发帖 (${s.count ?? 1}条)`
+              : '发时间线贴';
 export function materializeActiveSteps(plan: {
   baseSteps: readonly BluestacksActiveStepParam[];
   rounds: number;
@@ -383,8 +392,7 @@ export async function resolveActivePlan(
       400,
     );
   const baseSteps: BluestacksActiveStepParam[] = [];
-  let skippedPost = 0;
-  let skippedFriend = 0;
+  let unsupportedDirPost = 0;
   for (const s of saved.steps) {
     if (s.type === 'feed')
       baseSteps.push({
@@ -404,26 +412,39 @@ export async function resolveActivePlan(
           : {}),
       });
     else if (s.type === 'friends') {
-      if (s.friendAction === 'add_suggested') skippedFriend++;
-      else
-        baseSteps.push({
-          type: 'friends',
-          friendAction: 'accept',
-          durationMinutes: s.durationMinutes,
-          maxAccepts:
-            s.acceptMode === 'all' ? Math.max(50, s.maxAccepts ?? 50) : (s.maxAccepts ?? 5),
-        });
-    } else if (s.type === 'post') skippedPost++;
+      baseSteps.push({
+        type: 'friends',
+        friendAction: s.friendAction === 'add_suggested' ? 'add_suggested' : 'accept',
+        durationMinutes: s.durationMinutes,
+        maxAccepts:
+          s.friendAction === 'add_suggested'
+            ? (s.maxAccepts ?? 5)
+            : s.acceptMode === 'all'
+              ? Math.max(50, s.maxAccepts ?? 50)
+              : (s.maxAccepts ?? 5),
+      });
+    } else if (s.type === 'post') {
+      if (s.resourceMode !== 'table') {
+        unsupportedDirPost++;
+        continue;
+      }
+      const dest: 'post' | 'story' = s.destination === 'story' ? 'story' : 'post';
+      baseSteps.push({
+        type: dest,
+        sourceMode: 'resource-table',
+        combinationId: input.combinationId,
+        destination: dest,
+        allowRepeat: Boolean(s.allowRepeat),
+        count: Math.max(1, s.count ?? 1),
+      });
+    }
   }
   if (!baseSteps.length) {
-    const friendOnly = skippedFriend > 0 && !skippedPost;
     failError(
-      friendOnly ? 'BLUESTACKS_UNSUPPORTED_STEP' : 'COMBINATION_EMPTY',
-      friendOnly
-        ? '蓝蝶端暂不支持「加推荐好友」，请改在浏览器端「活跃账号」执行'
-        : skippedPost > 0
-          ? '该组合仅包含需资源表的发帖/快拍或蓝蝶暂不支持的步骤，请改用「蓝蝶小组发帖」或上方「快捷单步」'
-          : '该组合中没有可在蓝蝶执行的步骤',
+      'COMBINATION_EMPTY',
+      unsupportedDirPost > 0
+        ? '该组合发帖步骤使用了本地目录模式，请切换为组合资源表或使用上方快捷单步'
+        : '该组合中没有可在蓝蝶执行的步骤',
       400,
     );
   }

@@ -714,7 +714,14 @@ export class BluestacksGroupBumperRunner {
           if (detectHomeTabBar(xml)) continue;
           bar = extractActionBars(xml)[0] ?? null;
         }
-        if (!bar) continue;
+        if (!bar) {
+          await ops.captureFailureEvidence?.(
+            'bumper-direct-no-bar',
+            `直达顶贴未找到操作栏: ${post.postId}`,
+            { xml, png, ocrText: screenText },
+          );
+          continue;
+        }
         const wantLike =
           !(await isReactionButtonActive(png, bar.likeBounds)) &&
           Math.random() * 100 < settings.likeProbability;
