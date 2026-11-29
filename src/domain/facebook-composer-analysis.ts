@@ -40,16 +40,33 @@ export function observeFacebookComposerSurface(page: PageProjection, _locale?: F
   const reviews = nodes('composerReviewDialogs'),
     heading = nodes('composerReviewHeadings'),
     headingText = heading[0]?.text ?? '',
-    reviewEnabled =
-      page.rows.some((r) => r.key === 'composerReviewDisabled') &&
-      !nodes('composerReviewDisabled').length,
+    reviewDialogLabel = reviews[0]?.attributes['aria-label'] ?? '',
+    headerOnlyPostSettings =
+      reviews.length === 1 &&
+      FACEBOOK_POST_SETTINGS_LABELS.some((l) => l === reviewDialogLabel) &&
+      heading.length === 1 &&
+      FACEBOOK_POST_SETTINGS_LABELS.some((l) => l === headingText) &&
+      nodes('composerReviewSubmits').length === 0 &&
+      nodes('composerSubmits').length === 1 &&
+      Boolean(nodes('composerSubmits')[0]?.visible),
+    reviewSubmitNodes = headerOnlyPostSettings
+      ? nodes('composerSubmits')
+      : nodes('composerReviewSubmits'),
+    reviewDisabledKey = headerOnlyPostSettings
+      ? 'composerDisabledActions'
+      : 'composerReviewDisabled',
+    reviewLabel = () => reviewSubmitNodes[0]?.attributes['aria-label'] ?? '',
+    reviewEnabled = headerOnlyPostSettings
+      ? page.rows.some((r) => r.key === reviewDisabledKey) &&
+        !nodes(reviewDisabledKey).some((n) => n.attributes['aria-label'] === reviewLabel())
+      : page.rows.some((r) => r.key === reviewDisabledKey) && !nodes(reviewDisabledKey).length,
     hasBase = () => uniq('composerDialogs') && uniq('composerForms'),
     hasReview = () =>
       hasBase() &&
       uniq('composerReviewDialogs') &&
       uniq('composerReviewHeadings') &&
-      uniq('composerReviewSubmits'),
-    reviewLabel = () => nodes('composerReviewSubmits')[0]?.attributes['aria-label'] ?? '',
+      reviewSubmitNodes.length === 1 &&
+      Boolean(reviewSubmitNodes[0]?.visible),
     reviewRes = (
       scope: string,
       textCSS: string,

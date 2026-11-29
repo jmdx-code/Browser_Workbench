@@ -264,7 +264,7 @@ function projectBrowsePageEntry(
     marketplaceCategories: fm.marketplaceCategories,
     marketplaceUnavailable: fm.marketplaceUnavailable,
     marketplaceItems: [...new Set(fm.items)]
-      .slice(0, 8)
+      .slice(0, 24)
       .map((item) => 'https://www.facebook.com' + item.replace(/\/?$/, '/')),
     structure: {
       scrollRoots: feed.scrolling.slice(0, 4).map((el) => {
@@ -385,7 +385,7 @@ export const FacebookBrowsePage = z
       .strict()
       .nullable()
       .optional(),
-    marketplaceItems: z.array(z.string().max(2048)).max(8).optional(),
+    marketplaceItems: z.array(z.string().max(2048)).max(24).optional(),
     marketplaceUnavailable: z.boolean().optional(),
     marketplaceCategories: z.array(z.string().max(2048)).max(32).optional(),
     joinedGroups: z

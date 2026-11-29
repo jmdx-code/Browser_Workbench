@@ -225,7 +225,9 @@ export class KernelRpcSession {
     ) {
       const level =
         /^(?:connect-error:|execution-error:|rpc-error:)/.test(event) &&
-        !/Cannot find (?:default execution )?context|Execution context was destroyed/i.test(event)
+        !/Cannot find (?:default execution )?context|Execution context was destroyed|KERNEL_INITIAL_DOCUMENT_PENDING/i.test(
+          event,
+        )
           ? 'ERROR'
           : 'WARN';
       this.diag(level, 'KERNEL_SESSION_TRACE', event, { owner: this.owner, access: this.access });

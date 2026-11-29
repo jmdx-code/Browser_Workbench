@@ -18,7 +18,9 @@ function projectComposerAudienceEntry(createRt: typeof createDomEvalRuntime) {
   const allEditors = Array.from(
     document.querySelectorAll('[role="dialog"]:has(form [role="textbox"][contenteditable="true"])'),
   );
-  const editors = allEditors.filter(vis);
+  const editors = allEditors
+    .filter(vis)
+    .filter((el, _idx, arr) => !arr.some((child) => child !== el && el.contains(child)));
   const fullEditors = /^\/post\/create\/?$/.test(location.pathname)
     ? Array.from(
         document.querySelectorAll(
@@ -38,13 +40,15 @@ function projectComposerAudienceEntry(createRt: typeof createDomEvalRuntime) {
     boxes.length === 1 && boxes[0]?.textContent === '' && !boxes[0]?.querySelector('img,video,a');
   const box = boxes[0];
   const groups = Array.from(
-    document.querySelectorAll('[role="radiogroup"][aria-label="Select audience"]'),
+    document.querySelectorAll(
+      '[role="radiogroup"]:is([aria-label="Select audience"],[aria-label="选择分享对象"],[aria-label="選擇分享對象"],[aria-label="选择受众"],[aria-label="選擇受眾"])',
+    ),
   ).filter(vis);
   const group = groups.length === 1 ? groups[0] : undefined;
   const menu = group?.closest('[role="dialog"]');
   const menus = Array.from(
     document.querySelectorAll(
-      '[role="dialog"]:has([role="radiogroup"][aria-label="Select audience"])',
+      '[role="dialog"]:has([role="radiogroup"]:is([aria-label="Select audience"],[aria-label="选择分享对象"],[aria-label="選擇分享對象"],[aria-label="选择受众"],[aria-label="選擇受眾"]))',
     ),
   ).filter(vis);
   let phase: 'COMPOSER' | 'MENU' | 'UNAVAILABLE' = 'UNAVAILABLE';
@@ -56,25 +60,42 @@ function projectComposerAudienceEntry(createRt: typeof createDomEvalRuntime) {
   let confirmEnabled = false;
   if (root && group && menu === root && menus.length === 1 && draftEmpty) {
     const headings = Array.from(menu.querySelectorAll('h2')).filter(
-      (e) => vis(e) && e.textContent === 'Post audience',
+      (e) =>
+        vis(e) &&
+        ['Post audience', '帖子受众', '貼文分享對象', '分享对象'].includes(
+          (e.textContent ?? '').trim(),
+        ),
     );
     const self = Array.from(group.querySelectorAll<HTMLInputElement>('input[type="radio"]')).filter(
-      (e) =>
-        e.labels?.length === 1 &&
-        e.labels[0]?.textContent?.trim() === 'Only me' &&
-        vis(e.labels[0]),
+      (e) => {
+        const lbl = e.labels?.length === 1 ? e.labels[0] : undefined;
+        return Boolean(
+          lbl &&
+          ['Only me', '仅限自己', '仅自己', '只限本人', '僅限自己'].includes(
+            lbl.textContent?.trim() ?? '',
+          ) &&
+          vis(lbl),
+        );
+      },
     );
     const defaults = Array.from(
       menu.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
-    ).filter(
-      (e) =>
-        e.labels?.length === 1 &&
-        e.labels[0]?.textContent?.trim() === 'Set as default audience.' &&
-        vis(e.labels[0]),
-    );
+    ).filter((e) => {
+      const lbl = e.labels?.length === 1 ? e.labels[0] : undefined;
+      return Boolean(
+        lbl &&
+        [
+          'Set as default audience.',
+          '设为默认受众。',
+          '设为默认分享对象。',
+          '設為預設分享對象。',
+        ].includes(lbl.textContent?.trim() ?? '') &&
+        vis(lbl),
+      );
+    });
     const done = Array.from(
       menu.querySelectorAll(
-        '[role="button"]:is([aria-label="Done with privacy audience selection and close dialog"],[aria-label="Done"])',
+        '[role="button"]:is([aria-label="Done with privacy audience selection and close dialog"],[aria-label="Done"],[aria-label="完成"],[aria-label="保存"],[aria-label="儲存"])',
       ),
     ).filter(vis);
     const selfControl = self[0];
@@ -103,25 +124,34 @@ function projectComposerAudienceEntry(createRt: typeof createDomEvalRuntime) {
   } else if (root && boxes.length === 1 && box && vis(box) && groups.length === 0) {
     const controls = Array.from(
       root.querySelectorAll(
-        '[role="button"][aria-label^="Edit privacy. Sharing with "],[role="button"][aria-label^="编辑隐私设置。分享对象："]',
+        '[role="button"][aria-label^="Edit privacy. Sharing with "],[role="button"][aria-label^="Edit audience. Currently sharing with "],[role="button"][aria-label^="编辑隐私设置。分享对象："],[role="button"][aria-label^="編輯隱私設定。分享對象："]',
       ),
     ).filter(vis);
     const control = controls[0];
     if (controls.length === 1 && control) {
-      const label = control.getAttribute('aria-label')?.trim();
-      const text = control.textContent?.trim();
+      const label = control.getAttribute('aria-label')?.trim() ?? '';
+      const text = control.textContent?.trim() ?? '';
       phase = 'COMPOSER';
-      if (
-        enabled(control) &&
-        ((label === 'Edit privacy. Sharing with Only me.' && text === 'Only me') ||
-          (label === '编辑隐私设置。分享对象：仅限自己。' && text === '仅限自己'))
-      )
+      const selfLabels = new Set([
+        'Edit privacy. Sharing with Only me.',
+        'Edit audience. Currently sharing with Only me.',
+        '编辑隐私设置。分享对象：仅限自己。',
+        '编辑隐私设置。分享对象：仅自己。',
+        '編輯隱私設定。分享對象：只限本人。',
+        '編輯隱私設定。分享對象：僅限自己。',
+      ]);
+      const selfTexts = new Set(['Only me', '仅限自己', '仅自己', '只限本人', '僅限自己']);
+      if (enabled(control) && selfLabels.has(label) && selfTexts.has(text)) {
         audience = 'SELF';
+      }
       openEnabled =
         draftEmpty &&
         enabled(control) &&
         !!text &&
-        label === 'Edit privacy. Sharing with ' + text + '.';
+        (label === 'Edit privacy. Sharing with ' + text + '.' ||
+          label === 'Edit audience. Currently sharing with ' + text + '.' ||
+          label === '编辑隐私设置。分享对象：' + text + '。' ||
+          label === '編輯隱私設定。分享對象：' + text + '。');
     }
   }
   const nativeOpen = Array.from(root?.querySelectorAll('[role="button"],button') ?? []).filter(
@@ -159,14 +189,21 @@ function projectComposerAudienceEntry(createRt: typeof createDomEvalRuntime) {
     (el) => !nativeMenus.some((child) => child !== el && el.contains(child)),
   );
   // Native modal privacy can aria-hide the unchanged composer behind it.
-  if (!root && leafMenus.length === 1 && allEditors.length === 1) {
-    root = allEditors[0];
-    root?.setAttribute('data-wb-audience-composer', '1');
-    boxes = Array.from(
-      root?.querySelectorAll('form [role="textbox"][contenteditable="true"]') ?? [],
+  if (!root && leafMenus.length === 1) {
+    const leafEditors = allEditors.filter(
+      (el) => !allEditors.some((child) => child !== el && el.contains(child)),
     );
-    draftEmpty =
-      boxes.length === 1 && boxes[0]?.textContent === '' && !boxes[0]?.querySelector('img,video,a');
+    if (leafEditors.length === 1) {
+      root = leafEditors[0];
+      root?.setAttribute('data-wb-audience-composer', '1');
+      boxes = Array.from(
+        root?.querySelectorAll('form [role="textbox"][contenteditable="true"]') ?? [],
+      );
+      draftEmpty =
+        boxes.length === 1 &&
+        boxes[0]?.textContent === '' &&
+        !boxes[0]?.querySelector('img,video,a');
+    }
   }
   let selfAvailable: boolean | undefined;
   if (root && draftEmpty && leafMenus.length === 1 && leafMenus[0]) {

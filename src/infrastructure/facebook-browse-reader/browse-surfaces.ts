@@ -161,18 +161,18 @@ export function createBrowseRuntime(createRt: typeof createDomEvalRuntime): Brow
         )
       );
     },
-    blockingDialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(
-      (dlg) => isBlockingBrowseDialog(dlg) && !isMarketplaceItemModal(dlg),
-    ),
+    blockingDialogs = Array.from(
+      document.querySelectorAll('[role="dialog"], [aria-modal="true"]'),
+    ).filter((dlg) => isBlockingBrowseDialog(dlg) && !isMarketplaceItemModal(dlg)),
     dialogs = blockingDialogs.length > 0;
   clearDataAttrs(['data-wb-browse-dialog-dismiss']);
   let dialogDismissCSS: typeof FACEBOOK_BROWSE_DIALOG_DISMISS_CSS | null = null;
   if (dialogs) {
     const dangerousRe = /删除|刪除|Delete|注销|註銷|Deactivate|退出|登出|Log\s*Out|Sign\s*Out/i,
       primaryLabelRe =
-        /^(?:关闭|關閉|Close|Dismiss|以后再说|稍后|稍後|Not\s*Now|ပိတ်ရန်|ပိတ်ပါ|နောက်မှ|မလုပ်တော့ပါ|Đóng|Lúc\s*khác|ปิด|ไม่ใช่ตอนนี้)$/i,
+        /^(?:关闭|關閉|Close|Dismiss|Discard|放弃|放棄|以后再说|稍后|稍後|Not\s*Now|ပိတ်ရန်|ပိတ်ပါ|နောက်မှ|မလုပ်တော့ပါ|Đóng|Lúc\s*khác|ปิด|ไม่ใช่ตอนนี้)$/i,
       secondaryLabelRe =
-        /^(?:关闭|關閉|Close|Dismiss|以后再说|稍后|稍後|Not\s*Now|继续|繼續|Continue|知道了|Got\s*it|OK|确定|確定|取消|Cancel|ပိတ်ရန်|ပိတ်ပါ|နောက်မှ|ဆက်လုပ်ရန်|အိုကေ|မလုပ်တော့ပါ|Đóng|Lúc\s*khác|Tiếp\s*tục|ปิด|ไม่ใช่ตอนนี้|ดำเนินการต่อ|ตกลง)$/i,
+        /^(?:关闭|關閉|Close|Dismiss|Discard|放弃|放棄|以后再说|稍后|稍後|Not\s*Now|继续|繼續|Continue|知道了|Got\s*it|OK|确定|確定|取消|Cancel|ပိတ်ရန်|ပိတ်ပါ|နောက်မှ|ဆက်လုပ်ရန်|အိုကေ|မလုပ်တော့ပါ|Đóng|Lúc\s*khác|Tiếp\s*tục|ปิด|ไม่ใช่ตอนนี้|ดำเนินการต่อ|ตกลง)$/i,
       candidates: { el: Element; priority: number }[] = [];
     for (const dlg of blockingDialogs)
       for (const btn of Array.from(dlg.querySelectorAll('[role="button"],button')).slice(0, 80)) {
@@ -616,10 +616,12 @@ export function readBrowseFriendsAndMarket(rt: BrowseRuntime): BrowseFriendsAndM
             !/^https:\/\/www\.facebook\.com\/marketplace\/item\/\d{1,30}\/?(?:[?#].*)?$/.test(href)
           )
             return false;
+          const img = el.querySelector('img, svg');
           return (
             visibleArea(el) > 0 ||
             (el.firstElementChild ? visibleArea(el.firstElementChild) > 0 : false) ||
-            (el.parentElement ? visibleArea(el.parentElement) > 0 : false)
+            (el.parentElement ? visibleArea(el.parentElement) > 0 : false) ||
+            (img ? visibleArea(img) > 0 : false)
           );
         })
         .map((el) => new URL((el as HTMLAnchorElement).href).pathname)
@@ -960,12 +962,12 @@ export function readBrowseGroupsSurface(rt: BrowseRuntime): BrowseGroupsSnapshot
     const text = (dlg.textContent ?? '').replace(/\s+/g, ' ').trim();
     const hasInputs = Boolean(
       dlg.querySelector(
-        'textarea, input[type="text"], input[type="radio"], input[type="checkbox"]',
+        'textarea, input[type="text"], input[type="radio"], input[type="checkbox"], [role="radio"], [role="checkbox"]',
       ),
     );
     return (
       hasInputs &&
-      /(?:Answer\s+questions|Membership\s+questions|Pending\s+questions|回答问题|回答問題|入群问题|社團問題|管理员问题|管理員問題|提交答案|Submit\s+answers)/i.test(
+      /(?:Answer\s+questions|Membership\s+questions|Pending\s+questions|Group\s+rules|Agree\s+to(?:\s+the)?\s+rules|Submit\s+answers|回答问题|回答問題|入群问题|社團問題|管理员问题|管理員問題|小组规则|社團規則|提交答案|မေးခွန်း|စည်းကမ်း|အဖွဲ့ဝင်)/i.test(
         text,
       )
     );

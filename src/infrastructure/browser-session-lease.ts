@@ -156,6 +156,9 @@ export async function withBrowserSession<T>(
       ) {
         throw Error('BROWSER_CONNECTION_LOST');
       }
+      if (currentConnection?.failureReason === 'KERNEL_DEBUGGER_CANCELED_BY_USER') {
+        throw Error('FACEBOOK_EXECUTION_CONTEXT_LOST');
+      }
     };
     guard();
     const prepared = await prepareFacebookWorkspace(

@@ -114,7 +114,7 @@ export const facebookUILabelSelector = (labels: readonly string[]) =>
   [...new Set(labels)].map((l) => '[aria-label=' + JSON.stringify(l) + ']').join(', ') +
   ')';
 export const FACEBOOK_COMPOSER_SCOPE =
-  '[role="dialog"]:has(form [role="textbox"][contenteditable="true"])';
+  '[role="dialog"]:has(form [role="textbox"][contenteditable="true"]):not(:has([role="dialog"] form [role="textbox"][contenteditable="true"]))';
 export const FACEBOOK_COMPOSER_TEXT = 'form [role="textbox"][contenteditable="true"]';
 export const FACEBOOK_COMPOSER_FILES =
   'form input[type="file"][multiple][accept*="image/"][accept*="video/"]';

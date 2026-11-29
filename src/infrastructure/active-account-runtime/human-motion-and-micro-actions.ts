@@ -9,6 +9,7 @@ import type { BrowsePage } from '../facebook-browse-reader.js';
 import { readBumperShareDialog } from '../group-bumper-effects.js';
 import { observeBumperStoryShareGraphql } from '../group-bumper/bumper-core.js';
 import type { WorkspaceStorePort } from '../persistence-port.js';
+import { serializeDomEval, type createDomEvalRuntime } from '../shared-dom-eval-runtime.js';
 import { revealBrowseControl } from './browse-dom-helpers.js';
 
 const REACTION_MARKER_ATTR = 'data-wb-micro-reaction';
@@ -21,7 +22,85 @@ const isTransientContextError = (err: unknown): boolean =>
     err instanceof Error ? err.message : String(err ?? ''),
   );
 
-async function safeCloseTopDialog(lease: BrowserSessionLease): Promise<void> {
+export function selectVisibleActiveMain(): HTMLElement | null {
+  const isAncestorHidden = (el: Element): boolean => {
+    for (
+      let cur: Element | null = el;
+      cur && cur !== document.documentElement;
+      cur = cur.parentElement
+    ) {
+      if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return true;
+      const st = getComputedStyle(cur);
+      if (
+        st.display === 'none' ||
+        st.visibility === 'hidden' ||
+        Number.parseFloat(st.opacity || '1') === 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const mains = Array.from(document.querySelectorAll<HTMLElement>('main, [role="main"]'));
+  let best: HTMLElement | null = null;
+  let bestArea = 0;
+  for (const m of mains) {
+    if (isAncestorHidden(m)) continue;
+    const r = m.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const area = r.width * r.height;
+    if (area > bestArea) {
+      bestArea = area;
+      best = m;
+    }
+  }
+  return best;
+}
+
+function scrollActiveMainFallbackEntry(
+  _rt: typeof createDomEvalRuntime,
+  pickMain: typeof selectVisibleActiveMain,
+  dy: number,
+): void {
+  const beforeWin = window.scrollY;
+  window.scrollBy(0, dy);
+  if (Math.abs(window.scrollY - beforeWin) >= 40) return;
+  const main = pickMain();
+  const ancestors: HTMLElement[] = [];
+  for (
+    let cur = main?.parentElement ?? null;
+    cur && cur !== document.body;
+    cur = cur.parentElement
+  ) {
+    ancestors.push(cur);
+  }
+  const candidates = main
+    ? [main, ...Array.from(main.querySelectorAll<HTMLElement>('div')).slice(0, 320), ...ancestors]
+    : Array.from(document.querySelectorAll<HTMLElement>('div')).slice(0, 120);
+  const rawScrollers = candidates.filter(
+    (el) =>
+      el.scrollHeight > el.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(el).overflowY),
+  );
+  const sized = rawScrollers
+    .map((el) => {
+      const r = el.getBoundingClientRect();
+      return { el, w: r.width, h: r.height, area: r.width * r.height };
+    })
+    .sort((a, b) => b.area - a.area);
+  const best =
+    sized.find((row) => row.w >= 200 && row.h >= 200)?.el ?? sized[0]?.el ?? rawScrollers[0];
+  if (best) best.scrollTop += dy;
+}
+
+export const scrollActiveMainFallback = serializeDomEval<(dy: number) => void>(
+  'scrollActiveMainFallback',
+  scrollActiveMainFallbackEntry,
+  { selectVisibleActiveMain },
+);
+
+export async function safeCloseTopDialog(lease: BrowserSessionLease): Promise<void> {
+  const safeUrl = () => (typeof lease.page.url === 'function' ? lease.page.url() : '');
+  const startedOnItem = /\/marketplace\/item(?:\/|$)/i.test(safeUrl());
   for (let attempt = 0; attempt < 3; attempt++) {
     const open = await lease.page
       .evaluate(() => {
@@ -52,6 +131,10 @@ async function safeCloseTopDialog(lease: BrowserSessionLease): Promise<void> {
             });
             const top = dialogs[dialogs.length - 1];
             if (!top) return false;
+            const dangerousRx =
+              /删除|刪除|Delete|注销|註銷|Deactivate|退出|登出|Log\s*Out|Sign\s*Out/i;
+            const dismissRx =
+              /^(?:Close|Dismiss|Cancel|Not\s*Now|Got\s*it|Discard|关闭|關閉|取消|以后再说|稍后|稍後|知道了|放弃|放棄|Đóng|Lúc\s*khác|ปิด|ไม่ใช่ตอนนี้|ပိတ်ပါ|ပိတ်ရန်|နောက်မှ|မလုပ်တော့ပါ)$/i;
             const closeBtn = Array.from(
               top.querySelectorAll<HTMLElement>('[role="button"], button'),
             ).find((b) => {
@@ -60,7 +143,7 @@ async function safeCloseTopDialog(lease: BrowserSessionLease): Promise<void> {
               const lbl = (b.getAttribute('aria-label') || b.textContent || '')
                 .replace(/\s+/g, ' ')
                 .trim();
-              return /^(?:Close|Dismiss|关闭|關閉|取消|Cancel|Đóng|ปิด|ပိတ်ပါ)$/i.test(lbl);
+              return !dangerousRx.test(lbl) && dismissRx.test(lbl);
             });
             if (closeBtn) {
               closeBtn.click();
@@ -69,12 +152,15 @@ async function safeCloseTopDialog(lease: BrowserSessionLease): Promise<void> {
             return false;
           })
           .catch(() => false);
-        if (!closedByBtn) {
+        if (!closedByBtn || attempt >= 1) {
           await lease.page.keyboard.press('Escape').catch(() => {});
         }
       })
       .catch(() => {});
-    await sleepAbortable(220, lease.signal).catch(() => {});
+    await sleepAbortable(280, lease.signal).catch(() => {});
+    if (startedOnItem && !/\/marketplace\/item(?:\/|$)/i.test(safeUrl())) {
+      return;
+    }
   }
 }
 
@@ -127,24 +213,7 @@ export async function humanSmoothScroll(
 
     const afterY = hasRealPage ? await lease.page.evaluate(() => window.scrollY).catch(() => 0) : 0;
     if (hasRealPage && totalDeltaY > 60 && Math.abs(afterY - beforeY) < 40) {
-      await lease.page
-        .evaluate((dy) => {
-          const beforeWin = window.scrollY;
-          window.scrollBy(0, dy);
-          if (Math.abs(window.scrollY - beforeWin) >= 40) return;
-          const mains = Array.from(document.querySelectorAll<HTMLElement>('main, [role="main"]'));
-          const main = mains.find((m) => m.getBoundingClientRect().height > 0);
-          const candidates = main
-            ? [main, ...Array.from(main.querySelectorAll<HTMLElement>('div')).slice(0, 120)]
-            : [];
-          const scroller = candidates.find(
-            (el) =>
-              el.scrollHeight > el.clientHeight + 20 &&
-              /auto|scroll/.test(getComputedStyle(el).overflowY),
-          );
-          if (scroller) scroller.scrollTop += dy;
-        }, totalDeltaY)
-        .catch(() => {});
+      await lease.page.evaluate(scrollActiveMainFallback, totalDeltaY).catch(() => {});
     }
 
     if (
@@ -467,44 +536,44 @@ export async function browseCommentsReadOnly(
       await sleepAbortable(randInt(700, 1300), lease.signal);
 
       if (expandedReplies < 2 && Math.random() < 0.45) {
+        const expandRepliesInActiveMain = serializeDomEval<() => boolean>(
+          'expandRepliesInActiveMain',
+          (_rt: typeof createDomEvalRuntime, pickMain: typeof selectVisibleActiveMain) => {
+            const dialogs = Array.from(
+              document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]'),
+            ).filter((d) => d.getBoundingClientRect().height > 120);
+            const root = dialogs[dialogs.length - 1] ?? pickMain();
+            if (!root) return false;
+            const expandRx =
+              /^(?:View\s+(?:more|\d+)\s+(?:repl|comment)|查看(?:更多|其他|\d+\s*条)(?:回复|回覆|评论|留言))/iu;
+            const forbidRx = /like|react|reply|赞|讚|回复|回覆|心情/i;
+            const btn = Array.from(root.querySelectorAll<HTMLElement>('[role="button"], button'))
+              .slice(0, 160)
+              .find((b) => {
+                const r = b.getBoundingClientRect();
+                if (
+                  r.width <= 0 ||
+                  r.height <= 0 ||
+                  r.top < 60 ||
+                  r.bottom > window.innerHeight - 20
+                ) {
+                  return false;
+                }
+                const lbl = (b.getAttribute('aria-label') || b.textContent || '')
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                if (!lbl || forbidRx.test(lbl)) return false;
+                return expandRx.test(lbl);
+              });
+            if (!btn) return false;
+            btn.click();
+            return true;
+          },
+          { selectVisibleActiveMain },
+        );
         const didExpand = await lease
           .execOp('micro-expand-replies', async () =>
-            lease.page
-              .evaluate(() => {
-                const dialogs = Array.from(
-                  document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]'),
-                ).filter((d) => d.getBoundingClientRect().height > 120);
-                const root =
-                  dialogs[dialogs.length - 1] ?? document.querySelector('main, [role="main"]');
-                if (!root) return false;
-                const expandRx =
-                  /^(?:View\s+(?:more|\d+)\s+(?:repl|comment)|查看(?:更多|其他|\d+\s*条)(?:回复|回覆|评论|留言))/iu;
-                const forbidRx = /like|react|reply|赞|讚|回复|回覆|心情/i;
-                const btn = Array.from(
-                  root.querySelectorAll<HTMLElement>('[role="button"], button'),
-                )
-                  .slice(0, 160)
-                  .find((b) => {
-                    const r = b.getBoundingClientRect();
-                    if (
-                      r.width <= 0 ||
-                      r.height <= 0 ||
-                      r.top < 60 ||
-                      r.bottom > window.innerHeight - 20
-                    ) {
-                      return false;
-                    }
-                    const lbl = (b.getAttribute('aria-label') || b.textContent || '')
-                      .replace(/\s+/g, ' ')
-                      .trim();
-                    if (!lbl || forbidRx.test(lbl)) return false;
-                    return expandRx.test(lbl);
-                  });
-                if (!btn) return false;
-                btn.click();
-                return true;
-              })
-              .catch(() => false),
+            lease.page.evaluate(expandRepliesInActiveMain).catch(() => false),
           )
           .catch(() => false);
         if (didExpand) {
@@ -636,29 +705,32 @@ export async function glanceNotifications(lease: BrowserSessionLease): Promise<b
 }
 
 export async function toggleReelFollowingTab(lease: BrowserSessionLease): Promise<boolean> {
+  const clickFollowingTab = serializeDomEval<() => boolean>(
+    'clickFollowingTab',
+    (_rt: typeof createDomEvalRuntime, pickMain: typeof selectVisibleActiveMain) => {
+      const main = pickMain();
+      if (!main) return false;
+      const tab = Array.from(
+        main.querySelectorAll<HTMLElement>('[role="tab"], [role="button"], a[href]'),
+      )
+        .slice(0, 40)
+        .find((el) => {
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0 || r.top > 240) return false;
+          const lbl = (el.getAttribute('aria-label') || el.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          return /^(?:Following|已关注|追蹤中)$/i.test(lbl);
+        });
+      if (!tab) return false;
+      tab.click();
+      return true;
+    },
+    { selectVisibleActiveMain },
+  );
   const clicked = await lease
     .execOp('micro-reel-following-tab', async () =>
-      lease.page
-        .evaluate(() => {
-          const main = document.querySelector('main, [role="main"]');
-          if (!main) return false;
-          const tab = Array.from(
-            main.querySelectorAll<HTMLElement>('[role="tab"], [role="button"], a[href]'),
-          )
-            .slice(0, 40)
-            .find((el) => {
-              const r = el.getBoundingClientRect();
-              if (r.width <= 0 || r.height <= 0 || r.top > 240) return false;
-              const lbl = (el.getAttribute('aria-label') || el.textContent || '')
-                .replace(/\s+/g, ' ')
-                .trim();
-              return /^(?:Following|已关注|追蹤中)$/i.test(lbl);
-            });
-          if (!tab) return false;
-          tab.click();
-          return true;
-        })
-        .catch(() => false),
+      lease.page.evaluate(clickFollowingTab).catch(() => false),
     )
     .catch(() => false);
   if (clicked) {
@@ -668,27 +740,30 @@ export async function toggleReelFollowingTab(lease: BrowserSessionLease): Promis
 }
 
 export async function backtrackOneReel(lease: BrowserSessionLease): Promise<boolean> {
+  const clickPreviousReel = serializeDomEval<() => boolean>(
+    'clickPreviousReel',
+    (_rt: typeof createDomEvalRuntime, pickMain: typeof selectVisibleActiveMain) => {
+      const main = pickMain();
+      if (!main) return false;
+      const prev = Array.from(main.querySelectorAll<HTMLElement>('[role="button"], button')).find(
+        (el) => {
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          const lbl = (el.getAttribute('aria-label') || '').trim();
+          return /^(?:Previous\s+Card|Previous\s+reel|Previous\s+video|上一条|上一條|上一条视频|上一個連續短片)$/i.test(
+            lbl,
+          );
+        },
+      );
+      if (!prev) return false;
+      prev.click();
+      return true;
+    },
+    { selectVisibleActiveMain },
+  );
   try {
     await lease.execOp('micro-backtrack-reel', async () => {
-      const clickedPrev = await lease.page
-        .evaluate(() => {
-          const main = document.querySelector('main, [role="main"]');
-          if (!main) return false;
-          const prev = Array.from(
-            main.querySelectorAll<HTMLElement>('[role="button"], button'),
-          ).find((el) => {
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) return false;
-            const lbl = (el.getAttribute('aria-label') || '').trim();
-            return /^(?:Previous\s+Card|Previous\s+reel|Previous\s+video|上一条|上一條|上一条视频|上一個連續短片)$/i.test(
-              lbl,
-            );
-          });
-          if (!prev) return false;
-          prev.click();
-          return true;
-        })
-        .catch(() => false);
+      const clickedPrev = await lease.page.evaluate(clickPreviousReel).catch(() => false);
       if (!clickedPrev) {
         await lease.page.keyboard.press('ArrowUp').catch(() => {});
       }
@@ -705,26 +780,36 @@ export async function peekMarketplaceCategoryOrGallery(
   mode: 'category' | 'gallery',
 ): Promise<boolean> {
   if (mode === 'category') {
+    const clickMarketplaceCategory = serializeDomEval<() => boolean>(
+      'clickMarketplaceCategory',
+      (_rt: typeof createDomEvalRuntime, pickMain: typeof selectVisibleActiveMain) => {
+        const main = pickMain();
+        const roots = [
+          ...Array.from(document.querySelectorAll<HTMLElement>('[role="navigation"]')),
+          ...(main ? [main] : []),
+        ];
+        const links = roots
+          .flatMap((root) =>
+            Array.from(
+              root.querySelectorAll<HTMLAnchorElement>('a[href*="/marketplace/category/"]'),
+            ),
+          )
+          .filter((a) => {
+            const r = a.getBoundingClientRect();
+            return (
+              r.width > 0 && r.height > 0 && r.top >= 60 && r.bottom <= window.innerHeight - 20
+            );
+          });
+        const picked = links[Math.floor(Math.random() * Math.min(links.length, 8))];
+        if (!picked) return false;
+        picked.click();
+        return true;
+      },
+      { selectVisibleActiveMain },
+    );
     const clicked = await lease
       .execOp('micro-marketplace-category', async () =>
-        lease.page
-          .evaluate(() => {
-            const links = Array.from(
-              document.querySelectorAll<HTMLAnchorElement>(
-                '[role="navigation"] a[href*="/marketplace/category/"], main a[href*="/marketplace/category/"]',
-              ),
-            ).filter((a) => {
-              const r = a.getBoundingClientRect();
-              return (
-                r.width > 0 && r.height > 0 && r.top >= 60 && r.bottom <= window.innerHeight - 20
-              );
-            });
-            const picked = links[Math.floor(Math.random() * Math.min(links.length, 8))];
-            if (!picked) return false;
-            picked.click();
-            return true;
-          })
-          .catch(() => false),
+        lease.page.evaluate(clickMarketplaceCategory).catch(() => false),
       )
       .catch(() => false);
     if (clicked) await sleepAbortable(randInt(1200, 2400), lease.signal);
@@ -747,36 +832,41 @@ export async function peekMarketplaceCategoryOrGallery(
       )
       .catch(() => 0);
 
+  const clickMarketplaceGallery = serializeDomEval<() => boolean>(
+    'clickMarketplaceGallery',
+    (_rt: typeof createDomEvalRuntime, pickMain: typeof selectVisibleActiveMain) => {
+      const main = pickMain();
+      const roots = [
+        ...Array.from(
+          document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]'),
+        ).filter((d) => d.getBoundingClientRect().height > 120),
+        ...(main ? [main] : []),
+      ];
+      for (const root of roots) {
+        const btn = Array.from(root.querySelectorAll<HTMLElement>('[role="button"], button')).find(
+          (el) => {
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            const lbl = (el.getAttribute('aria-label') || '').trim();
+            return /^(?:Next\s*photo|Next\s*image|下一张|下一張|View\s*full)/i.test(lbl);
+          },
+        );
+        if (btn) {
+          btn.click();
+          return true;
+        }
+      }
+      return false;
+    },
+    { selectVisibleActiveMain },
+  );
+
   const beforeDialogCount = await countVisibleDialogs();
   let opened = false;
   try {
     opened = await lease
       .execOp('micro-marketplace-gallery', async () =>
-        lease.page
-          .evaluate(() => {
-            const roots = [
-              ...Array.from(
-                document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]'),
-              ).filter((d) => d.getBoundingClientRect().height > 120),
-              ...Array.from(document.querySelectorAll<HTMLElement>('main, [role="main"]')),
-            ];
-            for (const root of roots) {
-              const btn = Array.from(
-                root.querySelectorAll<HTMLElement>('[role="button"], button'),
-              ).find((el) => {
-                const r = el.getBoundingClientRect();
-                if (r.width <= 0 || r.height <= 0) return false;
-                const lbl = (el.getAttribute('aria-label') || '').trim();
-                return /^(?:Next\s*photo|Next\s*image|下一张|下一張|View\s*full)/i.test(lbl);
-              });
-              if (btn) {
-                btn.click();
-                return true;
-              }
-            }
-            return false;
-          })
-          .catch(() => false),
+        lease.page.evaluate(clickMarketplaceGallery).catch(() => false),
       )
       .catch(() => false);
     if (opened) await sleepAbortable(randInt(1200, 2200), lease.signal);
@@ -812,6 +902,8 @@ export async function trySharePostToStory(input: {
   if (spec.shareToStoryEnabled !== true) return false;
   if (page.likeTarget?.sponsored) return false;
   if (sessionCtx.sharedStoryContentIds.has(contentId)) return false;
+  const prob = (spec.shareToStoryProbability ?? 5) / 100;
+  if (Math.random() >= prob) return false;
   const shareBtnCSS = page.microTargets?.shareBtnCSS ?? null;
   if (!shareBtnCSS) {
     diag('BROWSE_STORY_SHARE_SKIP', {
@@ -820,8 +912,6 @@ export async function trySharePostToStory(input: {
     });
     return false;
   }
-  const prob = (spec.shareToStoryProbability ?? 5) / 100;
-  if (Math.random() >= prob) return false;
 
   const risk = await checkRisk('story-share');
   if (!risk.allowed) {

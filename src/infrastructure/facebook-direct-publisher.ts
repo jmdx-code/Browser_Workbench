@@ -33,6 +33,7 @@ import {
   returnToHomeSmoothly,
   type SessionNavContext,
 } from './active-account-runtime/facebook-spa-navigator.js';
+import { safeCloseTopDialog } from './active-account-runtime/human-motion-and-micro-actions.js';
 import { readFacebookAILabel } from './facebook-ai-label-reader.js';
 import { readFacebookBackground } from './facebook-background-reader.js';
 import { readFacebookComposerAudience } from './facebook-composer-audience.js';
@@ -250,21 +251,50 @@ async function findProfileTimelineComposerOpener(page: Page): Promise<string | n
       if (!main) return false;
       const promptRx =
         /(?:What['’]s on your mind|Write something|在想些什么|在想什麼|分享新鲜事|分享新鮮事|有什麼新鮮事|有什么新鲜事|Bạn đang nghĩ gì|คุณกำลังคิดอะไรอยู่|ဘာတွေတွေးနေလဲ)/i;
-      const btn = Array.from(main.querySelectorAll<HTMLElement>('[role="button"], button'))
-        .slice(0, 120)
-        .find((el) => {
-          if (el.closest('[role="article"]')) return false;
+      const banner = document.querySelector<HTMLElement>('[role="banner"]');
+      const minTop = banner
+        ? Math.max(56, Math.min(120, Math.round(banner.getBoundingClientRect().bottom))) + 8
+        : 68;
+      const rawCandidates = Array.from(
+        main.querySelectorAll<HTMLElement>('[role="button"], button'),
+      )
+        .slice(0, 320)
+        .filter((el) => {
+          if (el.closest('[role="article"], [aria-hidden="true"], [hidden]')) return false;
           const r = el.getBoundingClientRect();
-          if (r.width < 80 || r.height < 24 || r.top < 50 || r.bottom > window.innerHeight) {
+          if (r.width < 80 || r.height < 24) {
             return false;
           }
           const st = getComputedStyle(el);
-          if (st.display === 'none' || st.visibility === 'hidden') return false;
+          if (
+            st.display === 'none' ||
+            st.visibility === 'hidden' ||
+            Number.parseFloat(st.opacity || '1') === 0
+          ) {
+            return false;
+          }
           const txt = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`
             .replace(/\s+/g, ' ')
             .trim();
-          return promptRx.test(txt);
+          return txt.length > 0 && txt.length <= 120 && promptRx.test(txt);
         });
+      const candidates = rawCandidates.filter(
+        (el) => !rawCandidates.some((child) => child !== el && el.contains(child)),
+      );
+      let btn: HTMLElement | undefined;
+      for (const cand of candidates) {
+        cand.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const r = cand.getBoundingClientRect();
+        if (r.width < 80 || r.height < 24 || r.top < minTop) continue;
+        const cx = Math.max(1, Math.min(window.innerWidth - 2, Math.round(r.left + r.width / 2)));
+        const cy = Math.max(1, Math.min(window.innerHeight - 2, Math.round(r.top + r.height / 2)));
+        const hit = document.elementFromPoint(cx, cy);
+        if (!hit || hit === cand || cand.contains(hit) || hit.contains(cand)) {
+          btn = cand;
+          break;
+        }
+      }
+      if (!btn) btn = candidates[0];
       if (!btn) return false;
       btn.setAttribute(attr, 'composer-opener');
       return true;
@@ -352,7 +382,7 @@ async function publishTimelinePost(
       assertSafeUrl(lease.page.url());
     }
   }
-  if (!openerSel) {
+  const resolveHomeOpener = async (): Promise<string> => {
     const openerTarget = await pollUntilReady(
       lease,
       20,
@@ -364,15 +394,104 @@ async function publishTimelinePost(
       },
       'FACEBOOK_POST_OPENER_NOT_FOUND',
     );
-    openerSel = selectorOf(openerTarget);
+    return selectorOf(openerTarget);
+  };
+  const openViaHomeFallback = async () => {
+    await safeCloseTopDialog(lease).catch(() => {});
+    await navigateViaFacebookUI(lease.execOp, lease.page, lease.guard, lease.signal, 'home', {
+      fallbackUrl: 'https://www.facebook.com/',
+      capabilities: caps ?? undefined,
+      profileId: lease.profileId,
+      planId,
+      stepId: step.id,
+    });
+    assertSafeUrl(lease.page.url());
+    openerSel = await resolveHomeOpener();
+    await clickSelector(lease, 'open-composer-home-fallback', openerSel);
+  };
+  if (!openerSel) {
+    openerSel = await resolveHomeOpener();
   }
-  await clickSelector(lease, 'open-composer', openerSel);
+  const domClickOpenerFallback = async (sel: string) => {
+    await lease
+      .execOp('open-composer-dom-fallback', async () => {
+        const pt = await lease.page
+          .locator(sel)
+          .first()
+          .evaluate((el) => {
+            if (!(el instanceof HTMLElement)) return null;
+            el.scrollIntoView({ block: 'center', inline: 'nearest' });
+            const r = el.getBoundingClientRect();
+            const span = el.querySelector<HTMLElement>('span');
+            if (span) span.click();
+            el.click();
+            return {
+              x: Math.max(1, Math.min(window.innerWidth - 2, Math.round(r.left + r.width / 2))),
+              y: Math.max(1, Math.min(window.innerHeight - 2, Math.round(r.top + r.height / 2))),
+            };
+          })
+          .catch(() => null);
+        if (pt && typeof lease.page.mouse?.click === 'function') {
+          await lease.page.mouse.click(pt.x, pt.y).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  };
+  let openerClickFailed = false;
+  try {
+    await clickSelector(lease, 'open-composer', openerSel);
+  } catch (err) {
+    lease.guard();
+    if (onHomeUrl()) throw err;
+    openerClickFailed = true;
+    await domClickOpenerFallback(openerSel);
+  }
   await sleepAbortable(800, lease.signal);
+  if (!onHomeUrl()) {
+    const hasComposerOrAudienceOpen = async () => {
+      const postCheck = await readFacebookPostPage(lease.page, undefined, lease.guard).catch(
+        () => null,
+      );
+      if (postCheck?.surface) return true;
+      const audCheck = await readFacebookComposerAudience(lease.page, lease.guard).catch(
+        () => null,
+      );
+      return Boolean(audCheck && audCheck.phase !== 'UNAVAILABLE');
+    };
+    let opened = false;
+    for (let waitIdx = 0; waitIdx < 3; waitIdx++) {
+      if (await hasComposerOrAudienceOpen()) {
+        opened = true;
+        break;
+      }
+      await sleepAbortable(700, lease.signal);
+    }
+    if (!opened) {
+      if (!openerClickFailed) {
+        const retryOpener = await findProfileTimelineComposerOpener(lease.page);
+        if (retryOpener) {
+          await clickSelector(lease, 'open-composer-retry', retryOpener).catch(() =>
+            domClickOpenerFallback(retryOpener),
+          );
+          await sleepAbortable(900, lease.signal);
+          opened = await hasComposerOrAudienceOpen();
+        }
+      }
+      if (!opened) {
+        await openViaHomeFallback();
+        await sleepAbortable(800, lease.signal);
+      }
+    }
+  }
   if (step.spec.audience === 'self') {
+    let verifiedSelf = false;
     for (let i = 0; i < 16; i++) {
       lease.guard();
       const audience = await readFacebookComposerAudience(lease.page, lease.guard);
-      if (audience.audience === 'SELF' && audience.phase === 'COMPOSER') break;
+      if (audience.audience === 'SELF' && audience.phase === 'COMPOSER') {
+        verifiedSelf = true;
+        break;
+      }
       if (audience.ready === 'loading') {
         await sleepAbortable(700, lease.signal);
         continue;
@@ -395,6 +514,12 @@ async function publishTimelinePost(
         continue;
       }
       await sleepAbortable(700, lease.signal);
+    }
+    if (!verifiedSelf) {
+      const finalAudience = await readFacebookComposerAudience(lease.page, lease.guard);
+      if (finalAudience.audience !== 'SELF' || finalAudience.phase !== 'COMPOSER') {
+        throw Error('POST_SELF_AUDIENCE_UNAVAILABLE');
+      }
     }
   }
   let postPage = await pollUntilReady(

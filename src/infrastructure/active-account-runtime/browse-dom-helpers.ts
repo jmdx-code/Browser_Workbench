@@ -135,10 +135,19 @@ export async function navigateBrowseUrl(
   });
 }
 export async function readBrowsePageSafely(lease: BrowserSessionLease): Promise<BrowsePage | null> {
+  lease.guard();
   try {
     return await readFacebookBrowsePage(lease.page, lease.guard);
   } catch (err) {
+    lease.guard();
     const msg = err instanceof Error ? err.message : String(err ?? '');
+    if (
+      /Target.*closed/i.test(msg) &&
+      typeof lease.page.isClosed === 'function' &&
+      lease.page.isClosed()
+    ) {
+      throw err;
+    }
     if (/Execution context was destroyed|Cannot find context|Target.*closed/i.test(msg))
       return null;
     throw err;

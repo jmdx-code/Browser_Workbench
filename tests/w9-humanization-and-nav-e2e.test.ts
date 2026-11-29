@@ -15,14 +15,21 @@ import type { GroupInviterRepository } from '../src/application/group-inviter-se
 import type { BumperRunner } from '../src/application/group-bumper-service.js';
 import type { GroupPosterBrowserCallbacks } from '../src/application/group-poster-service.js';
 import type { CompatibleRepository } from '../src/domain/persistence.js';
+import { observeFacebookComposerSurface } from '../src/domain/facebook-composer-analysis.js';
 import { emptyProgress, validateProgress } from '../src/domain/tasks.js';
+import { readBrowsePageSafely } from '../src/infrastructure/active-account-runtime/browse-dom-helpers.js';
+import { executeBrowseStep } from '../src/infrastructure/active-account-runtime/browse-step-executor.js';
 import {
+  createSessionNavContext,
   navigateViaFacebookUI,
+  performNaturalSearch,
   probeFacebookNavCapabilities,
 } from '../src/infrastructure/active-account-runtime/facebook-spa-navigator.js';
 import {
   browseCommentsReadOnly,
   humanSmoothScroll,
+  scrollActiveMainFallback,
+  selectVisibleActiveMain,
   trySharePostToStory,
 } from '../src/infrastructure/active-account-runtime/human-motion-and-micro-actions.js';
 import { SqliteActivityStatsRepository } from '../src/infrastructure/activity-stats-store.js';
@@ -44,6 +51,9 @@ import {
   readFacebookBrowsePage,
 } from '../src/infrastructure/facebook-browse-reader.js';
 import { selectActiveMain } from '../src/infrastructure/facebook-browse-reader/browse-surfaces.js';
+import { readFacebookComposerAudience } from '../src/infrastructure/facebook-composer-audience.js';
+import { executeDirectPostStep } from '../src/infrastructure/facebook-direct-publisher.js';
+import { readFacebookReviewContent } from '../src/infrastructure/facebook-review-reader.js';
 import { enterBumperGroupSurface } from '../src/infrastructure/group-bumper/bumper-group-setup.js';
 import type { BumperSessionRuntime } from '../src/infrastructure/group-bumper/bumper-session.js';
 import type {
@@ -54,6 +64,7 @@ import type { BumperGroupSurfaceHelpers } from '../src/infrastructure/group-bump
 import type { SqliteGroupBumperRepository } from '../src/infrastructure/group-bumper-store.js';
 import { GroupInviterBrowserAdapter } from '../src/infrastructure/group-inviter-runner.js';
 import { preparePosterTargetSurface } from '../src/infrastructure/group-poster-runner/poster-flow.js';
+import { KernelRpcSession } from '../src/infrastructure/kernel-bridge/kernel-rpc-session.js';
 import type { KernelBridge } from '../src/infrastructure/kernel-bridge.js';
 import type { WorkspaceStorePort } from '../src/infrastructure/persistence-port.js';
 import { WorkspaceStore } from '../src/infrastructure/workspace-store.js';
@@ -64,6 +75,7 @@ import {
   computeTotalDailyActions,
   evaluateDailyRiskQuota,
 } from '../src/shared/daily-risk-limits.js';
+import { devDiag, type DevDiagEntry } from '../src/shared/dev-diagnostics.js';
 import {
   FACEBOOK_GROUP_JOIN_CSS,
   FACEBOOK_MICRO_COMMENT_BTN_CSS,
@@ -73,6 +85,8 @@ import {
   FACEBOOK_SPA_NAV_ATTR,
 } from '../src/shared/facebook-browse-route.js';
 import { type BumperTarget } from '../src/shared/group-bumper.js';
+import { FACEBOOK_COMPOSER_SCOPE } from '../src/shared/facebook-ui.js';
+import type { Plan, StepInstance } from '../src/shared/task-contracts.js';
 import {
   TaskStepSkip,
   isSuccessfulTaskStep,
@@ -116,7 +130,9 @@ function withDomGlobals<T>(win: Window, fn: () => T): T {
     'HTMLElement',
     'HTMLAnchorElement',
     'HTMLImageElement',
+    'HTMLInputElement',
     'HTMLVideoElement',
+    'Node',
     'getComputedStyle',
     'innerWidth',
     'innerHeight',
@@ -157,6 +173,7 @@ interface MockPageControls {
   mouseMoves: Array<{ x: number; y: number }>;
   mouseClicks: Array<{ x: number; y: number }>;
   keyPresses: string[];
+  typedTexts: string[];
   clickedSelectors: string[];
   setUrl: (nextUrl: string) => void;
   emitRequest: (req: Request) => void;
@@ -167,9 +184,12 @@ function createDomMockPage(
   win: Window,
   opts: {
     initialUrl?: string;
+    onBeforeClickSelector?: (selector: string) => void;
     onClickSelector?: (selector: string, el: Element | null) => void;
     onGoto?: (url: string) => void;
+    onGoBack?: () => void;
     onPress?: (key: string) => void;
+    onType?: (text: string) => void;
     onMouseWheel?: (dy: number) => void;
   } = {},
 ): MockPageControls {
@@ -181,6 +201,7 @@ function createDomMockPage(
   const mouseMoves: Array<{ x: number; y: number }> = [];
   const mouseClicks: Array<{ x: number; y: number }> = [];
   const keyPresses: string[] = [];
+  const typedTexts: string[] = [];
   const clickedSelectors: string[] = [];
 
   const setUrl = (nextUrl: string) => {
@@ -203,6 +224,7 @@ function createDomMockPage(
         return withDomGlobals(win, () => fn(el as unknown as Element, arg));
       }) as unknown as Locator['evaluate'],
       click: async () => {
+        opts.onBeforeClickSelector?.(selector);
         clickedSelectors.push(selector);
         const el = resolveTarget();
         if (el) {
@@ -225,6 +247,7 @@ function createDomMockPage(
     },
     goBack: async () => {
       goBackCalls += 1;
+      opts.onGoBack?.();
       return null;
     },
     waitForURL: async (matcher) => {
@@ -286,7 +309,10 @@ function createDomMockPage(
         opts.onPress?.(key);
       },
       insertText: async () => {},
-      type: async () => {},
+      type: async (text: string) => {
+        typedTexts.push(text);
+        opts.onType?.(text);
+      },
     } as unknown as Page['keyboard'],
     on: ((event: string, listener: (...args: unknown[]) => void) => {
       emitter.on(event, listener);
@@ -308,6 +334,7 @@ function createDomMockPage(
     mouseMoves,
     mouseClicks,
     keyPresses,
+    typedTexts,
     clickedSelectors,
     setUrl,
     emitRequest: (req: Request) => emitter.emit('request', req),
@@ -2327,5 +2354,1861 @@ test('W9-BlueStacks-Parity: navigateInFbLite, returnToFbLiteHome, groups step (f
     assert.equal(capOutcome.storyShares, 2);
   } finally {
     Math.random = origRand;
+  }
+});
+
+// ============================================================================
+// 6. D1-D7 Runtime Regressions (Marketplace exit, Reels/Friends/Search SPA,
+//    Groups discover/joins & prob=0 story share, Active main fallback scroll,
+//    and Browse Stagnation Guard)
+// ============================================================================
+
+test('W9-D1-D7-Regressions: Marketplace item exit, Reels->Friends menu & narrow main nav, 0x0 banner search, Groups discover/joins & prob=0 story guard, visible main scroll & stagnation recovery', async () => {
+  const execOp = async <T>(_label: string, work: () => Promise<T>) => work();
+  const ac = new AbortController();
+  const makeMockPlan = (profileId: string): Plan =>
+    ({
+      id: uid(),
+      profileId,
+      accountId: '100088990011',
+      status: 'RUNNING',
+      steps: [],
+    }) as unknown as Plan;
+
+  const makeMockBrowseStore = (onProgress?: (p: { effectiveMilliseconds: number }) => void) =>
+    ({
+      tasks: {
+        updateStepProgress: async (
+          _planId: string,
+          _stepId: string,
+          progress: { effectiveMilliseconds: number },
+        ) => {
+          onProgress?.(progress);
+        },
+        hasAccountLiked: async () => false,
+        recordAccountLike: async () => {},
+      },
+    }) as unknown as WorkspaceStorePort;
+
+  const attachBrowseEval = (
+    mock: MockPageControls,
+    getSnapshot: () => Record<string, unknown>,
+  ): void => {
+    const baseEval = mock.page.evaluate.bind(mock.page) as unknown as (
+      fn: unknown,
+      arg?: unknown,
+    ) => Promise<unknown>;
+    mock.page.evaluate = (async <R, Arg>(fn: (arg: Arg) => R, arg?: Arg) => {
+      if (
+        (fn as unknown) === projectFacebookBrowsePage ||
+        (typeof fn === 'function' && fn.name === 'projectBrowsePage')
+      ) {
+        return getSnapshot() as unknown as R;
+      }
+      return (await baseEval(fn, arg)) as R;
+    }) as Page['evaluate'];
+  };
+
+  // --------------------------------------------------------------------------
+  // 6.1 D1: /marketplace/item/<id>/ is NOT matched as 'marketplace' already_there,
+  //     same-URL 'back' emits 0 SPA_NAV_UI_CLICKED, and exitMarketplaceItem
+  //     cascades safeCloseTopDialog -> back -> 'marketplace' -> baseUrl cleanly.
+  // --------------------------------------------------------------------------
+  {
+    const diagEntries: DevDiagEntry[] = [];
+    devDiag.setSink((e) => diagEntries.push(e));
+    try {
+      const itemUrl = 'https://www.facebook.com/marketplace/item/1668351198291241/';
+      const d1Win = new Window({ url: itemUrl });
+      d1Win.document.body.innerHTML = `
+        <div role="banner" style="opacity:1;display:block">
+          <a id="mk-banner" href="/marketplace/" aria-label="Marketplace" style="opacity:1">Marketplace</a>
+        </div>
+      `;
+      (
+        d1Win.document.querySelector('[role="banner"]') as unknown as HTMLElement
+      ).getBoundingClientRect = () => mockRect(0, 0, 1280, 56);
+      (d1Win.document.querySelector('#mk-banner') as unknown as HTMLElement).getBoundingClientRect =
+        () => mockRect(8, 320, 90, 40);
+
+      const d1Mock = createDomMockPage(d1Win, {
+        initialUrl: itemUrl,
+        onClickSelector: (sel) => {
+          if (sel === `[${FACEBOOK_SPA_NAV_ATTR}="1"]`) {
+            const target = d1Win.document.querySelector(`[${FACEBOOK_SPA_NAV_ATTR}="1"]`);
+            const href = target?.getAttribute('href');
+            if (href) d1Mock.setUrl(new URL(href, 'https://www.facebook.com').href);
+          }
+        },
+      });
+
+      // 6.1a: same-URL back emits ZERO SPA_NAV_UI_CLICKED
+      const noopBackRes = await navigateViaFacebookUI(
+        execOp,
+        d1Mock.page,
+        () => {},
+        ac.signal,
+        { kind: 'back' },
+        { profileId: 'p-d1', planId: 'pl-d1', stepId: 'st-d1' },
+      );
+      assert.equal(noopBackRes.status, 'navigated');
+      assert.equal(noopBackRes.method, 'back');
+      assert.equal(noopBackRes.url, itemUrl);
+      assert.equal(d1Mock.goBackCalls, 1);
+      assert.equal(
+        diagEntries.filter((e) => e.event === 'SPA_NAV_UI_CLICKED').length,
+        0,
+        'Same-URL goBack must emit zero SPA_NAV_UI_CLICKED events',
+      );
+
+      // 6.1b: /marketplace/item/<id>/ must NOT match 'marketplace' as already_there
+      const mkExitRes = await navigateViaFacebookUI(
+        execOp,
+        d1Mock.page,
+        () => {},
+        ac.signal,
+        'marketplace',
+        { timeoutMs: 800, profileId: 'p-d1', planId: 'pl-d1', stepId: 'st-d1' },
+      );
+      assert.equal(mkExitRes.status, 'navigated');
+      assert.notEqual(
+        mkExitRes.method,
+        'already_there',
+        '/marketplace/item/<id>/ must not short-circuit as already_there',
+      );
+      assert.equal(mkExitRes.method, 'banner');
+      assert.equal(mkExitRes.url, 'https://www.facebook.com/marketplace/');
+      assert.equal(d1Mock.gotoCalls.length, 0);
+    } finally {
+      devDiag.setSink(null);
+    }
+  }
+
+  // 6.1c: executeBrowseStep exitMarketplaceItem Tier 1 (safeCloseTopDialog) and Tier 2->3->4 cascade
+  {
+    const realDateNow = Date.now;
+    let fakeOffsetMs = 0;
+    Date.now = () => realDateNow() + fakeOffsetMs;
+    const diagEntries: DevDiagEntry[] = [];
+    devDiag.setSink((e) => diagEntries.push(e));
+    try {
+      // Sub-case A: safeCloseTopDialog exits /marketplace/item/... without goBack or goto
+      const itemUrl = 'https://www.facebook.com/marketplace/item/1668351198291241/';
+      let dlgClosedByBtn = false;
+      const dlgWin = new Window({ url: 'https://www.facebook.com/marketplace/' });
+      dlgWin.document.body.innerHTML = `
+        <div role="banner" style="opacity:1;display:block">
+          <a id="mk-b" href="/marketplace/" style="opacity:1">Marketplace</a>
+        </div>
+        <div role="main" style="opacity:1;display:block">
+          <a id="mk-item-link" href="/marketplace/item/1668351198291241/" style="opacity:1">Item</a>
+        </div>
+      `;
+      (
+        dlgWin.document.querySelector('[role="banner"]') as unknown as HTMLElement
+      ).getBoundingClientRect = () => mockRect(0, 0, 1280, 56);
+      (dlgWin.document.querySelector('#mk-b') as unknown as HTMLElement).getBoundingClientRect =
+        () => mockRect(8, 300, 90, 40);
+      (
+        dlgWin.document.querySelector('[role="main"]') as unknown as HTMLElement
+      ).getBoundingClientRect = () => mockRect(60, 0, 900, 600);
+      (
+        dlgWin.document.querySelector('#mk-item-link') as unknown as HTMLElement
+      ).getBoundingClientRect = () => mockRect(120, 40, 200, 120);
+
+      const dlgMock = createDomMockPage(dlgWin, {
+        initialUrl: 'https://www.facebook.com/marketplace/',
+        onClickSelector: (sel) => {
+          if (sel.includes('/marketplace/item/1668351198291241/')) {
+            dlgMock.setUrl(itemUrl);
+            const dlg = dlgWin.document.createElement('div');
+            dlg.id = 'mk-item-dlg';
+            dlg.setAttribute('role', 'dialog');
+            dlg.setAttribute('aria-modal', 'true');
+            dlg.setAttribute('style', 'opacity:1;display:block');
+            dlg.innerHTML =
+              '<div id="mk-close" role="button" aria-label="Close" style="opacity:1">Close</div>';
+            (dlg as unknown as HTMLElement).getBoundingClientRect = () =>
+              mockRect(40, 80, 1000, 640);
+            const closeBtn = dlg.querySelector('#mk-close') as unknown as HTMLElement;
+            closeBtn.getBoundingClientRect = () => mockRect(50, 1020, 36, 36);
+            closeBtn.addEventListener('click', () => {
+              dlgClosedByBtn = true;
+              dlg.remove();
+              dlgMock.setUrl('https://www.facebook.com/marketplace/');
+            });
+            dlgWin.document.body.appendChild(dlg);
+          }
+        },
+      });
+      attachBrowseEval(dlgMock, () => {
+        fakeOffsetMs += 2_000;
+        const cur = dlgMock.page.url();
+        const isItem = cur.includes('/marketplace/item/');
+        return {
+          url: cur,
+          timeOrigin: 100,
+          ready: true,
+          visible: true,
+          blocked: false,
+          scrollY: 0,
+          scrollMaxY: 1200,
+          viewportHeight: 720,
+          contentKey: isItem ? 'mk-item-1' : 'mk-list-1',
+          recommendedDwellMs: 1400,
+          marketplaceItems: isItem ? [] : [itemUrl],
+          marketplaceCategories: [],
+          likeTarget: null,
+          microTargets: {
+            seeMoreCSS: null,
+            photoCSS: null,
+            commentBtnCSS: null,
+            shareBtnCSS: null,
+            storyItemCount: 0,
+          },
+          video: null,
+        };
+      });
+
+      const profId = uid();
+      const mkLease = makeMockLease(dlgMock.page, profId);
+      const mkCtx = createSessionNavContext();
+      mkCtx.capabilities = {
+        onFacebook: true,
+        isPageIdentity: false,
+        hasTopHome: true,
+        hasTopReels: true,
+        hasTopMarketplace: true,
+        hasTopGroups: false,
+        hasSearchBox: false,
+        hasMenuButton: false,
+        hasNotificationsButton: false,
+        ownProfileHref: null,
+      };
+      const mkStep: StepInstance = {
+        id: uid(),
+        round: 1,
+        position: 0,
+        status: 'RUNNING',
+        spec: { id: uid(), type: 'marketplace', keyword: '', durationMinutes: 0.25 },
+        progress: { revision: 0, effectiveMilliseconds: 0, likes: 0, published: 0 },
+      } as unknown as StepInstance;
+
+      const origRand = Math.random;
+      Math.random = () => 0.99;
+      try {
+        const resA = await executeBrowseStep(
+          makeMockBrowseStore(),
+          makeMockPlan(profId),
+          mkStep,
+          mkLease,
+          mkCtx,
+        );
+        assert.equal(resA.kind, 'COMPLETED');
+      } finally {
+        Math.random = origRand;
+      }
+      assert.equal(
+        dlgClosedByBtn,
+        true,
+        'safeCloseTopDialog must close the item dialog to exit /marketplace/item/',
+      );
+      assert.equal(
+        dlgMock.goBackCalls,
+        0,
+        'safeCloseTopDialog exit must not fall through to goBack',
+      );
+      assert.equal(dlgMock.gotoCalls.length, 0);
+
+      // Sub-case B: safeCloseTopDialog & goBack keep URL on item -> zero same-URL back SPA_NAV_UI_CLICKED -> falls through to 'marketplace' -> baseUrl
+      diagEntries.length = 0;
+      const casWin = new Window({ url: 'https://www.facebook.com/marketplace/' });
+      casWin.document.body.innerHTML = `
+        <div role="main" style="opacity:1;display:block">
+          <a id="cas-item-link" href="/marketplace/item/1668351198291241/" style="opacity:1">Item</a>
+        </div>
+      `;
+      (
+        casWin.document.querySelector('[role="main"]') as unknown as HTMLElement
+      ).getBoundingClientRect = () => mockRect(60, 0, 900, 600);
+      (
+        casWin.document.querySelector('#cas-item-link') as unknown as HTMLElement
+      ).getBoundingClientRect = () => mockRect(120, 40, 200, 120);
+
+      const casMock = createDomMockPage(casWin, {
+        initialUrl: 'https://www.facebook.com/marketplace/',
+        onClickSelector: (sel) => {
+          if (sel.includes('/marketplace/item/1668351198291241/')) {
+            casMock.setUrl(itemUrl);
+          }
+        },
+        // onGoBack intentionally leaves URL unchanged on itemUrl
+      });
+      attachBrowseEval(casMock, () => {
+        fakeOffsetMs += 2_000;
+        const cur = casMock.page.url();
+        const isItem = cur.includes('/marketplace/item/');
+        return {
+          url: cur,
+          timeOrigin: 100,
+          ready: true,
+          visible: true,
+          blocked: false,
+          scrollY: 0,
+          scrollMaxY: 1200,
+          viewportHeight: 720,
+          contentKey: isItem ? 'cas-item-1' : 'cas-list-1',
+          recommendedDwellMs: 1400,
+          marketplaceItems: isItem ? [] : [itemUrl],
+          marketplaceCategories: [],
+          likeTarget: null,
+          microTargets: {
+            seeMoreCSS: null,
+            photoCSS: null,
+            commentBtnCSS: null,
+            shareBtnCSS: null,
+            storyItemCount: 0,
+          },
+          video: null,
+        };
+      });
+
+      const casLease = makeMockLease(casMock.page, profId);
+      const origRand2 = Math.random;
+      Math.random = () => 0.99;
+      try {
+        const resB = await executeBrowseStep(
+          makeMockBrowseStore(),
+          makeMockPlan(profId),
+          mkStep,
+          casLease,
+          mkCtx,
+        );
+        assert.equal(resB.kind, 'COMPLETED');
+      } finally {
+        Math.random = origRand2;
+      }
+      assert.ok(casMock.goBackCalls >= 1, 'exitMarketplaceItem must try goBack after dialog close');
+      assert.equal(
+        diagEntries.filter((e) => e.event === 'SPA_NAV_UI_CLICKED' && e.actionKind === 'back')
+          .length,
+        0,
+        'Same-URL goBack in exitMarketplaceItem must emit zero back SPA_NAV_UI_CLICKED events',
+      );
+      assert.ok(
+        casMock.gotoCalls.includes('https://www.facebook.com/marketplace/'),
+        'Cascade must reach marketplace/baseUrl exit when dialog close & back do not leave item',
+      );
+    } finally {
+      Date.now = realDateNow;
+      devDiag.setSink(null);
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 6.2 D2: Menu popover menuKind='friends' from /reel/123 -> /friends/ ->
+  //     /friends/requests/; narrow-viewport main link resolution; performNaturalSearch
+  //     with 0x0 [role="banner"] wrapper first.
+  // --------------------------------------------------------------------------
+  {
+    // 6.2a: /reel/123 -> Menu popover ('friends') -> /friends/ -> trySubTab('friends_requests')
+    const reelMenuWin = new Window({ url: 'https://www.facebook.com/reel/123' });
+    reelMenuWin.document.body.innerHTML = `
+      <div role="banner" style="opacity:1;display:block">
+        <div id="reel-menu-btn" role="button" aria-label="Menu" style="opacity:1">Menu</div>
+      </div>
+    `;
+    (
+      reelMenuWin.document.querySelector('[role="banner"]') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(0, 0, 1280, 56);
+    (
+      reelMenuWin.document.querySelector('#reel-menu-btn') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(8, 1180, 40, 40);
+
+    const reelMenuMock = createDomMockPage(reelMenuWin, {
+      initialUrl: 'https://www.facebook.com/reel/123',
+      onClickSelector: (sel) => {
+        if (sel !== `[${FACEBOOK_SPA_NAV_ATTR}="1"]`) return;
+        const target = reelMenuWin.document.querySelector(`[${FACEBOOK_SPA_NAV_ATTR}="1"]`);
+        if (!target) return;
+        if (target.id === 'reel-menu-btn') {
+          const dlg = reelMenuWin.document.createElement('div');
+          dlg.id = 'menu-popover-dlg';
+          dlg.setAttribute('role', 'dialog');
+          dlg.setAttribute('style', 'opacity:1;display:block');
+          dlg.innerHTML = '<a id="popover-friends" href="/friends/" style="opacity:1">Friends</a>';
+          (dlg as unknown as HTMLElement).getBoundingClientRect = () => mockRect(56, 900, 320, 400);
+          (dlg.querySelector('#popover-friends') as unknown as HTMLElement).getBoundingClientRect =
+            () => mockRect(120, 920, 220, 36);
+          reelMenuWin.document.body.appendChild(dlg);
+          return;
+        }
+        const href = target.getAttribute('href');
+        if (href === '/friends/') {
+          reelMenuMock.setUrl('https://www.facebook.com/friends/');
+          reelMenuWin.document.querySelector('#menu-popover-dlg')?.remove();
+          const mainEl = reelMenuWin.document.createElement('div');
+          mainEl.setAttribute('role', 'main');
+          mainEl.setAttribute('style', 'opacity:1;display:block');
+          mainEl.innerHTML =
+            '<a id="main-fr-req" href="/friends/requests/" style="opacity:1">Friend Requests</a>';
+          (mainEl as unknown as HTMLElement).getBoundingClientRect = () =>
+            mockRect(60, 0, 900, 620);
+          (mainEl.querySelector('#main-fr-req') as unknown as HTMLElement).getBoundingClientRect =
+            () => mockRect(120, 40, 220, 38);
+          reelMenuWin.document.body.appendChild(mainEl);
+          return;
+        }
+        if (href) {
+          reelMenuMock.setUrl(new URL(href, 'https://www.facebook.com').href);
+        }
+      },
+    });
+    const reelFriendsRes = await navigateViaFacebookUI(
+      execOp,
+      reelMenuMock.page,
+      () => {},
+      ac.signal,
+      'friends_requests',
+      { timeoutMs: 900 },
+    );
+    assert.equal(reelFriendsRes.status, 'navigated');
+    assert.equal(reelFriendsRes.method, 'menu_popover');
+    assert.equal(reelFriendsRes.url, 'https://www.facebook.com/friends/requests/');
+    assert.equal(reelMenuMock.gotoCalls.length, 0);
+
+    // 6.2b: Narrow-viewport main link resolution finds friends_requests & friends_suggestions
+    const narrowWin = new Window({ url: 'https://www.facebook.com/friends/' });
+    narrowWin.document.body.innerHTML = `
+      <div role="banner" style="opacity:1;display:block">
+        <a id="nb-home" href="/" aria-label="Home" style="opacity:1">Home</a>
+      </div>
+      <div role="main" style="opacity:1;display:block">
+        <a id="nb-req" href="/friends/requests/" style="opacity:1">Friend Requests</a>
+        <a id="nb-sug" href="/friends/suggestions/" style="opacity:1">People You May Know</a>
+      </div>
+    `;
+    (
+      narrowWin.document.querySelector('[role="banner"]') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(0, 0, 900, 56);
+    (narrowWin.document.querySelector('#nb-home') as unknown as HTMLElement).getBoundingClientRect =
+      () => mockRect(8, 20, 60, 36);
+    (
+      narrowWin.document.querySelector('[role="main"]') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(60, 0, 900, 620);
+    (narrowWin.document.querySelector('#nb-req') as unknown as HTMLElement).getBoundingClientRect =
+      () => mockRect(100, 24, 240, 36);
+    (narrowWin.document.querySelector('#nb-sug') as unknown as HTMLElement).getBoundingClientRect =
+      () => mockRect(150, 24, 240, 36);
+
+    const narrowMock = createDomMockPage(narrowWin, {
+      initialUrl: 'https://www.facebook.com/friends/',
+      onClickSelector: (sel) => {
+        if (sel !== `[${FACEBOOK_SPA_NAV_ATTR}="1"]`) return;
+        const target = narrowWin.document.querySelector(`[${FACEBOOK_SPA_NAV_ATTR}="1"]`);
+        const href = target?.getAttribute('href');
+        if (href) narrowMock.setUrl(new URL(href, 'https://www.facebook.com').href);
+      },
+    });
+    const narrowReqRes = await navigateViaFacebookUI(
+      execOp,
+      narrowMock.page,
+      () => {},
+      ac.signal,
+      'friends_requests',
+      { timeoutMs: 800 },
+    );
+    assert.equal(narrowReqRes.status, 'navigated');
+    assert.equal(narrowReqRes.method, 'left_nav');
+    assert.equal(narrowReqRes.url, 'https://www.facebook.com/friends/requests/');
+
+    narrowMock.setUrl('https://www.facebook.com/friends/');
+    const narrowSugRes = await navigateViaFacebookUI(
+      execOp,
+      narrowMock.page,
+      () => {},
+      ac.signal,
+      'friends_suggestions',
+      { timeoutMs: 800 },
+    );
+    assert.equal(narrowSugRes.status, 'navigated');
+    assert.equal(narrowSugRes.method, 'left_nav');
+    assert.equal(narrowSugRes.url, 'https://www.facebook.com/friends/suggestions/');
+    assert.equal(narrowMock.gotoCalls.length, 0);
+
+    // 6.2c: performNaturalSearch finds Search button even with 0x0 [role="banner"] wrapper first
+    const searchWin = new Window({ url: 'https://www.facebook.com/' });
+    searchWin.document.body.innerHTML = `
+      <div id="zero-banner" role="banner" style="opacity:1;display:block"></div>
+      <div id="real-banner" role="banner" style="opacity:1;display:block">
+        <div id="search-btn" role="button" aria-label="Search Facebook" style="opacity:1"></div>
+      </div>
+    `;
+    (
+      searchWin.document.querySelector('#zero-banner') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(0, 0, 0, 0);
+    (
+      searchWin.document.querySelector('#real-banner') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(0, 0, 1280, 56);
+    (
+      searchWin.document.querySelector('#search-btn') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(8, 120, 44, 40);
+
+    const searchMock = createDomMockPage(searchWin, {
+      initialUrl: 'https://www.facebook.com/',
+      onClickSelector: (sel) => {
+        if (sel !== `[${FACEBOOK_SPA_NAV_ATTR}="1"]`) return;
+        const target = searchWin.document.querySelector(`[${FACEBOOK_SPA_NAV_ATTR}="1"]`);
+        if (target?.id === 'search-btn') {
+          const inp = searchWin.document.createElement('input');
+          inp.id = 'search-input';
+          inp.type = 'search';
+          inp.setAttribute('aria-label', 'Search Facebook');
+          inp.setAttribute('style', 'opacity:1;display:block');
+          (inp as unknown as HTMLElement).getBoundingClientRect = () => mockRect(8, 120, 240, 36);
+          searchWin.document.querySelector('#real-banner')?.appendChild(inp);
+        }
+      },
+      onPress: (key) => {
+        if (key === 'Enter') {
+          searchMock.setUrl('https://www.facebook.com/search/pages/?q=camping');
+        }
+      },
+    });
+    const searched = await performNaturalSearch(
+      execOp,
+      searchMock.page,
+      () => {},
+      ac.signal,
+      'global',
+      'camping',
+    );
+    assert.equal(searched, true);
+    assert.equal(searchMock.typedTexts.join(''), 'camping');
+    assert.equal(searchMock.page.url(), 'https://www.facebook.com/search/pages/?q=camping');
+  }
+
+  // --------------------------------------------------------------------------
+  // 6.3 D3: groups step on /groups/discover and /groups/joins does NOT trigger
+  //     trySharePostToStory / no_share_btn; trySharePostToStory with prob=0
+  //     returns false silently BEFORE checking shareBtnCSS (0 no_share_btn logs).
+  // --------------------------------------------------------------------------
+  {
+    const zeroProbWin = new Window({ url: 'https://www.facebook.com/' });
+    const zeroProbMock = createDomMockPage(zeroProbWin);
+    const zeroProbLease = makeMockLease(zeroProbMock.page);
+    const directDiags: Array<{ event: string; reason?: string }> = [];
+    const zeroProbStore = makeMockBrowseStore();
+    const zeroProbRes = await trySharePostToStory({
+      lease: zeroProbLease,
+      page: {
+        url: 'https://www.facebook.com/',
+        timeOrigin: 100,
+        ready: true,
+        visible: true,
+        blocked: false,
+        scrollY: 0,
+        scrollMaxY: 1200,
+        viewportHeight: 720,
+        contentKey: 'post-prob-0',
+        likeTarget: {
+          css: null,
+          liked: false,
+          likeCount: 12,
+          sponsored: false,
+          text: 'Hello',
+        },
+        microTargets: {
+          seeMoreCSS: null,
+          photoCSS: null,
+          commentBtnCSS: null,
+          shareBtnCSS: null,
+          storyItemCount: 0,
+        },
+        video: null,
+      },
+      store: zeroProbStore,
+      spec: {
+        id: uid(),
+        type: 'feed',
+        durationMinutes: 2,
+        maxLikes: 0,
+        minLikeCount: 0,
+        shareToStoryEnabled: true,
+        shareToStoryProbability: 0,
+      },
+      sessionCtx: { isPageIdentity: false, sharedStoryContentIds: new Set<string>() },
+      contentId: 'c-prob-0',
+      checkRisk: async () => ({ allowed: true, reason: null }),
+      diag: (event, extra) => {
+        directDiags.push({ event, reason: extra?.reason });
+      },
+    });
+    assert.equal(zeroProbRes, false);
+    assert.equal(
+      directDiags.filter((d) => d.event === 'BROWSE_STORY_SHARE_SKIP').length,
+      0,
+      'prob=0 must return false before checking shareBtnCSS (0 no_share_btn logs)',
+    );
+
+    // /groups/discover and /groups/joins in executeBrowseStep
+    for (const routeCase of [
+      {
+        url: 'https://www.facebook.com/groups/discover/',
+        groupBrowseMode: 'discover' as const,
+      },
+      {
+        url: 'https://www.facebook.com/groups/joins/',
+        groupBrowseMode: 'my_groups' as const,
+      },
+    ]) {
+      const realDateNow = Date.now;
+      let fakeOffsetMs = 0;
+      Date.now = () => realDateNow() + fakeOffsetMs;
+      const diagEntries: DevDiagEntry[] = [];
+      devDiag.setSink((e) => diagEntries.push(e));
+      const origRand = Math.random;
+      Math.random = () => 0.01;
+      try {
+        const gWin = new Window({ url: routeCase.url });
+        const gMock = createDomMockPage(gWin, { initialUrl: routeCase.url });
+        attachBrowseEval(gMock, () => {
+          fakeOffsetMs += 2_000;
+          return {
+            url: gMock.page.url(),
+            timeOrigin: 100,
+            ready: true,
+            visible: true,
+            blocked: false,
+            scrollY: 0,
+            scrollMaxY: 1200,
+            viewportHeight: 720,
+            contentKey: `groups-route-${routeCase.groupBrowseMode}`,
+            recommendedDwellMs: 4000,
+            likeTarget: null,
+            microTargets: {
+              seeMoreCSS: null,
+              photoCSS: null,
+              commentBtnCSS: null,
+              shareBtnCSS: null,
+              storyItemCount: 0,
+            },
+            video: null,
+          };
+        });
+        const profId = uid();
+        const gLease = makeMockLease(gMock.page, profId);
+        const gCtx = createSessionNavContext();
+        gCtx.capabilities = {
+          onFacebook: true,
+          isPageIdentity: false,
+          hasTopHome: true,
+          hasTopReels: true,
+          hasTopMarketplace: true,
+          hasTopGroups: true,
+          hasSearchBox: false,
+          hasMenuButton: false,
+          hasNotificationsButton: false,
+          ownProfileHref: null,
+        };
+        const gStep: StepInstance = {
+          id: uid(),
+          round: 1,
+          position: 0,
+          status: 'RUNNING',
+          spec: {
+            id: uid(),
+            type: 'groups',
+            durationMinutes: 0.08,
+            groupBrowseMode: routeCase.groupBrowseMode,
+            visitMyGroupsCount: 0,
+            maxJoins: 0,
+            maxLikes: 0,
+            minLikeCount: 0,
+            humanization: 'standard',
+            browseComments: false,
+            shareToStoryEnabled: true,
+            shareToStoryProbability: 100,
+          },
+          progress: { revision: 0, effectiveMilliseconds: 0, likes: 0, published: 0 },
+        } as unknown as StepInstance;
+
+        const gRes = await executeBrowseStep(
+          makeMockBrowseStore(),
+          makeMockPlan(profId),
+          gStep,
+          gLease,
+          gCtx,
+        );
+        assert.equal(gRes.kind, 'COMPLETED');
+        assert.equal(
+          diagEntries.filter((e) => e.event === 'BROWSE_STORY_SHARE_SKIP').length,
+          0,
+          `${routeCase.url} must never trigger trySharePostToStory / no_share_btn`,
+        );
+      } finally {
+        Math.random = origRand;
+        Date.now = realDateNow;
+        devDiag.setSink(null);
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 6.4 D5: selectVisibleActiveMain & scrollActiveMainFallback skip hidden /
+  //     aria-hidden="true" keep-alive [role="main"] and scroll the visible main.
+  // --------------------------------------------------------------------------
+  {
+    const buildMainDom = (win: Window) => {
+      win.document.body.innerHTML = `
+        <div aria-hidden="true" style="opacity:1;display:block">
+          <div id="stale-aria-main" role="main" style="opacity:1;display:block">
+            <div id="stale-aria-scroller" style="overflow-y:auto;display:block"></div>
+          </div>
+        </div>
+        <div id="stale-hidden-main" role="main" hidden style="opacity:1;display:block">
+          <div id="stale-hidden-scroller" style="overflow-y:auto;display:block"></div>
+        </div>
+        <div id="stale-none-main" role="main" style="display:none">
+          <div id="stale-none-scroller" style="overflow-y:auto;display:block"></div>
+        </div>
+        <div id="active-main" role="main" style="opacity:1;display:block">
+          <div id="active-scroller" style="overflow-y:auto;display:block"></div>
+        </div>
+      `;
+      for (const mainId of [
+        'stale-aria-main',
+        'stale-hidden-main',
+        'stale-none-main',
+        'active-main',
+      ]) {
+        const el = win.document.getElementById(mainId) as unknown as HTMLElement;
+        el.getBoundingClientRect = () => mockRect(60, 0, 960, 640);
+      }
+      for (const scrollerId of [
+        'stale-aria-scroller',
+        'stale-hidden-scroller',
+        'stale-none-scroller',
+        'active-scroller',
+      ]) {
+        const el = win.document.getElementById(scrollerId) as unknown as HTMLElement;
+        Object.defineProperty(el, 'scrollHeight', { configurable: true, value: 2400 });
+        Object.defineProperty(el, 'clientHeight', { configurable: true, value: 600 });
+        Object.defineProperty(el, 'scrollTop', { configurable: true, writable: true, value: 0 });
+      }
+    };
+
+    const pickWin = new Window({ url: 'https://www.facebook.com/' });
+    buildMainDom(pickWin);
+    const pickedId = withDomGlobals(pickWin, () => selectVisibleActiveMain()?.id ?? null);
+    assert.equal(pickedId, 'active-main');
+
+    const scrollDomWin = new Window({ url: 'https://www.facebook.com/' });
+    buildMainDom(scrollDomWin);
+    scrollDomWin.scrollBy = () => {};
+    const scrollDomMock = createDomMockPage(scrollDomWin);
+    await scrollDomMock.page.evaluate(scrollActiveMainFallback, 360);
+    assert.equal(
+      (scrollDomWin.document.getElementById('active-scroller') as unknown as HTMLElement).scrollTop,
+      360,
+    );
+    assert.equal(
+      (scrollDomWin.document.getElementById('stale-aria-scroller') as unknown as HTMLElement)
+        .scrollTop,
+      0,
+    );
+    assert.equal(
+      (scrollDomWin.document.getElementById('stale-hidden-scroller') as unknown as HTMLElement)
+        .scrollTop,
+      0,
+    );
+    assert.equal(
+      (scrollDomWin.document.getElementById('stale-none-scroller') as unknown as HTMLElement)
+        .scrollTop,
+      0,
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 6.5 D6: Stagnation Guard (BROWSE_STAGNATION_RECOVERY) pauses effectiveMs
+  //     accrual and runs recovery when URL + scrollY + contentKey stay frozen
+  //     past 25s after dwell >= dwellTargetMs, then resumes once unfrozen.
+  // --------------------------------------------------------------------------
+  {
+    const realDateNow = Date.now;
+    let fakeOffsetMs = 0;
+    Date.now = () => realDateNow() + fakeOffsetMs;
+    const diagEntries: DevDiagEntry[] = [];
+    devDiag.setSink((e) => diagEntries.push(e));
+    try {
+      const stagWin = new Window({ url: 'https://www.facebook.com/' });
+      const stagMock = createDomMockPage(stagWin, { initialUrl: 'https://www.facebook.com/' });
+      let evalCalls = 0;
+      let frozen = true;
+      let scrollPhase = 0;
+      const progressHistory: number[] = [];
+
+      attachBrowseEval(stagMock, () => {
+        evalCalls += 1;
+        fakeOffsetMs += 7_000;
+        // Freeze on iterations 1..6 (stagnation crosses 25s at iter 5, stays frozen on iter 6),
+        // then unfreeze starting at iter 7 after recovery runs.
+        if (evalCalls >= 7) {
+          frozen = false;
+          scrollPhase += 520;
+        }
+        return {
+          url: 'https://www.facebook.com/',
+          timeOrigin: 100,
+          ready: true,
+          visible: true,
+          blocked: false,
+          scrollY: frozen ? 0 : scrollPhase,
+          scrollMaxY: 3000,
+          viewportHeight: 720,
+          contentKey: frozen ? 'frozen-post-1' : `unfrozen-post-${evalCalls}`,
+          recommendedDwellMs: 4500,
+          likeTarget: null,
+          microTargets: {
+            seeMoreCSS: null,
+            photoCSS: null,
+            commentBtnCSS: null,
+            shareBtnCSS: null,
+            storyItemCount: 0,
+          },
+          video: null,
+        };
+      });
+
+      const profId = uid();
+      const stagLease = makeMockLease(stagMock.page, profId);
+      const stagCtx = createSessionNavContext();
+      stagCtx.capabilities = {
+        onFacebook: true,
+        isPageIdentity: false,
+        hasTopHome: true,
+        hasTopReels: true,
+        hasTopMarketplace: true,
+        hasTopGroups: true,
+        hasSearchBox: false,
+        hasMenuButton: false,
+        hasNotificationsButton: false,
+        ownProfileHref: null,
+      };
+      const stagStep: StepInstance = {
+        id: uid(),
+        round: 1,
+        position: 0,
+        status: 'RUNNING',
+        spec: {
+          id: uid(),
+          type: 'feed',
+          durationMinutes: 0.35,
+          maxLikes: 0,
+          minLikeCount: 0,
+          humanization: 'off',
+        },
+        progress: { revision: 0, effectiveMilliseconds: 0, likes: 0, published: 0 },
+      } as unknown as StepInstance;
+
+      const stagRes = await executeBrowseStep(
+        makeMockBrowseStore((p) => progressHistory.push(p.effectiveMilliseconds)),
+        makeMockPlan(profId),
+        stagStep,
+        stagLease,
+        stagCtx,
+      );
+      assert.equal(stagRes.kind, 'COMPLETED');
+      const recoveryLog = diagEntries.find((e) => e.event === 'BROWSE_STAGNATION_RECOVERY');
+      assert.ok(recoveryLog, 'Must emit BROWSE_STAGNATION_RECOVERY when frozen >= 25s past dwell');
+      assert.equal(recoveryLog.level, 'WARN');
+      assert.equal(recoveryLog.data?.attempt, 1);
+      assert.ok(
+        stagMock.wheelDeltas.some((dy) => dy > 0),
+        'Attempt 1 stagnation recovery on feed must run humanSmoothScroll',
+      );
+      // Before stagnation cleared, effectiveMs froze around 12_000 (4 capped 3_000ms steps + <50ms iter-1 jitter)
+      // and did NOT advance during frozen iterations 5-6 before resuming to 21_000.
+      const preResumeMax = Math.max(...progressHistory.filter((ms) => ms < 15_000));
+      assert.ok(
+        preResumeMax >= 12_000 && preResumeMax < 12_500,
+        `effectiveMs accrual must pause around 12_000 while isStagnant is true (got ${preResumeMax})`,
+      );
+    } finally {
+      Date.now = realDateNow;
+      devDiag.setSink(null);
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 6.6 Wave 1 Bug 1: /groups/discover unhandled post-join blocking dialog
+  //     (dialogDismissCSS: null) is dismissed via safeCloseTopDialog instead of
+  //     spinning 90s into FACEBOOK_BROWSE_BLOCKED_TIMEOUT; rules-only [role="radio"]
+  //     dialog is detected by hasMembershipQuestionsDialog.
+  // --------------------------------------------------------------------------
+  {
+    const rulesWin = new Window({ url: 'https://www.facebook.com/groups/discover/' });
+    rulesWin.document.body.innerHTML = `
+      <div id="active-main" role="main" style="opacity:1;display:block"></div>
+      <div id="rules-dlg" role="dialog" aria-modal="true" style="opacity:1;display:block">
+        <span>Group rules - Agree to the rules</span>
+        <div role="radio" aria-checked="false" style="opacity:1;display:block">I agree</div>
+      </div>
+    `;
+    (
+      rulesWin.document.querySelector('#active-main') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(60, 0, 900, 620);
+    (
+      rulesWin.document.querySelector('#rules-dlg') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(100, 260, 500, 340);
+    const rulesMock = createDomMockPage(rulesWin);
+    const rulesSnap = await readFacebookBrowsePage(rulesMock.page, () => {});
+    assert.equal(
+      rulesSnap.hasMembershipQuestionsDialog,
+      true,
+      'Rules-only [role="radio"] dialog must match hasMembershipQuestionsDialog',
+    );
+
+    const realDateNow = Date.now;
+    let fakeOffsetMs = 0;
+    Date.now = () => realDateNow() + fakeOffsetMs;
+    try {
+      const blkWin = new Window({ url: 'https://www.facebook.com/groups/discover/' });
+      let modalOpen = true;
+      let notNowClicked = false;
+      blkWin.document.body.innerHTML = `
+        <div id="post-join-dlg" role="dialog" aria-modal="true" style="opacity:1;display:block">
+          <div id="not-now-btn" role="button" aria-label="Not Now" style="opacity:1">Not Now</div>
+        </div>
+      `;
+      (
+        blkWin.document.querySelector('#post-join-dlg') as unknown as HTMLElement
+      ).getBoundingClientRect = () => mockRect(80, 200, 480, 320);
+      const notNowEl = blkWin.document.querySelector('#not-now-btn') as unknown as HTMLElement;
+      notNowEl.getBoundingClientRect = () => mockRect(300, 320, 120, 36);
+      notNowEl.addEventListener('click', () => {
+        notNowClicked = true;
+        modalOpen = false;
+        blkWin.document.querySelector('#post-join-dlg')?.remove();
+      });
+
+      const blkMock = createDomMockPage(blkWin, {
+        initialUrl: 'https://www.facebook.com/groups/discover/',
+      });
+      attachBrowseEval(blkMock, () => {
+        fakeOffsetMs += 2_500;
+        return {
+          url: 'https://www.facebook.com/groups/discover/',
+          timeOrigin: 100,
+          ready: true,
+          visible: true,
+          blocked: modalOpen,
+          dialogDismissCSS: null,
+          scrollY: 0,
+          scrollMaxY: 1200,
+          viewportHeight: 720,
+          contentKey: 'groups-discover-post-join',
+          recommendedDwellMs: 4000,
+          likeTarget: null,
+          microTargets: {
+            seeMoreCSS: null,
+            photoCSS: null,
+            commentBtnCSS: null,
+            shareBtnCSS: null,
+            storyItemCount: 0,
+          },
+          video: null,
+        };
+      });
+
+      const profId = uid();
+      const blkLease = makeMockLease(blkMock.page, profId);
+      const blkCtx = createSessionNavContext();
+      blkCtx.capabilities = {
+        onFacebook: true,
+        isPageIdentity: false,
+        hasTopHome: true,
+        hasTopReels: true,
+        hasTopMarketplace: true,
+        hasTopGroups: true,
+        hasSearchBox: false,
+        hasMenuButton: false,
+        hasNotificationsButton: false,
+        ownProfileHref: null,
+      };
+      const blkStep: StepInstance = {
+        id: uid(),
+        round: 1,
+        position: 0,
+        status: 'RUNNING',
+        spec: {
+          id: uid(),
+          type: 'groups',
+          durationMinutes: 0.08,
+          groupBrowseMode: 'discover',
+          visitMyGroupsCount: 0,
+          maxJoins: 0,
+          maxLikes: 0,
+          minLikeCount: 0,
+          humanization: 'off',
+        },
+        progress: { revision: 0, effectiveMilliseconds: 0, likes: 0, published: 0 },
+      } as unknown as StepInstance;
+
+      const blkRes = await executeBrowseStep(
+        makeMockBrowseStore(),
+        makeMockPlan(profId),
+        blkStep,
+        blkLease,
+        blkCtx,
+      );
+      assert.equal(blkRes.kind, 'COMPLETED');
+      assert.equal(notNowClicked, true, 'safeCloseTopDialog must dismiss unhandled Not Now dialog');
+      assert.equal(modalOpen, false);
+    } finally {
+      Date.now = realDateNow;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 6.7 Wave 1 Bug 2: Marketplace /search/?query=car stagnation attempt>=2
+  //     escapes to MARKETPLACE_HOME instead of looping already_there;
+  //     scrollActiveMainFallback picks largest container (>=200x200) over
+  //     small sidebar scroller.
+  // --------------------------------------------------------------------------
+  {
+    // 6.7a: scrollActiveMainFallback prefers large >=200x200 container over tiny sidebar scroller
+    const sizeWin = new Window({ url: 'https://www.facebook.com/marketplace/singapore/search/' });
+    sizeWin.document.body.innerHTML = `
+      <div id="mk-main" role="main" style="opacity:1;display:block">
+        <div id="tiny-sidebar" style="overflow-y:auto;display:block"></div>
+        <div id="large-feed" style="overflow-y:auto;display:block"></div>
+      </div>
+    `;
+    (sizeWin.document.querySelector('#mk-main') as unknown as HTMLElement).getBoundingClientRect =
+      () => mockRect(60, 0, 1280, 660);
+    const tinySidebar = sizeWin.document.querySelector('#tiny-sidebar') as unknown as HTMLElement;
+    tinySidebar.getBoundingClientRect = () => mockRect(60, 0, 80, 180);
+    Object.defineProperty(tinySidebar, 'scrollHeight', { configurable: true, value: 1200 });
+    Object.defineProperty(tinySidebar, 'clientHeight', { configurable: true, value: 180 });
+    Object.defineProperty(tinySidebar, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 0,
+    });
+
+    const largeFeed = sizeWin.document.querySelector('#large-feed') as unknown as HTMLElement;
+    largeFeed.getBoundingClientRect = () => mockRect(60, 280, 960, 620);
+    Object.defineProperty(largeFeed, 'scrollHeight', { configurable: true, value: 3000 });
+    Object.defineProperty(largeFeed, 'clientHeight', { configurable: true, value: 620 });
+    Object.defineProperty(largeFeed, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 0,
+    });
+
+    sizeWin.scrollBy = () => {};
+    const sizeMock = createDomMockPage(sizeWin);
+    await sizeMock.page.evaluate(scrollActiveMainFallback, 420);
+    assert.equal(largeFeed.scrollTop, 420);
+    assert.equal(tinySidebar.scrollTop, 0);
+
+    // 6.7b: Stagnation attempt >= 2 on /marketplace/singapore/search/?query=car escapes to MARKETPLACE_HOME
+    const realDateNow = Date.now;
+    let fakeOffsetMs = 0;
+    Date.now = () => realDateNow() + fakeOffsetMs;
+    const diagEntries: DevDiagEntry[] = [];
+    devDiag.setSink((e) => diagEntries.push(e));
+    try {
+      const searchSubUrl = 'https://www.facebook.com/marketplace/singapore/search/?query=car';
+      const mkStagWin = new Window({ url: searchSubUrl });
+      const mkStagMock = createDomMockPage(mkStagWin, { initialUrl: searchSubUrl });
+      attachBrowseEval(mkStagMock, () => {
+        fakeOffsetMs += 7_000;
+        const cur = mkStagMock.page.url();
+        const isHome = /^https:\/\/www\.facebook\.com\/marketplace\/?$/i.test(cur);
+        return {
+          url: cur,
+          timeOrigin: 100,
+          ready: true,
+          visible: true,
+          blocked: false,
+          scrollY: 0,
+          scrollMaxY: 2000,
+          viewportHeight: 720,
+          contentKey: isHome ? 'mk-home-fresh' : 'mk-search-frozen',
+          recommendedDwellMs: 4500,
+          marketplaceItems: [],
+          marketplaceCategories: [],
+          likeTarget: null,
+          microTargets: {
+            seeMoreCSS: null,
+            photoCSS: null,
+            commentBtnCSS: null,
+            shareBtnCSS: null,
+            storyItemCount: 0,
+          },
+          video: null,
+        };
+      });
+
+      const profId = uid();
+      const mkStagLease = makeMockLease(mkStagMock.page, profId);
+      const mkStagCtx = createSessionNavContext();
+      mkStagCtx.capabilities = {
+        onFacebook: true,
+        isPageIdentity: false,
+        hasTopHome: true,
+        hasTopReels: true,
+        hasTopMarketplace: true,
+        hasTopGroups: true,
+        hasSearchBox: false,
+        hasMenuButton: false,
+        hasNotificationsButton: false,
+        ownProfileHref: null,
+      };
+      const mkStagStep: StepInstance = {
+        id: uid(),
+        round: 1,
+        position: 0,
+        status: 'RUNNING',
+        spec: {
+          id: uid(),
+          type: 'marketplace',
+          keyword: 'car',
+          durationMinutes: 0.35,
+        },
+        progress: { revision: 0, effectiveMilliseconds: 0, likes: 0, published: 0 },
+      } as unknown as StepInstance;
+
+      const origRand = Math.random;
+      Math.random = () => 0.99;
+      try {
+        const mkStagRes = await executeBrowseStep(
+          makeMockBrowseStore(),
+          makeMockPlan(profId),
+          mkStagStep,
+          mkStagLease,
+          mkStagCtx,
+        );
+        assert.equal(mkStagRes.kind, 'COMPLETED');
+      } finally {
+        Math.random = origRand;
+      }
+
+      const attempts = diagEntries
+        .filter((e) => e.event === 'BROWSE_STAGNATION_RECOVERY')
+        .map((e) => e.data?.attempt);
+      assert.ok(attempts.includes(1), 'Must emit attempt 1 stagnation recovery');
+      assert.ok(attempts.includes(2), 'Must escalate to attempt 2 stagnation recovery');
+      assert.ok(
+        mkStagMock.gotoCalls.includes('https://www.facebook.com/marketplace/'),
+        'Attempt 2 on stuck marketplace search subroute must escape to MARKETPLACE_HOME',
+      );
+      assert.equal(
+        mkStagMock.page.url(),
+        'https://www.facebook.com/marketplace/',
+        'Step must end on MARKETPLACE_HOME rather than reloading ?query=car',
+      );
+    } finally {
+      Date.now = realDateNow;
+      devDiag.setSink(null);
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 6.8 Wave 1 Bug 3: readFacebookBrowsePage extracts & validates up to 24
+  //     marketplaceItems (>8) without FacebookBrowsePage Zod too_big failure.
+  // --------------------------------------------------------------------------
+  {
+    const mkCapWin = new Window({
+      url: 'https://www.facebook.com/marketplace/singapore/search/?query=car',
+    });
+    const itemLinks = Array.from({ length: 26 }, (_, idx) => {
+      const itemId = `16683511982912${String(idx).padStart(2, '0')}`;
+      return idx === 0
+        ? `<a id="mk-0" href="/marketplace/item/${itemId}/" style="opacity:1;display:block"><img id="mk-0-img" src="https://scontent.xx.fbcdn.net/v/item0.jpg" style="opacity:1;display:block" /></a>`
+        : `<a class="mk-norm" href="/marketplace/item/${itemId}/" style="opacity:1;display:block">Item ${idx}</a>`;
+    }).join('');
+    mkCapWin.document.body.innerHTML = `
+      <div id="mk-cap-main" role="main" style="opacity:1;display:block">
+        ${itemLinks}
+      </div>
+    `;
+    (
+      mkCapWin.document.querySelector('#mk-cap-main') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(60, 0, 960, 620);
+    // Anchor #0 has 0x0 rect but visible <img> child; remaining anchors have non-zero rects.
+    (mkCapWin.document.querySelector('#mk-0') as unknown as HTMLElement).getBoundingClientRect =
+      () => mockRect(0, 0, 0, 0);
+    (mkCapWin.document.querySelector('#mk-0-img') as unknown as HTMLElement).getBoundingClientRect =
+      () => mockRect(100, 40, 180, 180);
+    Array.from(mkCapWin.document.querySelectorAll('.mk-norm')).forEach((el, idx) => {
+      (el as unknown as HTMLElement).getBoundingClientRect = () =>
+        mockRect(100 + (idx % 4) * 40, 240, 180, 32);
+    });
+    const mkCapMock = createDomMockPage(mkCapWin);
+    const mkCapSnap = await readFacebookBrowsePage(mkCapMock.page, () => {});
+    assert.equal(
+      mkCapSnap.marketplaceItems?.length,
+      24,
+      'readFacebookBrowsePage must allow 24 marketplaceItems (>8) through Zod validation',
+    );
+    assert.equal(
+      mkCapSnap.marketplaceItems?.[0],
+      'https://www.facebook.com/marketplace/item/1668351198291200/',
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 6.9 Wave 2 Bug 1: Nested profile.php composer dialogs resolve to 1 leaf
+  //     dialog via FACEBOOK_COMPOSER_SCOPE, readFacebookComposerAudience handles
+  //     English "Edit audience. Currently sharing with ..." & zh-CN
+  //     "编辑隐私设置。分享对象：...", and readFacebookReviewContent reads nested
+  //     "帖子设置" review dialog cleanly.
+  // --------------------------------------------------------------------------
+  {
+    const profileUrl = 'https://www.facebook.com/profile.php?id=100088990011';
+    const buildNestedComposerDom = (
+      win: Window,
+      opts: { ariaLabel: string; btnText: string; withReview?: boolean },
+    ) => {
+      win.document.body.innerHTML = `
+        <div id="outer-dlg" role="dialog" style="opacity:1;display:block">
+          <div id="leaf-dlg" role="dialog" style="opacity:1;display:block">
+            <form>
+              <div id="composer-edit" role="textbox" contenteditable="true" style="opacity:1;display:block">${opts.withReview ? 'Hello self post' : ''}</div>
+              <div id="priv-btn" role="button" aria-label="${opts.ariaLabel}" style="opacity:1;display:block">${opts.btnText}</div>
+            </form>
+            ${
+              opts.withReview
+                ? `
+              <div id="preview-wrap">
+                <span dir="auto" style="opacity:1;display:block">帖子预览</span>
+                <div id="preview-text" style="opacity:1;display:block">Hello self post</div>
+              </div>
+              <div id="review-dlg" role="dialog" aria-label="帖子设置" style="opacity:1;display:block">
+                <h2 style="opacity:1;display:block">帖子设置</h2>
+                <div id="review-submit" role="button" aria-label="发布" style="opacity:1;display:block">发布</div>
+              </div>
+            `
+                : ''
+            }
+          </div>
+        </div>
+      `;
+      for (const id of ['outer-dlg', 'leaf-dlg', 'composer-edit', 'priv-btn']) {
+        const el = win.document.getElementById(id) as unknown as HTMLElement;
+        el.getBoundingClientRect = () => mockRect(80, 120, 480, 320);
+      }
+      if (opts.withReview) {
+        for (const id of ['preview-text', 'review-dlg', 'review-submit']) {
+          const el = win.document.getElementById(id) as unknown as HTMLElement;
+          el.getBoundingClientRect = () => mockRect(100, 140, 320, 44);
+        }
+        const h2 = win.document.querySelector('#review-dlg h2') as unknown as HTMLElement;
+        h2.getBoundingClientRect = () => mockRect(105, 145, 120, 24);
+        const lblSpan = win.document.querySelector(
+          '#preview-wrap span[dir="auto"]',
+        ) as unknown as HTMLElement;
+        lblSpan.getBoundingClientRect = () => mockRect(95, 140, 100, 20);
+        const editEl = win.document.getElementById('composer-edit') as unknown as HTMLElement;
+        Object.defineProperty(editEl, 'innerText', {
+          configurable: true,
+          value: 'Hello self post',
+        });
+      }
+    };
+
+    const enAudWin = new Window({ url: profileUrl });
+    buildNestedComposerDom(enAudWin, {
+      ariaLabel: 'Edit audience. Currently sharing with Only me.',
+      btnText: 'Only me',
+    });
+    const scopeMatches = withDomGlobals(
+      enAudWin,
+      () => enAudWin.document.querySelectorAll(FACEBOOK_COMPOSER_SCOPE).length,
+    );
+    assert.equal(
+      scopeMatches,
+      1,
+      'FACEBOOK_COMPOSER_SCOPE must match only the 1 leaf composer dialog when nested',
+    );
+
+    const enAudWin2 = new Window({ url: profileUrl });
+    buildNestedComposerDom(enAudWin2, {
+      ariaLabel: 'Edit audience. Currently sharing with Only me.',
+      btnText: 'Only me',
+    });
+    const enAudMock = createDomMockPage(enAudWin2, { initialUrl: profileUrl });
+    const enAudReading = await readFacebookComposerAudience(enAudMock.page, () => {});
+    assert.equal(enAudReading.phase, 'COMPOSER');
+    assert.equal(enAudReading.audience, 'SELF');
+    assert.equal(enAudReading.openEnabled, true);
+
+    const zhPubWin = new Window({ url: profileUrl });
+    buildNestedComposerDom(zhPubWin, {
+      ariaLabel: '编辑隐私设置。分享对象：公开。',
+      btnText: '公开',
+    });
+    const zhPubMock = createDomMockPage(zhPubWin, { initialUrl: profileUrl });
+    const zhPubReading = await readFacebookComposerAudience(zhPubMock.page, () => {});
+    assert.equal(zhPubReading.phase, 'COMPOSER');
+    assert.equal(zhPubReading.audience, null);
+    assert.equal(zhPubReading.openEnabled, true);
+
+    const zhSelfWin = new Window({ url: profileUrl });
+    buildNestedComposerDom(zhSelfWin, {
+      ariaLabel: '编辑隐私设置。分享对象：仅限自己。',
+      btnText: '仅限自己',
+    });
+    const zhSelfMock = createDomMockPage(zhSelfWin, { initialUrl: profileUrl });
+    const zhSelfReading = await readFacebookComposerAudience(zhSelfMock.page, () => {});
+    assert.equal(zhSelfReading.phase, 'COMPOSER');
+    assert.equal(zhSelfReading.audience, 'SELF');
+    assert.equal(zhSelfReading.openEnabled, true);
+
+    const revWin = new Window({ url: profileUrl });
+    buildNestedComposerDom(revWin, {
+      ariaLabel: '编辑隐私设置。分享对象：仅限自己。',
+      btnText: '仅限自己',
+      withReview: true,
+    });
+    const revMock = createDomMockPage(revWin, { initialUrl: profileUrl });
+    const revReading = await readFacebookReviewContent(revMock.page, () => {});
+    assert.equal(revReading.found, true);
+    assert.equal(revReading.composer?.text, 'Hello self post');
+    assert.equal(revReading.composer?.submitEnabled, true);
+
+    // Header-only [role="dialog"][aria-label="帖子设置"] (button:发帖 + 帖子分享对象 公开 in outer FACEBOOK_COMPOSER_SCOPE)
+    const hdrWin = new Window({ url: profileUrl });
+    hdrWin.document.body.innerHTML = `
+      <div id="outer-dlg" role="dialog" style="opacity:1;display:block">
+        <div id="leaf-dlg" role="dialog" style="opacity:1;display:block">
+          <form>
+            <div id="hdr-edit" role="textbox" contenteditable="true" style="opacity:1;display:block">Hello creator review</div>
+          </form>
+          <div id="hdr-preview-wrap">
+            <span dir="auto" style="opacity:1;display:block">帖子预览</span>
+            <div id="hdr-preview-text" style="opacity:1;display:block">Hello creator review</div>
+          </div>
+          <div id="hdr-review-dlg" role="dialog" aria-label="帖子设置" style="opacity:1;display:block">
+            <h2 style="opacity:1;display:block">帖子设置</h2>
+            <div id="hdr-back-btn" role="button" aria-label="返回" style="opacity:1;display:block">返回</div>
+          </div>
+          <div id="hdr-aud-btn" role="button" aria-label="帖子分享对象 公开" style="opacity:1;display:block">帖子分享对象 公开</div>
+          <div id="hdr-submit" role="button" aria-label="发帖" style="opacity:1;display:block">发帖</div>
+        </div>
+      </div>
+    `;
+    for (const id of [
+      'outer-dlg',
+      'leaf-dlg',
+      'hdr-edit',
+      'hdr-preview-text',
+      'hdr-review-dlg',
+      'hdr-back-btn',
+      'hdr-aud-btn',
+      'hdr-submit',
+    ]) {
+      const el = hdrWin.document.getElementById(id) as unknown as HTMLElement;
+      el.getBoundingClientRect = () => mockRect(90, 120, 420, 48);
+    }
+    (
+      hdrWin.document.querySelector('#leaf-dlg form') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(90, 120, 420, 48);
+    (
+      hdrWin.document.querySelector('#hdr-review-dlg h2') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(95, 130, 120, 24);
+    (
+      hdrWin.document.querySelector('#hdr-preview-wrap span[dir="auto"]') as unknown as HTMLElement
+    ).getBoundingClientRect = () => mockRect(95, 130, 100, 20);
+    Object.defineProperty(
+      hdrWin.document.getElementById('hdr-edit') as unknown as HTMLElement,
+      'innerText',
+      { configurable: true, value: 'Hello creator review' },
+    );
+    const hdrMock = createDomMockPage(hdrWin, { initialUrl: profileUrl });
+    const hdrReview = await readFacebookReviewContent(hdrMock.page, () => {});
+    assert.equal(hdrReview.found, true);
+    assert.equal(hdrReview.composer?.text, 'Hello creator review');
+    assert.equal(hdrReview.composer?.submitEnabled, true);
+
+    const makeHdrProjection = (disabled: boolean) => ({
+      url: profileUrl,
+      timeOrigin: 100,
+      ready: 'complete' as const,
+      visibility: 'visible' as const,
+      rows: [
+        { key: 'loginForm', nodes: [] },
+        {
+          key: 'composerDialogs',
+          nodes: [{ tag: 'div', role: 'dialog', visible: true, text: '', attributes: {} }],
+        },
+        {
+          key: 'composerForms',
+          nodes: [{ tag: 'form', role: null, visible: true, text: '', attributes: {} }],
+        },
+        {
+          key: 'composerTextboxes',
+          nodes: [{ tag: 'div', role: 'textbox', visible: true, text: '', attributes: {} }],
+        },
+        { key: 'composerAllFiles', nodes: [] },
+        { key: 'composerMediaFiles', nodes: [] },
+        {
+          key: 'composerSubmits',
+          nodes: [
+            {
+              tag: 'div',
+              role: 'button',
+              visible: true,
+              text: '',
+              attributes: { 'aria-label': '发帖' },
+            },
+          ],
+        },
+        { key: 'composerAdvances', nodes: [] },
+        {
+          key: 'composerDisabledActions',
+          nodes: disabled
+            ? [
+                {
+                  tag: 'div',
+                  role: 'button',
+                  visible: true,
+                  text: '',
+                  attributes: { 'aria-label': '发帖' },
+                },
+              ]
+            : [],
+        },
+        {
+          key: 'composerReviewDialogs',
+          nodes: [
+            {
+              tag: 'div',
+              role: 'dialog',
+              visible: true,
+              text: '',
+              attributes: { 'aria-label': '帖子设置' },
+            },
+          ],
+        },
+        {
+          key: 'composerReviewHeadings',
+          nodes: [{ tag: 'h2', role: null, visible: true, text: '帖子设置', attributes: {} }],
+        },
+        { key: 'composerReviewSubmits', nodes: [] },
+        { key: 'composerReviewDisabled', nodes: [] },
+      ],
+    });
+    const hdrSurfaceEnabled = observeFacebookComposerSurface(makeHdrProjection(false), 'zh_CN');
+    assert.equal(hdrSurfaceEnabled?.phase, 'review-before-submit');
+    assert.equal(hdrSurfaceEnabled?.submit?.enabled, true);
+    assert.equal(hdrSurfaceEnabled?.submit?.scope, FACEBOOK_COMPOSER_SCOPE);
+    const hdrSurfaceDisabled = observeFacebookComposerSurface(makeHdrProjection(true), 'zh_CN');
+    assert.equal(hdrSurfaceDisabled?.phase, 'review-before-submit');
+    assert.equal(hdrSurfaceDisabled?.submit?.enabled, false);
+  }
+
+  // --------------------------------------------------------------------------
+  // 6.10 Wave 2 Bug 2: readBrowsePageSafely & executeBrowseStep abort
+  //      immediately on closed/fenced Target.*closed without spinning 90s in
+  //      TRANSIENT_CONTEXT_LOST.
+  // --------------------------------------------------------------------------
+  {
+    const closedWin = new Window({ url: 'https://www.facebook.com/' });
+    const closedMock = createDomMockPage(closedWin);
+    (closedMock.page as unknown as { isClosed: () => boolean }).isClosed = () => true;
+    closedMock.page.evaluate = (async () => {
+      throw Error('Target page, context or browser has been closed');
+    }) as Page['evaluate'];
+    const closedLease = makeMockLease(closedMock.page);
+
+    await assert.rejects(
+      () => readBrowsePageSafely(closedLease),
+      /Target page, context or browser has been closed/,
+      'readBrowsePageSafely must rethrow Target.*closed when page.isClosed() is true',
+    );
+
+    const fencedWin = new Window({ url: 'https://www.facebook.com/' });
+    const fencedMock = createDomMockPage(fencedWin);
+    (fencedMock.page as unknown as { isClosed: () => boolean }).isClosed = () => false;
+    fencedMock.page.evaluate = (async () => {
+      throw Error('Target page, context or browser has been closed');
+    }) as Page['evaluate'];
+    const fencedLease = makeMockLease(fencedMock.page);
+    let evalCount = 0;
+    let fencedAfterEval = false;
+    fencedMock.page.evaluate = (async () => {
+      evalCount += 1;
+      fencedAfterEval = true;
+      throw Error('Target page, context or browser has been closed');
+    }) as Page['evaluate'];
+    fencedLease.guard = () => {
+      if (fencedAfterEval) throw Error('FACEBOOK_EXECUTION_CONTEXT_LOST');
+    };
+    await assert.rejects(
+      () => readBrowsePageSafely(fencedLease),
+      /FACEBOOK_EXECUTION_CONTEXT_LOST/,
+      'readBrowsePageSafely must call lease.guard() in catch before returning null',
+    );
+    assert.equal(evalCount, 1);
+
+    // executeBrowseStep aborts on first closed read with zero BROWSE_CONTEXT_RETRY spins
+    const diagEntries: DevDiagEntry[] = [];
+    devDiag.setSink((e) => diagEntries.push(e));
+    try {
+      const stepWin = new Window({ url: 'https://www.facebook.com/' });
+      const stepMock = createDomMockPage(stepWin);
+      (stepMock.page as unknown as { isClosed: () => boolean }).isClosed = () => true;
+      let stepEvalCount = 0;
+      stepMock.page.evaluate = (async () => {
+        stepEvalCount += 1;
+        throw Error('Target page, context or browser has been closed');
+      }) as Page['evaluate'];
+      const profId = uid();
+      const stepLease = makeMockLease(stepMock.page, profId);
+      const stepCtx = createSessionNavContext();
+      stepCtx.capabilities = {
+        onFacebook: true,
+        isPageIdentity: false,
+        hasTopHome: true,
+        hasTopReels: true,
+        hasTopMarketplace: true,
+        hasTopGroups: true,
+        hasSearchBox: false,
+        hasMenuButton: false,
+        hasNotificationsButton: false,
+        ownProfileHref: null,
+      };
+      const feedStep: StepInstance = {
+        id: uid(),
+        round: 1,
+        position: 0,
+        status: 'RUNNING',
+        spec: {
+          id: uid(),
+          type: 'feed',
+          durationMinutes: 0.2,
+          maxLikes: 0,
+          minLikeCount: 0,
+          humanization: 'off',
+        },
+        progress: { revision: 0, effectiveMilliseconds: 0, likes: 0, published: 0 },
+      } as unknown as StepInstance;
+
+      await assert.rejects(
+        () =>
+          executeBrowseStep(
+            makeMockBrowseStore(),
+            makeMockPlan(profId),
+            feedStep,
+            stepLease,
+            stepCtx,
+          ),
+        /Target page, context or browser has been closed/,
+      );
+      assert.equal(stepEvalCount, 1);
+      assert.equal(
+        diagEntries.filter((e) => e.event === 'BROWSE_CONTEXT_RETRY').length,
+        0,
+        'Closed page must abort immediately without TRANSIENT_CONTEXT_LOST retries',
+      );
+    } finally {
+      devDiag.setSink(null);
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 6.11 Wave 2b: KernelRpcSession.record('rpc-error:KERNEL_INITIAL_DOCUMENT_PENDING')
+  //      logs WARN (not ERROR), while genuine rpc-error logs ERROR.
+  // --------------------------------------------------------------------------
+  {
+    const diagEntries: DevDiagEntry[] = [];
+    devDiag.setSink((e) => diagEntries.push(e));
+    try {
+      const rpcPeer = {
+        profileId: uid(),
+        epoch: uid(),
+        online: true,
+        synced: true,
+      } as unknown as Peer;
+      let seq = 0;
+      const rpcSession = new KernelRpcSession(rpcPeer, 'active-runtime', () => ++seq);
+      rpcSession.record('rpc-error:KERNEL_INITIAL_DOCUMENT_PENDING');
+      rpcSession.record('rpc-error:UNEXPECTED_KERNEL_FAILURE');
+
+      const pendingEntry = diagEntries.find(
+        (e) =>
+          e.event === 'KERNEL_SESSION_TRACE' &&
+          e.reason === 'rpc-error:KERNEL_INITIAL_DOCUMENT_PENDING',
+      );
+      const failureEntry = diagEntries.find(
+        (e) =>
+          e.event === 'KERNEL_SESSION_TRACE' && e.reason === 'rpc-error:UNEXPECTED_KERNEL_FAILURE',
+      );
+      assert.equal(
+        pendingEntry?.level,
+        'WARN',
+        'KERNEL_INITIAL_DOCUMENT_PENDING must log at WARN level, not ERROR',
+      );
+      assert.equal(failureEntry?.level, 'ERROR');
+    } finally {
+      devDiag.setSink(null);
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 6.12 Wave 2b: profile.php innermost opener click timeout falls back cleanly
+  //      to open-composer-dom-fallback and then open-composer-home-fallback
+  //      (instead of failing at locator.click: Timeout 10000ms exceeded).
+  // --------------------------------------------------------------------------
+  await withTempDir(async (dir) => {
+    const profileUrl = 'https://www.facebook.com/profile.php?id=100088990011';
+    const postWin = new Window({ url: profileUrl });
+    let domFallbackTargetId: string | null = null;
+    let homeFallbackOpenedComposer = false;
+
+    postWin.document.body.innerHTML = `
+      <div role="banner" style="opacity:1;display:block">
+        <a id="post-home-link" href="/" aria-label="Home" style="opacity:1;display:block">Home</a>
+      </div>
+      <main id="post-main" style="opacity:1;display:block">
+        <div id="outer-opener" role="button" style="opacity:1;display:block">
+          <div id="inner-opener" role="button" style="opacity:1;display:block">What's on your mind?</div>
+        </div>
+      </main>
+    `;
+    const syncPostDom = () => {
+      const banner = postWin.document.querySelector('[role="banner"]') as unknown as HTMLElement;
+      if (banner) banner.getBoundingClientRect = () => mockRect(0, 0, 1280, 56);
+      const homeLink = postWin.document.querySelector('#post-home-link') as unknown as HTMLElement;
+      if (homeLink) homeLink.getBoundingClientRect = () => mockRect(8, 200, 60, 40);
+      const main = postWin.document.querySelector('#post-main') as unknown as HTMLElement;
+      if (main) main.getBoundingClientRect = () => mockRect(60, 0, 960, 620);
+      const outer = postWin.document.querySelector('#outer-opener') as unknown as HTMLElement;
+      if (outer) outer.getBoundingClientRect = () => mockRect(200, 100, 400, 60);
+      const inner = postWin.document.querySelector('#inner-opener') as unknown as HTMLElement;
+      if (inner) {
+        inner.getBoundingClientRect = () => mockRect(206, 120, 340, 44);
+        inner.addEventListener('click', () => {
+          domFallbackTargetId = 'inner-opener';
+        });
+      }
+      postWin.document.elementFromPoint = () => (inner ?? postWin.document.body) as never;
+    };
+    syncPostDom();
+
+    const postMock = createDomMockPage(postWin, {
+      initialUrl: profileUrl,
+      onBeforeClickSelector: (sel) => {
+        if (sel.includes('composer-opener')) {
+          throw Error('locator.click: Timeout 10000ms exceeded');
+        }
+      },
+      onClickSelector: (sel) => {
+        if (sel === `[${FACEBOOK_SPA_NAV_ATTR}="1"]`) {
+          const target = postWin.document.querySelector(`[${FACEBOOK_SPA_NAV_ATTR}="1"]`);
+          if (target?.id === 'post-home-link') {
+            postMock.setUrl('https://www.facebook.com/');
+            const main = postWin.document.querySelector('#post-main');
+            if (main) {
+              main.innerHTML = `
+                <div id="home-region" role="region" aria-label="Create a post" style="opacity:1;display:block">
+                  <a id="home-tl" role="link" href="/profile.php?id=100088990011" aria-label="Actor's Timeline" style="opacity:1;display:block">Actor</a>
+                  <div id="home-prompt" role="button" style="opacity:1;display:block">What's on your mind, Actor?</div>
+                </div>
+              `;
+              (main.querySelector('#home-region') as unknown as HTMLElement).getBoundingClientRect =
+                () => mockRect(80, 120, 500, 140);
+              (main.querySelector('#home-tl') as unknown as HTMLElement).getBoundingClientRect =
+                () => mockRect(90, 130, 44, 44);
+              (main.querySelector('#home-prompt') as unknown as HTMLElement).getBoundingClientRect =
+                () => mockRect(90, 184, 400, 44);
+            }
+          }
+          return;
+        }
+        if (sel.includes('Create a post') && sel.includes('[role="button"]:not([aria-label])')) {
+          homeFallbackOpenedComposer = true;
+          const dlg = postWin.document.createElement('div');
+          dlg.id = 'home-aud-menu';
+          dlg.setAttribute('role', 'dialog');
+          dlg.setAttribute('style', 'opacity:1;display:block');
+          dlg.innerHTML = `
+            <h2 style="opacity:1;display:block">Post audience</h2>
+            <div id="aud-group" role="radiogroup" style="opacity:1;display:block">
+              <label for="pub-radio" style="opacity:1;display:block">Public</label>
+              <input id="pub-radio" type="radio" name="aud" checked />
+            </div>
+            <div role="button" aria-label="Done" style="opacity:1;display:block">Done</div>
+          `;
+          (dlg as unknown as HTMLElement).getBoundingClientRect = () =>
+            mockRect(100, 260, 440, 320);
+          for (const el of Array.from(
+            dlg.querySelectorAll('h2, #aud-group, label, [role="button"]'),
+          )) {
+            (el as unknown as HTMLElement).getBoundingClientRect = () =>
+              mockRect(120, 280, 220, 32);
+          }
+          postWin.document.body.appendChild(dlg);
+        }
+      },
+    });
+
+    const profId = uid();
+    const execOpLabels: string[] = [];
+    const postLease = makeMockLease(postMock.page, profId);
+    postLease.execOp = async <T>(label: string, work: () => Promise<T>) => {
+      execOpLabels.push(label);
+      return work();
+    };
+    const postCtx = createSessionNavContext();
+    postCtx.capabilities = {
+      onFacebook: true,
+      isPageIdentity: false,
+      hasTopHome: true,
+      hasTopReels: true,
+      hasTopMarketplace: true,
+      hasTopGroups: true,
+      hasSearchBox: false,
+      hasMenuButton: false,
+      hasNotificationsButton: false,
+      ownProfileHref: profileUrl,
+    };
+
+    const postPlan = makeMockPlan(profId);
+    postPlan.combinationId = uid();
+    const postStep: StepInstance = {
+      id: uid(),
+      round: 1,
+      position: 0,
+      status: 'RUNNING',
+      spec: {
+        id: uid(),
+        type: 'post',
+        resourceMode: 'table',
+        destination: 'post',
+        entryMode: 'profile',
+        audience: 'self',
+        count: 1,
+        allowRepeat: true,
+      },
+      progress: { revision: 0, effectiveMilliseconds: 0, likes: 0, published: 0 },
+    } as unknown as StepInstance;
+
+    const postStore = {
+      tasks: {
+        resources: {
+          snapshot: async () => ({
+            binding: { resourceRevision: 1 },
+            table: {
+              rows: [
+                {
+                  id: uid(),
+                  purpose: 'post',
+                  text: 'Profile fallback regression test',
+                  media: [],
+                  background: 'plain',
+                },
+              ],
+            },
+          }),
+        },
+        isMaterialSourceUsed: async () => false,
+        hasAccountPublishedFingerprint: async () => false,
+        recordDirectPublication: async () => {},
+      },
+      resourceTables: { removePublishedRow: async () => {} },
+      activityStats: {
+        checkBrowserRiskLimit: async () => ({ allowed: true, reason: null }),
+        recordDailyActivity: async () => {},
+      },
+      postBumpRecords: { insert: async () => {} },
+    } as unknown as WorkspaceStorePort;
+
+    await assert.rejects(
+      () =>
+        executeDirectPostStep({
+          plan: postPlan,
+          step: postStep,
+          lease: postLease,
+          store: postStore,
+          dataDirectory: dir,
+          uploadCacheRoot: dir,
+          claimedSourceKeys: new Set<string>(),
+          sessionCtx: postCtx,
+        }),
+      /POST_SELF_AUDIENCE_UNAVAILABLE/,
+      'Should recover past profile opener timeout -> dom fallback -> home fallback and enforce POST_SELF_AUDIENCE_UNAVAILABLE',
+    );
+    assert.equal(
+      domFallbackTargetId,
+      'inner-opener',
+      'findProfileTimelineComposerOpener must select innermost matching button for DOM fallback',
+    );
+    assert.ok(execOpLabels.includes('open-composer-dom-fallback'));
+    assert.ok(execOpLabels.includes('open-composer-home-fallback'));
+    assert.equal(homeFallbackOpenedComposer, true);
+    assert.equal(postMock.page.url(), 'https://www.facebook.com/');
+    assert.equal(postMock.gotoCalls.length, 0);
+  });
+
+  // --------------------------------------------------------------------------
+  // 6.13 Wave 2b Creator Mode "帖子设置": hidden Step-1 editable (innerText=''
+  //      with multi-block textContent) + wrapped preview header & following
+  //      preview sibling matches readFacebookReviewContent, while mismatched
+  //      preview still returns composer=null.
+  // --------------------------------------------------------------------------
+  {
+    const profileUrl = 'https://www.facebook.com/profile.php?id=100088990011';
+    const buildCreatorReviewDom = (previewBodyText: string) => {
+      const win = new Window({ url: profileUrl });
+      win.document.body.innerHTML = `
+        <div id="cr-dlg" role="dialog" style="opacity:1;display:block">
+          <form id="cr-form" style="opacity:1;display:block">
+            <div id="cr-edit" role="textbox" contenteditable="true" style="opacity:1;display:block"><p>Warm starlight</p><p>over peaceful hills</p></div>
+          </form>
+          <div id="cr-review-hdr" role="dialog" aria-label="帖子设置" style="opacity:1;display:block">
+            <h2 style="opacity:1;display:block">帖子设置</h2>
+            <div id="cr-back" role="button" aria-label="返回" style="opacity:1;display:block">返回</div>
+          </div>
+          <div id="cr-section" style="opacity:1;display:block">
+            <div id="cr-prev-hdr" style="opacity:1;display:block"><span id="cr-prev-lbl" style="opacity:1;display:block">帖子预览</span></div>
+            <div id="cr-prev-body" style="opacity:1;display:block">${previewBodyText}</div>
+            <div id="cr-aud-row" style="opacity:1;display:block">帖子分享对象 公开</div>
+          </div>
+          <div id="cr-submit" role="button" aria-label="发帖" style="opacity:1;display:block">发帖</div>
+        </div>
+      `;
+      for (const el of Array.from(win.document.querySelectorAll('*'))) {
+        (el as unknown as HTMLElement).getBoundingClientRect = () => mockRect(90, 120, 420, 48);
+      }
+      // Step-1 textbox is hidden/offscreen during "帖子设置", so innerText is "" while textContent holds paragraphs.
+      Object.defineProperty(
+        win.document.getElementById('cr-edit') as unknown as HTMLElement,
+        'innerText',
+        { configurable: true, value: '' },
+      );
+      return win;
+    };
+
+    const crWin = buildCreatorReviewDom('Warm starlight\nover peaceful hills');
+    const crMock = createDomMockPage(crWin, { initialUrl: profileUrl });
+    const crReading = await readFacebookReviewContent(crMock.page, () => {});
+    assert.equal(crReading.found, true);
+    assert.equal(crReading.composer?.text, 'Warm starlight\nover peaceful hills');
+    assert.equal(crReading.composer?.submitEnabled, true);
+
+    const mismatchWin = buildCreatorReviewDom('Different text');
+    const mismatchMock = createDomMockPage(mismatchWin, { initialUrl: profileUrl });
+    const mismatchReading = await readFacebookReviewContent(mismatchMock.page, () => {});
+    assert.equal(mismatchReading.found, true);
+    assert.equal(
+      mismatchReading.composer,
+      null,
+      'Hidden Step-1 draft text alone must never authorize submit when preview does not match',
+    );
   }
 });

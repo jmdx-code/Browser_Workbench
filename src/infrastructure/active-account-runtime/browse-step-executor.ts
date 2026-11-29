@@ -21,6 +21,7 @@ import {
   FACEBOOK_FRIEND_CONFIRM_CSS,
   FACEBOOK_GROUP_JOIN_CSS,
   FACEBOOK_REEL_NEXT_CSS,
+  MARKETPLACE_HOME,
 } from '../../shared/facebook-browse-route.js';
 import type { Plan, Progress, StepInstance } from '../../shared/task-contracts.js';
 import type { BrowserSessionLease } from '../browser-session-lease.js';
@@ -52,6 +53,8 @@ import {
   peekMarketplaceCategoryOrGallery,
   peekPostPhotoLightbox,
   performMixedReactionLike,
+  safeCloseTopDialog,
+  scrollActiveMainFallback,
   toggleReelFollowingTab,
   trySharePostToStory,
 } from './human-motion-and-micro-actions.js';
@@ -105,9 +108,11 @@ async function navigateSpaOrFallback(
   sessionCtx: SessionNavContext,
   destination: FacebookSpaDestination,
   fallbackUrl: string,
+  expectedUrlMatch?: RegExp,
 ) {
   return navigateViaFacebookUI(lease.execOp, lease.page, lease.guard, lease.signal, destination, {
     fallbackUrl,
+    ...(expectedUrlMatch ? { expectedUrlMatch } : {}),
     capabilities: sessionCtx.capabilities ?? undefined,
     profileId: lease.profileId,
     planId: plan.id,
@@ -172,7 +177,30 @@ async function handleFeedDetour(
           detour.phase = 'search';
           detour.detourStartedAt = undefined;
           detour.detourDurationMs = undefined;
-          await navigateBrowseUrl(lease, facebookSearchPagesURL(t.name));
+          const searched = await performNaturalSearch(
+            lease.execOp,
+            lease.page,
+            lease.guard,
+            lease.signal,
+            'global',
+            t.name,
+          ).catch(() => false);
+          const onSearchPages = (() => {
+            if (!searched || typeof lease.page.url !== 'function') return false;
+            try {
+              const u = new URL(lease.page.url());
+              return (
+                u.origin === 'https://www.facebook.com' &&
+                /^\/search\/pages\/?$/i.test(u.pathname) &&
+                Boolean(u.searchParams.get('q')?.trim())
+              );
+            } catch {
+              return false;
+            }
+          })();
+          if (!onSearchPages) {
+            await navigateBrowseUrl(lease, facebookSearchPagesURL(t.name));
+          }
           return true;
         }
       }
@@ -320,6 +348,11 @@ export async function executeBrowseStep(
   let storyShares = step.progress.storyShares ?? 0;
   let cursor = step.progress.cursor;
   let baseUrl = defaultBrowseUrl(spec);
+  if (spec.type === 'marketplace' && spec.keyword.trim()) {
+    const searchUrl = new URL('https://www.facebook.com/marketplace/search/');
+    searchUrl.searchParams.set('query', spec.keyword.trim());
+    baseUrl = searchUrl.href;
+  }
 
   const buildProgress = (): Progress => ({
     revision: step.progress.revision,
@@ -403,6 +436,7 @@ export async function executeBrowseStep(
       await probeNavCapsSafely();
     }
     if (spec.type === 'marketplace' && spec.keyword.trim()) {
+      const beforeSearchUrl = typeof lease.page.url === 'function' ? lease.page.url() : '';
       const searched = await performNaturalSearch(
         lease.execOp,
         lease.page,
@@ -411,9 +445,12 @@ export async function executeBrowseStep(
         'marketplace',
         spec.keyword.trim(),
       ).catch(() => false);
-      if (searched) {
-        baseUrl = lease.page.url();
+      const afterSearchUrl = typeof lease.page.url === 'function' ? lease.page.url() : '';
+      if (searched && afterSearchUrl && afterSearchUrl !== beforeSearchUrl) {
+        baseUrl = afterSearchUrl;
         await sleepAbortable(900, lease.signal);
+      } else {
+        await navAndSleep(baseUrl, 900);
       }
     }
   }
@@ -430,6 +467,7 @@ export async function executeBrowseStep(
   let stuckStartedAt = lastLoopAt;
   let totalStuckStartedAt = lastLoopAt;
   let recoverNavCount = 0;
+  let blockedDismissAttempts = 0;
   let dwellContentId = '';
   let dwellSince = lastLoopAt;
   let dwellTargetMs = 5_000;
@@ -444,9 +482,28 @@ export async function executeBrowseStep(
   let lastReelScrollCheckKey = '';
   let lastReelScrollY = -1;
   let toggledReelFollowing = false;
+  let lastProgressSig = '';
+  let stagnationSince = lastLoopAt;
+  let lastStagnationRecoveryAt = 0;
+  let stagnationRecoveryAttempt = 0;
   const evaluatedLikeIds = new Set<string>();
   const evaluatedMicroIds = new Set<string>();
   const viewedMarketplaceItems = new Set<string>();
+  const safeLeaseUrl = () => (typeof lease.page.url === 'function' ? lease.page.url() : '');
+  const exitMarketplaceItem = async () => {
+    await safeCloseTopDialog(lease);
+    await sleepAbortable(450, lease.signal);
+    if (facebookMarketplaceItemURL(safeLeaseUrl())) {
+      await navigateSpaOrFallback(lease, plan, step.id, sessionCtx, { kind: 'back' }, baseUrl);
+    }
+    if (facebookMarketplaceItemURL(safeLeaseUrl())) {
+      await navigateSpaOrFallback(lease, plan, step.id, sessionCtx, 'marketplace', baseUrl);
+    }
+    if (facebookMarketplaceItemURL(safeLeaseUrl())) {
+      await navAndSleep(baseUrl, 900);
+    }
+    dwellContentId = '';
+  };
 
   const feedDetour: FeedDetourState | null =
     spec.type === 'feed' && facebookFeedDetourEnabled(spec)
@@ -587,21 +644,30 @@ export async function executeBrowseStep(
       }
 
       if (page.blocked || !page.ready) {
-        if (
-          page.ready &&
-          page.blocked &&
-          page.dialogDismissCSS === FACEBOOK_BROWSE_DIALOG_DISMISS_CSS
-        ) {
-          await clickSelector(lease, 'dismiss-dialog', FACEBOOK_BROWSE_DIALOG_DISMISS_CSS).catch(
-            () => {},
-          );
-          await sleepAbortable(800, lease.signal);
-          continue;
+        if (page.ready && page.blocked) {
+          if (
+            page.dialogDismissCSS === FACEBOOK_BROWSE_DIALOG_DISMISS_CSS &&
+            blockedDismissAttempts < 2
+          ) {
+            blockedDismissAttempts += 1;
+            await clickSelector(lease, 'dismiss-dialog', FACEBOOK_BROWSE_DIALOG_DISMISS_CSS).catch(
+              () => {},
+            );
+            await sleepAbortable(600, lease.signal);
+            continue;
+          }
+          if (blockedDismissAttempts < 4) {
+            blockedDismissAttempts += 1;
+            await safeCloseTopDialog(lease);
+            await sleepAbortable(600, lease.signal);
+            continue;
+          }
         }
         if (now - totalStuckStartedAt > 90_000) throw Error('FACEBOOK_BROWSE_BLOCKED_TIMEOUT');
         const blockedBackoffMs = Math.min(30_000, 15_000 + recoverNavCount * 10_000);
         if (now - stuckStartedAt >= blockedBackoffMs) {
-          await navigateSpaOrFallback(
+          await safeCloseTopDialog(lease);
+          const rec = await navigateSpaOrFallback(
             lease,
             plan,
             step.id,
@@ -609,6 +675,10 @@ export async function executeBrowseStep(
             defaultSpaDestination(spec),
             baseUrl,
           );
+          if (rec.status === 'navigated' && rec.method === 'already_there') {
+            await navAndSleep(baseUrl, 900);
+          }
+          blockedDismissAttempts = 0;
           stuckStartedAt = Date.now();
           recoverNavCount = Math.min(4, recoverNavCount + 1);
         }
@@ -638,21 +708,7 @@ export async function executeBrowseStep(
       stuckStartedAt = now;
       totalStuckStartedAt = now;
       recoverNavCount = 0;
-
-      const surfaceHealthy =
-        spec.type === 'video'
-          ? Boolean(page.video && !page.video.failed && !page.video.buffering && !page.video.paused)
-          : Boolean(
-              page.contentKey ||
-              spec.type === 'feed' ||
-              spec.type === 'friends' ||
-              spec.type === 'groups',
-            );
-      if (surfaceHealthy) {
-        effectiveMs = Math.min(targetDurationMs, effectiveMs + rawDelta);
-        await flushProgress(false);
-        if (effectiveMs >= targetDurationMs) break;
-      }
+      blockedDismissAttempts = 0;
 
       const contentId = hashKey(
         spec.type === 'video'
@@ -670,6 +726,111 @@ export async function executeBrowseStep(
             : 4_500 + Math.floor(Math.random() * 4_500));
       } else dwellObservations = Math.min(10, dwellObservations + 1);
       const dwell = now - dwellSince;
+
+      const progressSig = `${page.url}|${contentId}|${Math.floor(page.scrollY / 80)}`;
+      if (progressSig !== lastProgressSig) {
+        lastProgressSig = progressSig;
+        stagnationSince = now;
+        lastStagnationRecoveryAt = 0;
+        stagnationRecoveryAttempt = 0;
+      }
+      const stagnationMs = now - stagnationSince;
+      const isStagnant =
+        spec.type !== 'friends' && dwell >= dwellTargetMs && stagnationMs >= 25_000;
+
+      const surfaceHealthy =
+        spec.type === 'video'
+          ? Boolean(page.video && !page.video.failed && !page.video.buffering && !page.video.paused)
+          : Boolean(
+              page.contentKey ||
+              spec.type === 'feed' ||
+              spec.type === 'friends' ||
+              spec.type === 'groups',
+            );
+      if (surfaceHealthy && !isStagnant) {
+        effectiveMs = Math.min(targetDurationMs, effectiveMs + rawDelta);
+        await flushProgress(false);
+        if (effectiveMs >= targetDurationMs) break;
+      }
+
+      if (
+        isStagnant &&
+        (stagnationRecoveryAttempt === 0 || now - lastStagnationRecoveryAt >= 25_000)
+      ) {
+        stagnationRecoveryAttempt += 1;
+        lastStagnationRecoveryAt = now;
+        const attempt = stagnationRecoveryAttempt;
+        diag('BROWSE_STAGNATION_RECOVERY', {
+          level: 'WARN',
+          data: { url: page.url, scrollY: page.scrollY, stagnationMs, attempt },
+        });
+        if (attempt >= 2) {
+          await safeCloseTopDialog(lease);
+          const isStuckMarketplaceSubroute = (() => {
+            if (spec.type !== 'marketplace') return false;
+            try {
+              return !/^\/marketplace\/?$/i.test(new URL(page.url).pathname);
+            } catch {
+              return false;
+            }
+          })();
+          if (isStuckMarketplaceSubroute) {
+            baseUrl = MARKETPLACE_HOME;
+            const rec = await navigateSpaOrFallback(
+              lease,
+              plan,
+              step.id,
+              sessionCtx,
+              'marketplace',
+              MARKETPLACE_HOME,
+              /^https:\/\/www\.facebook\.com\/marketplace\/?(?:[?#].*)?$/i,
+            );
+            if (rec.status === 'navigated' && rec.method === 'already_there') {
+              await navAndSleep(MARKETPLACE_HOME, 900);
+            } else if (safeLeaseUrl() === page.url) {
+              await navAndSleep(MARKETPLACE_HOME, 900);
+            }
+          } else {
+            const rec = await navigateSpaOrFallback(
+              lease,
+              plan,
+              step.id,
+              sessionCtx,
+              defaultSpaDestination(spec),
+              baseUrl,
+            );
+            if (
+              (rec.status === 'navigated' && rec.method === 'already_there') ||
+              safeLeaseUrl() === page.url
+            ) {
+              await navAndSleep(baseUrl, 900);
+            }
+          }
+          stagnationSince = Date.now();
+          lastStagnationRecoveryAt = 0;
+          stagnationRecoveryAttempt = 0;
+          dwellContentId = '';
+        } else {
+          await safeCloseTopDialog(lease);
+          if (facebookMarketplaceItemURL(safeLeaseUrl() || page.url)) {
+            await exitMarketplaceItem();
+          } else if (spec.type === 'video') {
+            if (page.nextReelCSS === FACEBOOK_REEL_NEXT_CSS) {
+              await clickSelector(lease, 'stagnation-next-reel', FACEBOOK_REEL_NEXT_CSS).catch(
+                () => {},
+              );
+            } else {
+              await lease
+                .execOp('stagnation-reel-arrow', () => lease.page.keyboard.press('ArrowDown'))
+                .catch(() => {});
+            }
+          } else {
+            await humanSmoothScroll(lease, 520, { allowBacktrack: false });
+          }
+        }
+        await sleepAbortable(900, lease.signal);
+        continue;
+      }
 
       if (spec.type === 'friends') {
         const isAdd = spec.friendAction === 'add_suggested';
@@ -937,18 +1098,15 @@ export async function executeBrowseStep(
               });
               await sleepAbortable(1400, lease.signal);
               const afterJoin = await readBrowsePageSafely(lease);
-              if (afterJoin?.hasMembershipQuestionsDialog) {
+              if (afterJoin?.hasMembershipQuestionsDialog || afterJoin?.blocked) {
                 if (afterJoin.dialogDismissCSS === FACEBOOK_BROWSE_DIALOG_DISMISS_CSS) {
                   await clickSelector(
                     lease,
                     'dismiss-group-questions',
                     FACEBOOK_BROWSE_DIALOG_DISMISS_CSS,
                   ).catch(() => {});
-                } else {
-                  await lease
-                    .execOp('dismiss-group-questions', () => lease.page.keyboard.press('Escape'))
-                    .catch(() => {});
                 }
+                await safeCloseTopDialog(lease);
                 diag('BROWSE_GROUP_JOIN_QUESTIONS_SKIPPED');
                 await sleepAbortable(600, lease.signal);
               } else if (
@@ -1030,20 +1188,7 @@ export async function executeBrowseStep(
           const itemDwellTarget =
             page.recommendedDwellMs ?? 4_500 + Math.floor(Math.random() * 5_500);
           if (dwell >= itemDwellTarget) {
-            await navigateSpaOrFallback(
-              lease,
-              plan,
-              step.id,
-              sessionCtx,
-              { kind: 'back' },
-              baseUrl,
-            );
-            if (
-              typeof lease.page.url === 'function' &&
-              facebookMarketplaceItemURL(lease.page.url())
-            ) {
-              await navigateSpaOrFallback(lease, plan, step.id, sessionCtx, 'marketplace', baseUrl);
-            }
+            await exitMarketplaceItem();
             await sleepAbortable(850 + Math.floor(Math.random() * 700), lease.signal);
             continue;
           }
@@ -1066,6 +1211,14 @@ export async function executeBrowseStep(
           );
           const listDwellTarget =
             page.recommendedDwellMs ?? 3_500 + Math.floor(Math.random() * 4_000);
+          if (candidates.length === 0 && dwell >= Math.min(listDwellTarget, 2_500)) {
+            await humanSmoothScroll(lease, 460 + Math.floor(Math.random() * 220), {
+              allowBacktrack: false,
+            });
+            dwellContentId = '';
+            await sleepAbortable(850, lease.signal);
+            continue;
+          }
           if (candidates.length > 0 && dwell >= listDwellTarget) {
             const nextItem = candidates[Math.floor(Math.random() * candidates.length)];
             if (nextItem) {
@@ -1098,9 +1251,23 @@ export async function executeBrowseStep(
         }
       }
 
+      const curRoutePath = (() => {
+        try {
+          return new URL(page.url).pathname;
+        } catch {
+          return '';
+        }
+      })();
+      const isGroupsDiscoverRoute =
+        spec.type === 'groups' && /^\/groups\/discover\/?$/i.test(curRoutePath);
+      const isGroupsJoinsRoute =
+        spec.type === 'groups' && /^\/groups\/joins\/?$/i.test(curRoutePath);
+
       if (
         humanization !== 'off' &&
         (spec.type === 'feed' || spec.type === 'video' || spec.type === 'groups') &&
+        !isGroupsDiscoverRoute &&
+        !isGroupsJoinsRoute &&
         page.contentKey &&
         !evaluatedMicroIds.has(contentId) &&
         dwell >= 1200
@@ -1396,23 +1563,7 @@ export async function executeBrowseStep(
             });
             const afterY = await lease.page.evaluate(() => window.scrollY).catch(() => 0);
             if (Math.abs(afterY - beforeY) < 40) {
-              await lease.page
-                .evaluate((dy) => {
-                  const beforeWin = window.scrollY;
-                  window.scrollBy(0, dy);
-                  if (Math.abs(window.scrollY - beforeWin) >= 40) return;
-                  const main = document.querySelector<HTMLElement>('main, [role="main"]');
-                  const candidates = main
-                    ? [main, ...Array.from(main.querySelectorAll<HTMLElement>('div')).slice(0, 120)]
-                    : [];
-                  const scroller = candidates.find(
-                    (el) =>
-                      el.scrollHeight > el.clientHeight + 20 &&
-                      /auto|scroll/.test(getComputedStyle(el).overflowY),
-                  );
-                  if (scroller) scroller.scrollTop += dy;
-                }, delta)
-                .catch(() => {});
+              await lease.page.evaluate(scrollActiveMainFallback, delta).catch(() => {});
             }
           });
         } else {

@@ -191,7 +191,7 @@ function matchesDestinationUrl(
         (p === '/reel/' && url.search === '?s=tab')
       );
     case 'marketplace':
-      return /^\/marketplace(?:\/|$)/i.test(p);
+      return /^\/marketplace(?:\/|$)/i.test(p) && !/^\/marketplace\/item(?:\/|$)/i.test(p);
     case 'groups':
       return /^\/groups(?:\/(?:feed|joins|discover)?)?\/?$/i.test(p);
     case 'groups_discover':
@@ -319,7 +319,7 @@ export async function probeFacebookNavCapabilities(page: Page): Promise<Facebook
         ),
       );
       const hasMenuButton = bannerButtons.some((b) =>
-        /^(?:Menu|菜单|選單|More|更多)$/i.test(labelOf(b)),
+        /^(?:Menu|菜单|選單|More|更多|မီနူး|เมนู)$/i.test(labelOf(b)),
       );
       const hasNotificationsButton =
         bannerButtons.some((b) => /(?:Notifications|通知)/i.test(labelOf(b))) ||
@@ -651,7 +651,7 @@ async function markBannerMenuButton(page: Page): Promise<boolean> {
         const lbl = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`
           .replace(/\s+/g, ' ')
           .trim();
-        return /(?:菜单|選單|Menu|More|更多)/i.test(lbl);
+        return /(?:菜单|選單|Menu|More|更多|မီနူး|เมนู)/i.test(lbl);
       });
     if (!btn) return false;
     btn.setAttribute(attr, '1');
@@ -725,12 +725,14 @@ export async function navigateViaFacebookUI(
   if (typeof destination !== 'string' && destination.kind === 'back') {
     if (typeof page.goBack === 'function') {
       await execOp('spa-nav-back', async () => {
-        await page.goBack({ waitUntil: 'domcontentloaded', timeout: 8_000 }).catch(() => {});
+        await page.goBack({ timeout: 5_000 }).catch(() => {});
       });
-      await sleepAbortable(600, signal);
+      await waitForUrlMatch(page, guard, signal, 1_800, (u) => u !== currentUrl);
     }
     const backUrl = safePageUrl(page);
-    emitSpaClicked('back', backUrl);
+    if (backUrl !== currentUrl) {
+      emitSpaClicked('back', backUrl);
+    }
     return { status: 'navigated', method: 'back', url: backUrl };
   }
 
@@ -847,6 +849,59 @@ export async function navigateViaFacebookUI(
   };
 
   if (typeof destination === 'string') {
+    if (/\/marketplace\/item(?:\/|$)/i.test(safePageUrl(page))) {
+      await execOp('spa-close-marketplace-item-modal', async () => {
+        const clickedClose = await page
+          .evaluate(() => {
+            const dialogs = Array.from(
+              document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]'),
+            ).filter((d) => {
+              const r = d.getBoundingClientRect();
+              const st = getComputedStyle(d);
+              return (
+                r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden'
+              );
+            });
+            const root: ParentNode = dialogs[dialogs.length - 1] ?? document;
+            const closeBtn = Array.from(
+              root.querySelectorAll<HTMLElement>('[role="button"], button'),
+            ).find((b) => {
+              if (dialogs.length === 0 && b.closest('[role="banner"]')) return false;
+              const r = b.getBoundingClientRect();
+              if (r.width <= 0 || r.height <= 0) return false;
+              const lbl = (b.getAttribute('aria-label') || b.textContent || '')
+                .replace(/\s+/g, ' ')
+                .trim();
+              return /^(?:Close|关闭|關閉|Dismiss|Đóng|ปิด|ပိတ်ပါ|ပိတ်ရန်)$/i.test(lbl);
+            });
+            if (closeBtn) {
+              closeBtn.click();
+              return true;
+            }
+            return false;
+          })
+          .catch(() => false);
+        if (!clickedClose && typeof page.keyboard?.press === 'function') {
+          await page.keyboard.press('Escape').catch(() => {});
+        }
+      }).catch(() => {});
+      await sleepAbortable(350, signal).catch(() => {});
+      const postCloseUrl = safePageUrl(page);
+      if (
+        matchesDestinationUrl(
+          postCloseUrl,
+          destination,
+          caps.ownProfileHref,
+          opts?.expectedUrlMatch,
+        )
+      ) {
+        if (postCloseUrl !== currentUrl) {
+          emitSpaClicked('back', postCloseUrl);
+        }
+        return { status: 'navigated', method: 'back', url: postCloseUrl };
+      }
+    }
+
     const bannerKind =
       destination === 'groups_discover' || destination === 'groups_joins'
         ? 'groups'
@@ -854,8 +909,14 @@ export async function navigateViaFacebookUI(
           ? 'friends'
           : destination;
 
-    // Tier 1: [role="banner"] links
-    if (['home', 'reels', 'marketplace', 'groups', 'friends', 'own_profile'].includes(bannerKind)) {
+    const tryTier1Banner = async (
+      activeCaps: FacebookNavCapabilities,
+    ): Promise<SpaNavigateResult | null> => {
+      if (
+        !['home', 'reels', 'marketplace', 'groups', 'friends', 'own_profile'].includes(bannerKind)
+      ) {
+        return null;
+      }
       const clickedBanner = await markAndClickSpaLink(
         execOp,
         page,
@@ -865,52 +926,93 @@ export async function navigateViaFacebookUI(
         () =>
           markTargetInScope(page, 'banner', {
             kind: bannerKind,
-            ownProfileHref: caps.ownProfileHref,
+            ownProfileHref: activeCaps.ownProfileHref,
           }),
       ).catch(() => false);
 
-      if (clickedBanner) {
-        const landed = await waitForUrlMatch(
-          page,
-          guard,
-          signal,
-          timeoutMs,
-          (u) =>
-            matchesDestinationUrl(
-              u,
-              bannerKind === 'friends' ? destination : bannerKind,
-              caps.ownProfileHref,
-              opts?.expectedUrlMatch,
-            ) ||
-            (bannerKind === 'friends' && /^https:\/\/www\.facebook\.com\/friends/i.test(u)),
-        );
-        if (landed) {
-          const landedUrl = safePageUrl(page);
-          if (/^\/marketplace\/ineligible\/?$/i.test(new URL(landedUrl).pathname)) {
-            return { status: 'unavailable', reason: 'MARKETPLACE_UNAVAILABLE', url: landedUrl };
-          }
-          if (
-            destination === 'groups_discover' ||
-            destination === 'groups_joins' ||
-            destination === 'friends_requests' ||
-            destination === 'friends_suggestions'
-          ) {
-            if (matchesDestinationUrl(landedUrl, destination, caps.ownProfileHref)) {
-              emitSpaClicked('banner', landedUrl);
-              return { status: 'navigated', method: 'banner', url: landedUrl };
-            }
-            if (await trySubTab(destination)) {
-              const subUrl = safePageUrl(page);
-              emitSpaClicked('banner', subUrl);
-              return { status: 'navigated', method: 'banner', url: subUrl };
-            }
-          } else {
-            emitSpaClicked('banner', landedUrl);
-            return { status: 'navigated', method: 'banner', url: landedUrl };
-          }
-        }
+      if (!clickedBanner) return null;
+      const landed = await waitForUrlMatch(
+        page,
+        guard,
+        signal,
+        timeoutMs,
+        (u) =>
+          matchesDestinationUrl(
+            u,
+            bannerKind === 'friends' ? destination : bannerKind,
+            activeCaps.ownProfileHref,
+            opts?.expectedUrlMatch,
+          ) ||
+          (bannerKind === 'friends' && /^https:\/\/www\.facebook\.com\/friends/i.test(u)),
+      );
+      if (!landed) return null;
+      const landedUrl = safePageUrl(page);
+      if (/^\/marketplace\/ineligible\/?$/i.test(new URL(landedUrl).pathname)) {
+        return { status: 'unavailable', reason: 'MARKETPLACE_UNAVAILABLE', url: landedUrl };
       }
-    }
+      if (
+        destination === 'groups_discover' ||
+        destination === 'groups_joins' ||
+        destination === 'friends_requests' ||
+        destination === 'friends_suggestions'
+      ) {
+        if (matchesDestinationUrl(landedUrl, destination, activeCaps.ownProfileHref)) {
+          emitSpaClicked('banner', landedUrl);
+          return { status: 'navigated', method: 'banner', url: landedUrl };
+        }
+        if (await trySubTab(destination)) {
+          const subUrl = safePageUrl(page);
+          emitSpaClicked('banner', subUrl);
+          return { status: 'navigated', method: 'banner', url: subUrl };
+        }
+        return null;
+      }
+      emitSpaClicked('banner', landedUrl);
+      return { status: 'navigated', method: 'banner', url: landedUrl };
+    };
+
+    const tryTier2LeftNav = async (
+      activeCaps: FacebookNavCapabilities,
+    ): Promise<SpaNavigateResult | null> => {
+      const scanMainToo =
+        destination === 'groups_discover' ||
+        destination === 'groups_joins' ||
+        destination === 'friends_requests' ||
+        destination === 'friends_suggestions';
+      const clickedLeft = await markAndClickSpaLink(
+        execOp,
+        page,
+        guard,
+        signal,
+        `spa-left-${destination}`,
+        async () =>
+          (await markTargetInScope(page, 'left_nav', {
+            kind: destination,
+            ownProfileHref: activeCaps.ownProfileHref,
+          })) ||
+          (scanMainToo &&
+            (await markTargetInScope(page, 'main', {
+              kind: destination,
+              ownProfileHref: activeCaps.ownProfileHref,
+            }))),
+      ).catch(() => false);
+
+      if (!clickedLeft) return null;
+      const landed = await waitForUrlMatch(page, guard, signal, timeoutMs, (u) =>
+        matchesDestinationUrl(u, destination, activeCaps.ownProfileHref, opts?.expectedUrlMatch),
+      );
+      if (!landed) return null;
+      const landedUrl = safePageUrl(page);
+      if (/^\/marketplace\/ineligible\/?$/i.test(new URL(landedUrl).pathname)) {
+        return { status: 'unavailable', reason: 'MARKETPLACE_UNAVAILABLE', url: landedUrl };
+      }
+      emitSpaClicked('left_nav', landedUrl);
+      return { status: 'navigated', method: 'left_nav', url: landedUrl };
+    };
+
+    // Tier 1: [role="banner"] links
+    const tier1Result = await tryTier1Banner(caps);
+    if (tier1Result) return tier1Result;
 
     // Tier 1.5 (for story_create): Home [role="main"] story create card
     if (destination === 'story_create') {
@@ -935,37 +1037,8 @@ export async function navigateViaFacebookUI(
     }
 
     // Tier 2: visible left [role="navigation"] (and main for sub-routes) links
-    const clickedLeft = await markAndClickSpaLink(
-      execOp,
-      page,
-      guard,
-      signal,
-      `spa-left-${destination}`,
-      async () =>
-        (await markTargetInScope(page, 'left_nav', {
-          kind: destination,
-          ownProfileHref: caps.ownProfileHref,
-        })) ||
-        ((destination === 'groups_discover' || destination === 'groups_joins') &&
-          (await markTargetInScope(page, 'main', {
-            kind: destination,
-            ownProfileHref: caps.ownProfileHref,
-          }))),
-    ).catch(() => false);
-
-    if (clickedLeft) {
-      const landed = await waitForUrlMatch(page, guard, signal, timeoutMs, (u) =>
-        matchesDestinationUrl(u, destination, caps.ownProfileHref, opts?.expectedUrlMatch),
-      );
-      if (landed) {
-        const landedUrl = safePageUrl(page);
-        if (/^\/marketplace\/ineligible\/?$/i.test(new URL(landedUrl).pathname)) {
-          return { status: 'unavailable', reason: 'MARKETPLACE_UNAVAILABLE', url: landedUrl };
-        }
-        emitSpaClicked('left_nav', landedUrl);
-        return { status: 'navigated', method: 'left_nav', url: landedUrl };
-      }
-    }
+    const tier2Result = await tryTier2LeftNav(caps);
+    if (tier2Result) return tier2Result;
 
     // Tier 3: narrow-viewport [role="banner"] Menu popover
     if (caps.hasMenuButton || (await markBannerMenuButton(page).catch(() => false))) {
@@ -973,7 +1046,7 @@ export async function navigateViaFacebookUI(
         destination === 'groups_discover' || destination === 'groups_joins'
           ? 'groups'
           : destination === 'friends_requests' || destination === 'friends_suggestions'
-            ? 'friends_requests'
+            ? 'friends'
             : destination;
       let openedMenu = false;
       try {
@@ -1062,6 +1135,66 @@ export async function navigateViaFacebookUI(
     ) {
       return { status: 'unavailable', reason: 'GROUPS_UNAVAILABLE', url: safePageUrl(page) };
     }
+
+    // Tier 4: Reels theater transition — exit theater to / via Banner/Logo once and retry Tier 1-2
+    const startedOnReelsTheater = (() => {
+      try {
+        return /^\/reel\/[^/?#]+/i.test(new URL(currentUrl).pathname);
+      } catch {
+        return false;
+      }
+    })();
+    const reelsExitTargets = new Set<string>([
+      'friends_requests',
+      'friends_suggestions',
+      'marketplace',
+      'groups',
+      'groups_discover',
+      'groups_joins',
+      'own_profile',
+    ]);
+    if (startedOnReelsTheater && reelsExitTargets.has(destination)) {
+      const clickedHome = await markAndClickSpaLink(
+        execOp,
+        page,
+        guard,
+        signal,
+        'spa-exit-reel-home',
+        async () =>
+          (await markTargetInScope(page, 'banner', { kind: 'home' })) ||
+          (await page
+            .evaluate((attr) => {
+              for (const old of Array.from(document.querySelectorAll(`[${attr}]`))) {
+                old.removeAttribute(attr);
+              }
+              const logo = Array.from(
+                document.querySelectorAll<HTMLAnchorElement>(
+                  'a[href="/"], a[href="/home.php"], a[aria-label="Facebook"]',
+                ),
+              ).find((el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && r.top < 100 && r.left < 260;
+              });
+              if (!logo) return false;
+              logo.setAttribute(attr, '1');
+              return true;
+            }, FACEBOOK_SPA_NAV_ATTR)
+            .catch(() => false)),
+      ).catch(() => false);
+      if (clickedHome) {
+        const onHome = await waitForUrlMatch(page, guard, signal, Math.min(timeoutMs, 3_000), (u) =>
+          matchesDestinationUrl(u, 'home', caps.ownProfileHref),
+        );
+        if (onHome) {
+          await sleepAbortable(350, signal).catch(() => {});
+          const refreshedCaps = await probeFacebookNavCapabilities(page).catch(() => caps);
+          const tier1Retry = await tryTier1Banner(refreshedCaps);
+          if (tier1Retry) return tier1Retry;
+          const tier2Retry = await tryTier2LeftNav(refreshedCaps);
+          if (tier2Retry) return tier2Retry;
+        }
+      }
+    }
   } else if (destination.kind === 'group_target') {
     const clickedGroup = await markAndClickSpaLink(
       execOp,
@@ -1119,7 +1252,7 @@ export async function performNaturalSearch(
         for (const old of Array.from(document.querySelectorAll(`[${attr}]`))) {
           old.removeAttribute(attr);
         }
-        const isHidden = (el: Element): boolean => {
+        const isAncestorsHidden = (el: Element): boolean => {
           for (
             let cur: Element | null = el;
             cur && cur !== document.documentElement;
@@ -1136,6 +1269,10 @@ export async function performNaturalSearch(
               return true;
             }
           }
+          return false;
+        };
+        const isHidden = (el: Element): boolean => {
+          if (isAncestorsHidden(el)) return true;
           const r = el.getBoundingClientRect();
           return r.width <= 0 || r.height <= 0;
         };
@@ -1173,21 +1310,23 @@ export async function performNaturalSearch(
             return 'input';
           }
         }
-        const banner = document.querySelector('[role="banner"]');
-        if (banner && !isHidden(banner)) {
-          const searchBtn = Array.from(
-            banner.querySelectorAll<HTMLElement>('[role="button"], button'),
-          ).find((b) => {
+        const banners = Array.from(document.querySelectorAll('[role="banner"]')).filter(
+          (b) => !isAncestorsHidden(b),
+        );
+        const searchBtn = banners
+          .flatMap((b) => Array.from(b.querySelectorAll<HTMLElement>('[role="button"], button')))
+          .find((b) => {
             if (isHidden(b)) return false;
-            const lbl = `${b.getAttribute('aria-label') ?? ''} ${b.textContent ?? ''}`.trim();
+            const lbl = `${b.getAttribute('aria-label') ?? ''} ${b.textContent ?? ''}`
+              .replace(/\s+/g, ' ')
+              .trim();
             return /^(?:Search(?:\s+Facebook)?|搜索(?:\s*Facebook)?|搜尋(?:\s*Facebook)?)$/i.test(
               lbl,
             );
           });
-          if (searchBtn) {
-            searchBtn.setAttribute(attr, '1');
-            return 'button';
-          }
+        if (searchBtn) {
+          searchBtn.setAttribute(attr, '1');
+          return 'button';
         }
         return 'none';
       },

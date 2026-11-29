@@ -107,7 +107,7 @@ function projectShareDialogEntry(createRt: typeof createDomEvalRuntime): BumperS
   const storyPartialRx =
     /(?:你的快拍|你的限時動態|Your\s+story|Tin\s+của\s+bạn|สตอรี่ของคุณ|သင့်\s*Story)/iu;
   const shareTitleRx = /^(?:分享|轉發|转发|Share|Chia sẻ|แชร์|မျှဝေ)\b/iu;
-  const closeLabelRx = /^(?:关闭|關閉|Close|Đóng|ปิด|ပိတ်ပါ)$/iu;
+  const closeLabelRx = /^(?:关闭|關閉|Close|Đóng|ปิด|ပိတ်ပါ|ပိတ်ရန်)$/iu;
   const toastSuccessRx =
     /(?:已分享(?:到|至)(?:你的)?(?:快拍|限時動態)|已添加到(?:你的)?快拍|Shared\s+to\s+your\s+story|Added\s+to\s+your\s+story|Đã\s+chia\s+sẻ\s+lên\s+tin|แชร์ไปยังสตอรี่ของคุณแล้ว)/iu;
   const toastConfirmed = Array.from(
