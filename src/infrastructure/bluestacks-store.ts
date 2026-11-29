@@ -84,6 +84,10 @@ function initBluestacksSchema(db: DatabaseSync): void {
     ['apk_path', 'TEXT'],
     ['risk_limit_settings', "TEXT NOT NULL DEFAULT '{}'"],
   ]);
+  Q.ensureColumns(db, 'bluestacks_daily_actions', [
+    ['story_shares', 'INTEGER NOT NULL DEFAULT 0'],
+    ['group_joins', 'INTEGER NOT NULL DEFAULT 0'],
+  ]);
   const tableSqlRow = db
     .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='bluestacks_instances'")
     .get();
@@ -210,34 +214,45 @@ export class SqliteBluestacksRepository {
   }
   recordDailyActiveAction(
     instanceId: string,
-    kind: 'like' | 'action' = 'like',
+    kind: 'like' | 'action' | 'story-share' | 'group-join' = 'like',
     delta = 1,
     now = Date.now(),
   ): void {
     const parsedId = z.uuid().parse(instanceId),
       inc = Math.max(0, Math.round(delta));
     if (inc <= 0) return;
-    const ymd = Q.formatLocalYmd(new Date(now));
+    const ymd = Q.formatLocalYmd(new Date(now)),
+      likesInc = kind === 'like' ? inc : 0,
+      storySharesInc = kind === 'story-share' ? inc : 0,
+      groupJoinsInc = kind === 'group-join' ? inc : 0;
     const sql =
-      'INSERT INTO bluestacks_daily_actions(ymd, instance_id, active_likes, active_actions, updated_at) VALUES(?,?,?,?,?) ON CONFLICT(ymd, instance_id) DO UPDATE SET active_likes=active_likes+excluded.active_likes, active_actions=active_actions+excluded.active_actions, updated_at=excluded.updated_at';
-    Q.run(this.db, sql, ymd, parsedId, kind === 'like' ? inc : 0, inc, now);
+      'INSERT INTO bluestacks_daily_actions(ymd, instance_id, active_likes, story_shares, group_joins, active_actions, updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(ymd, instance_id) DO UPDATE SET active_likes=active_likes+excluded.active_likes, story_shares=story_shares+excluded.story_shares, group_joins=group_joins+excluded.group_joins, active_actions=active_actions+excluded.active_actions, updated_at=excluded.updated_at';
+    Q.run(this.db, sql, ymd, parsedId, likesInc, storySharesInc, groupJoinsInc, inc, now);
     if (Q.sqliteTableExists(this.db, 'account_daily_activity_stats')) {
+      Q.ensureColumns(this.db, 'account_daily_activity_stats', [
+        ['story_shares', 'INTEGER NOT NULL DEFAULT 0'],
+        ['group_joins', 'INTEGER NOT NULL DEFAULT 0'],
+      ]);
       const inst = this.getInstance(parsedId);
       const accountId = inst ? BS.resolveEffectiveBsAccountId(inst) : parsedId;
       Q.run(
         this.db,
-        `INSERT INTO account_daily_activity_stats(ymd, carrier, profile_id, account_id, active_duration_ms, active_likes, active_friends, active_actions, last_active_at, updated_at)
-         VALUES(?, 'bluestacks', ?, ?, 0, ?, 0, ?, ?, ?)
+        `INSERT INTO account_daily_activity_stats(ymd, carrier, profile_id, account_id, active_duration_ms, active_likes, active_friends, story_shares, group_joins, active_actions, last_active_at, updated_at)
+         VALUES(?, 'bluestacks', ?, ?, 0, ?, 0, ?, ?, ?, ?, ?)
          ON CONFLICT(ymd, carrier, profile_id) DO UPDATE SET
            account_id=CASE WHEN excluded.account_id<>'' THEN excluded.account_id ELSE account_daily_activity_stats.account_id END,
            active_likes=active_likes+excluded.active_likes,
+           story_shares=story_shares+excluded.story_shares,
+           group_joins=group_joins+excluded.group_joins,
            active_actions=active_actions+excluded.active_actions,
            last_active_at=MAX(COALESCE(last_active_at, 0), excluded.last_active_at),
            updated_at=excluded.updated_at`,
         ymd,
         parsedId,
         accountId,
-        kind === 'like' ? inc : 0,
+        likesInc,
+        storySharesInc,
+        groupJoinsInc,
         inc,
         now,
         now,
@@ -250,11 +265,11 @@ export class SqliteBluestacksRepository {
       risk = this.savedSettings().riskLimitSettings,
       counts = new Map<string, BS.BluestacksRawDailyCounts>();
     const hasInviterLogs = Q.sqliteTableExists(this.db, 'group_inviter_logs');
-    const batchedSql = `SELECT b.id AS instance_id, COALESCE(SUM(u.group_bumps),0) AS group_bumps, COALESCE(SUM(u.page_bumps),0) AS page_bumps, COALESCE(SUM(u.posts),0) AS posts, COALESCE(SUM(u.invites),0) AS invites, COALESCE(SUM(u.active_likes),0) AS active_likes, COALESCE(SUM(u.active_actions),0) AS active_actions FROM bluestacks_instances b LEFT JOIN (
-      SELECT profile_id AS instance_id, CASE WHEN source_mode='page' THEN 0 ELSE 1 END AS group_bumps, CASE WHEN source_mode='page' THEN 1 ELSE 0 END AS page_bumps, 0 AS posts, 0 AS invites, 0 AS active_likes, 0 AS active_actions FROM group_bumper_effects WHERE applied_at>=?
-      UNION ALL SELECT profile_id AS instance_id,0,0,1,0,0,0 FROM post_bump_records WHERE record_type='post' AND status='success' AND created_at>=?
-      ${hasInviterLogs ? "UNION ALL SELECT profile_id AS instance_id,0,0,0,1,0,0 FROM group_inviter_logs WHERE invited_at>=? AND confirmation='CONFIRMED'" : ''}
-      UNION ALL SELECT instance_id,0,0,0,0,active_likes,active_actions FROM bluestacks_daily_actions WHERE ymd=?
+    const batchedSql = `SELECT b.id AS instance_id, COALESCE(SUM(u.group_bumps),0) AS group_bumps, COALESCE(SUM(u.page_bumps),0) AS page_bumps, COALESCE(SUM(u.posts),0) AS posts, COALESCE(SUM(u.invites),0) AS invites, COALESCE(SUM(u.active_likes),0) AS active_likes, COALESCE(SUM(u.active_actions),0) AS active_actions, COALESCE(SUM(u.story_shares),0) AS story_shares, COALESCE(SUM(u.group_joins),0) AS group_joins FROM bluestacks_instances b LEFT JOIN (
+      SELECT profile_id AS instance_id, CASE WHEN source_mode='page' THEN 0 ELSE 1 END AS group_bumps, CASE WHEN source_mode='page' THEN 1 ELSE 0 END AS page_bumps, 0 AS posts, 0 AS invites, 0 AS active_likes, 0 AS active_actions, 0 AS story_shares, 0 AS group_joins FROM group_bumper_effects WHERE applied_at>=?
+      UNION ALL SELECT profile_id AS instance_id,0,0,1,0,0,0,0,0 FROM post_bump_records WHERE record_type='post' AND status='success' AND created_at>=?
+      ${hasInviterLogs ? "UNION ALL SELECT profile_id AS instance_id,0,0,0,1,0,0,0,0 FROM group_inviter_logs WHERE invited_at>=? AND confirmation='CONFIRMED'" : ''}
+      UNION ALL SELECT instance_id,0,0,0,0,active_likes,active_actions,story_shares,group_joins FROM bluestacks_daily_actions WHERE ymd=?
     ) u ON u.instance_id=b.id GROUP BY b.id`;
     const params = hasInviterLogs
       ? [dayStartMs, dayStartMs, dayStartMs, dateYmd]
@@ -267,6 +282,8 @@ export class SqliteBluestacksRepository {
         invitesToday: Q.n(r.invites),
         activeLikesToday: Q.n(r.active_likes),
         activeActionsToday: Q.n(r.active_actions),
+        storySharesToday: Q.n(r.story_shares),
+        groupJoinsToday: Q.n(r.group_joins),
       });
     }
     const { perTarget, reachedLimitTargets, ...ovRest } = aggregateDailyUsageOverview(

@@ -1,11 +1,12 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import type { FeedTargetPage, Step } from '../shared/contracts.js';
+import type { FeedTargetPage, HumanizationLevel, Step } from '../shared/contracts.js';
 import { parseFeedTargetPagesText } from '../shared/feed-target-pages.js';
 import type { BumperTarget } from '../shared/group-bumper.js';
 import { ControlledNumberInput } from './modules/shared/controlled-number-input.js';
 import { Chk, Fld, InFld, SelFld } from './modules/shared/module-ui.js';
 import { UI_INPUT_SM, UI_SELECT_SM, UI_TEXTAREA, UI_UNIT_FIELD } from './ui/primitives.js';
 export type FeedModeValue = 'home' | 'random_profile' | 'random_page' | 'search_pages';
+export type GroupBrowseModeValue = 'mixed' | 'feed_only' | 'my_groups' | 'discover';
 const FEED_MODE_LABELS: Record<FeedModeValue, string> = {
   home: '浏览首页',
   random_profile: '随机逛他人时间线',
@@ -17,6 +18,18 @@ const ALL_FEED_MODES: readonly FeedModeValue[] = [
   'random_profile',
   'random_page',
   'search_pages',
+];
+const GROUP_BROWSE_MODE_LABELS: Record<GroupBrowseModeValue, string> = {
+  mixed: '综合巡游',
+  feed_only: '仅小组动态',
+  my_groups: '逛已加小组',
+  discover: '发现并加群',
+};
+const ALL_GROUP_BROWSE_MODES: readonly GroupBrowseModeValue[] = [
+  'mixed',
+  'feed_only',
+  'my_groups',
+  'discover',
 ];
 const sameTargetPage = (a: FeedTargetPage, lp: BumperTarget) =>
   a.id?.toLowerCase() === lp.id.toLowerCase() ||
@@ -84,6 +97,163 @@ const Sel = (p: {
     {p.children}
   </SelFld>
 );
+export function GroupsBrowseFields(p: {
+  groupBrowseMode?: GroupBrowseModeValue | undefined;
+  visitMyGroupsCount?: number | undefined;
+  maxJoins?: number | undefined;
+  disabled: boolean;
+  onChange: (patch: {
+    groupBrowseMode?: GroupBrowseModeValue | undefined;
+    visitMyGroupsCount?: number | undefined;
+    maxJoins?: number | undefined;
+  }) => void;
+}) {
+  const mode = p.groupBrowseMode ?? 'mixed';
+  const showVisit = mode === 'mixed' || mode === 'my_groups';
+  const showJoins = mode === 'mixed' || mode === 'discover';
+  return (
+    <>
+      <Sel
+        l="小组模式"
+        aria="小组浏览模式"
+        val={mode}
+        dis={p.disabled}
+        set={(v) => {
+          const next = ALL_GROUP_BROWSE_MODES.includes(v as GroupBrowseModeValue)
+            ? (v as GroupBrowseModeValue)
+            : 'mixed';
+          p.onChange({ groupBrowseMode: next });
+        }}
+      >
+        {ALL_GROUP_BROWSE_MODES.map((m) => (
+          <option key={m} value={m}>
+            {GROUP_BROWSE_MODE_LABELS[m]}
+          </option>
+        ))}
+      </Sel>
+      {showVisit && (
+        <Num
+          l="顺路逛已加群"
+          aria="顺路打开已加小组数"
+          u="个"
+          min={0}
+          max={10}
+          val={p.visitMyGroupsCount ?? 2}
+          dis={p.disabled}
+          set={(visitMyGroupsCount) => p.onChange({ visitMyGroupsCount })}
+        />
+      )}
+      {showJoins && (
+        <div className="flex flex-col gap-1">
+          <Num
+            l="最多加推荐群"
+            aria="最多加推荐小组数"
+            u="个"
+            min={0}
+            max={5}
+            val={p.maxJoins ?? 0}
+            dis={p.disabled}
+            set={(maxJoins) => p.onChange({ maxJoins })}
+          />
+          <span className="text-[11px] leading-snug text-[var(--text-3)]">
+            建议 1~2 个；遇到入群问卷/审批弹窗自动跳过
+          </span>
+        </div>
+      )}
+    </>
+  );
+}
+export function HumanizationStoryFold(p: {
+  isBs: boolean;
+  humanization?: HumanizationLevel | undefined;
+  browseComments?: boolean | undefined;
+  mixedReactions?: boolean | undefined;
+  shareToStoryEnabled?: boolean | undefined;
+  shareToStoryProbability?: number | undefined;
+  disabled: boolean;
+  onChange: (patch: {
+    humanization?: HumanizationLevel | undefined;
+    browseComments?: boolean | undefined;
+    mixedReactions?: boolean | undefined;
+    shareToStoryEnabled?: boolean | undefined;
+    shareToStoryProbability?: number | undefined;
+  }) => void;
+}) {
+  const level: HumanizationLevel = p.humanization ?? 'standard';
+  const readComments = p.browseComments ?? true;
+  const reactions = p.mixedReactions ?? true;
+  const storyOn = Boolean(p.shareToStoryEnabled);
+  const storyProb = p.shareToStoryProbability ?? 5;
+  const tags = [
+    level === 'light' ? '轻度拟人' : level === 'off' ? '关闭拟人' : '标准拟人',
+    readComments ? '读评论' : '',
+    reactions && !p.isBs ? '多元心情' : '',
+    storyOn ? `快拍 ${storyProb}%` : '',
+  ].filter(Boolean);
+  return (
+    <Fold title="拟人行为与快拍分享" tags={tags}>
+      <Sel
+        l="拟人强度"
+        aria="拟人行为强度"
+        val={level}
+        dis={p.disabled}
+        set={(v) =>
+          p.onChange({
+            humanization: v === 'light' || v === 'off' ? v : 'standard',
+          })
+        }
+      >
+        <option value="standard">标准</option>
+        <option value="light">轻度</option>
+        <option value="off">关闭</option>
+      </Sel>
+      {storyOn && (
+        <Num
+          l="快拍分享概率"
+          aria="随机分享到快拍概率"
+          u="%"
+          min={1}
+          max={100}
+          val={storyProb}
+          dis={p.disabled}
+          set={(shareToStoryProbability) => p.onChange({ shareToStoryProbability })}
+        />
+      )}
+      <Chk
+        className="col-span-full"
+        label="浏览评论（只读，不发/不赞评论）"
+        checked={readComments}
+        disabled={p.disabled}
+        onChange={(browseComments) => p.onChange({ browseComments })}
+      />
+      <Chk
+        className="col-span-full"
+        label={
+          p.isBs
+            ? '多元心情（点赞时偶发大爱/加油/哈哈；蓝蝶端暂按标准点赞）'
+            : '多元心情（点赞时偶发大爱/加油/哈哈）'
+        }
+        checked={reactions}
+        disabled={p.disabled}
+        onChange={(mixedReactions) => p.onChange({ mixedReactions })}
+      />
+      <Chk
+        className="col-span-full"
+        label="随机分享到快拍（仅个人号，受日风控上限保护）"
+        checked={storyOn}
+        disabled={p.disabled}
+        onChange={(checked) =>
+          p.onChange({
+            shareToStoryEnabled: checked,
+            ...(checked && p.shareToStoryProbability === undefined
+              ? { shareToStoryProbability: 5 }
+              : {}),
+          })
+        }
+      />
+    </Fold>
+  );
+}
 export function StepConfigFields(p: {
   carrier?: 'browser' | 'bluestacks' | undefined;
   step: Step;
@@ -153,6 +323,19 @@ export function StepConfigFields(p: {
             {isStory ? '好友' : '好友（仅快拍）'}
           </option>
         </Sel>
+        {!isStory && (
+          <Sel
+            l="发帖入口"
+            aria="发帖入口"
+            val={step.entryMode ?? 'auto'}
+            dis={disabled}
+            set={(v) => onChange({ entryMode: v === 'home' || v === 'profile' ? v : 'auto' })}
+          >
+            <option value="auto">自动混合</option>
+            <option value="home">首页</option>
+            <option value="profile">个人时间线</option>
+          </Sel>
+        )}
         <Chk
           className="col-span-full"
           label="重复使用素材"
@@ -267,6 +450,15 @@ export function StepConfigFields(p: {
           ))}
         </Sel>
       )}
+      {step.type === 'groups' && (
+        <GroupsBrowseFields
+          groupBrowseMode={step.groupBrowseMode}
+          visitMyGroupsCount={step.visitMyGroupsCount}
+          maxJoins={step.maxJoins}
+          disabled={disabled}
+          onChange={(patch) => onChange(patch)}
+        />
+      )}
       {num('浏览时长', '浏览时间', '分钟', 1, 240, step.durationMinutes, (durationMinutes) =>
         onChange({ durationMinutes }),
       )}
@@ -296,7 +488,7 @@ export function StepConfigFields(p: {
               {num('点赞上限', '随机点赞上限', '个', 1, 100, step.maxLikes, (maxLikes) =>
                 onChange({ maxLikes }),
               )}
-              {!isBs &&
+              {(!isBs || step.type === 'groups') &&
                 num(
                   '触发概率',
                   '单帖触发概率',
@@ -393,8 +585,13 @@ export function StepConfigFields(p: {
             )}
         </Fold>
       )}
-      {step.type !== 'marketplace' && step.maxLikes > 0 && !isBs && (
+      {step.type !== 'marketplace' && step.maxLikes > 0 && (!isBs || step.type === 'groups') && (
         <Fold title="点赞筛选" tags={likeFilterTags}>
+          {isBs && (
+            <p className="col-span-full m-0 text-[11px] text-[var(--text-3)]">
+              关键词与最低赞数筛选仅在浏览器端生效，蓝蝶端将按点赞上限与概率执行。
+            </p>
+          )}
           {num(
             '最低赞数',
             '目标点赞量至少',
@@ -429,6 +626,18 @@ export function StepConfigFields(p: {
             onChange={(skipSponsored) => onChange({ skipSponsored })}
           />
         </Fold>
+      )}
+      {step.type !== 'marketplace' && (
+        <HumanizationStoryFold
+          isBs={isBs}
+          humanization={step.humanization}
+          browseComments={step.browseComments}
+          mixedReactions={step.mixedReactions}
+          shareToStoryEnabled={step.shareToStoryEnabled}
+          shareToStoryProbability={step.shareToStoryProbability}
+          disabled={disabled}
+          onChange={(patch) => onChange(patch)}
+        />
       )}
     </div>
   );

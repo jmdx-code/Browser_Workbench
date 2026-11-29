@@ -8,6 +8,7 @@ import {
 } from '../../shared/facebook-browse-route.js';
 import type { BrowserSessionLease } from '../browser-session-lease.js';
 import { readFacebookBrowsePage, type BrowsePage } from '../facebook-browse-reader.js';
+import type { FacebookSpaDestination } from './facebook-spa-navigator.js';
 export async function revealBrowseControl(
   page: BrowserSessionLease['page'],
   selector: string,
@@ -98,12 +99,26 @@ export function defaultBrowseUrl(spec: Step): string {
     return spec.friendAction === 'add_suggested'
       ? FACEBOOK_FRIENDS_SUGGESTIONS_URL
       : FACEBOOK_FRIENDS_REQUESTS_URL;
+  if (spec.type === 'groups') {
+    return spec.groupBrowseMode === 'discover'
+      ? 'https://www.facebook.com/groups/discover/'
+      : 'https://www.facebook.com/groups/feed/';
+  }
   if (spec.type === 'feed') {
     if (spec.feedMode === 'search_pages' && spec.targetPages?.[0])
       return facebookSearchPagesURL(spec.targetPages[0].name);
     return 'https://www.facebook.com/';
   }
   return 'https://www.facebook.com/reels/';
+}
+export function defaultSpaDestination(spec: Step): FacebookSpaDestination {
+  if (spec.type === 'marketplace') return 'marketplace';
+  if (spec.type === 'friends')
+    return spec.friendAction === 'add_suggested' ? 'friends_suggestions' : 'friends_requests';
+  if (spec.type === 'groups')
+    return spec.groupBrowseMode === 'discover' ? 'groups_discover' : 'groups';
+  if (spec.type === 'video') return 'reels';
+  return 'home';
 }
 export async function navigateBrowseUrl(
   lease: BrowserSessionLease,

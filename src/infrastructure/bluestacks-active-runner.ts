@@ -8,6 +8,8 @@ import {
   createScreenOps,
   extractGalleryGridTiles,
   filterClickableNodes,
+  navigateInFbLite,
+  returnToFbLiteHome,
   type BluestacksDeviceManager,
   type ScreenOps,
 } from './bluestacks-device-manager.js';
@@ -17,11 +19,15 @@ import {
   findTextInputNode,
   flattenLiteNodes,
   getRegionSignature,
+  isBottomSheetOpen,
+  isDarkScreenOrReelMode,
   isGalleryCameraTile,
+  isLikeButtonBlue,
   isReactionButtonActive,
   isSolidBlueButton,
   makeCanonicalRect,
   signatureSimilarity,
+  type LiteXmlNode,
   type OcrRecognizer,
   type RectBounds,
 } from './bluestacks-vision.js';
@@ -50,6 +56,22 @@ const STORY_TEXT_EXCLUDE_RE =
   /音乐|音樂|music|相机|相機|camera|选择|選擇|select|图库|相册|gallery/i;
 const STORY_SHARE_CTA_RE =
   /分享到快拍|立即分享|分享|发布|發佈|sharetostory|sharenow|share|မျှဝေ|တင်|chiasẻ|แชร์/i;
+const SHARE_TO_STORY_OPTION_RE =
+  /分享到快拍|分享到你的快拍|分享到限時動態|新增到限時動態|shareto[Yy]?our[Ss]?tory|sharetostory|yourstory|addtostory|添加到快拍/i;
+const SHARE_MORE_OPTIONS_RE = /更多选项|更多選項|分享选项|分享選項|moreoptions|shareoptions/i;
+const EXPAND_TEXT_RE = /^(?:查看更多|展开|阅读更多|see\s*more|read\s*more)$/i;
+const GROUP_JOIN_CTA_RE = /^(?:加入|加人|加入小组|加入社团|join|joingroup)$/i;
+const GROUP_JOIN_EXCLUDE_RE =
+  /已加入|joined|已申请|已申請|pending|已发送|requested|邀请|邀請|invite|取消|cancel|访问|訪問|visit|创建|create/i;
+const MY_GROUP_EXCLUDE_ROW_RE =
+  /^(?:\+?\s*(?:create|创建|新建|建立|discover|发现|推荐|排序|sort|manage|管理|search|搜索|邀请|invite|seeall|查看全部)(?:小组|社团|社團|group)?)$|creategroup|创建小组|新建小组|建立社團|发现小组|discovergroups|你的小组|我的小组|yourgroups/i;
+const GROUP_QUESTIONS_RE =
+  /回答问题|回答以下问题|会员问题|加入问题|answerquestions|membershipquestions|groupquestions|小组规则|社團規則|grouprules/i;
+const GROUP_JOINED_CONFIRM_RE = /已加入|joined|已申请|已申請|pending|已发送|requested/i;
+const GROUPS_UNAVAILABLE_RE =
+  /内容暂时无法显示|目前无法使用|切换为个人主页|switchprofile|groupsaren'?tavailable|isn'?tavailable/i;
+const MY_GROUPS_TAB_RE = /你的小组|我的小组|yourgroups|joined/i;
+const DISCOVER_GROUPS_TAB_RE = /发现|發現|推荐|推薦|为你推荐|discover|suggestions/i;
 const VIDEO_FILE_RE = /\.(?:mp4|mov|m4v|webm|mkv|avi)$/i;
 const stepDeadline = (mins: number, minMs = 10_000) =>
     Date.now() + Math.max(minMs, Math.round(mins * 60_000)),
@@ -77,6 +99,35 @@ const stepDeadline = (mins: number, minMs = 10_000) =>
       randInt(durMin, durMax),
       randInt(waitMin, waitMax),
     );
+type StoryShareState = {
+  enabled: boolean;
+  probability: number;
+  limitHit: boolean;
+};
+type CommentBrowseState = {
+  enabled: boolean;
+  opened: number;
+  maxOpens: number;
+};
+const extractReelsRightRailButtons = (xml: LiteXmlNode | null): LiteXmlNode[] => {
+  const raw = filterClickableNodes(
+    xml,
+    (n) =>
+      n.bounds.x1 >= 750 &&
+      n.bounds.x2 <= 900 &&
+      n.bounds.y1 >= 720 &&
+      n.bounds.y2 <= 1360 &&
+      n.bounds.w >= 48 &&
+      n.bounds.w <= 145 &&
+      n.bounds.h >= 48 &&
+      n.bounds.h <= 145,
+  );
+  const out: LiteXmlNode[] = [];
+  for (const n of raw) {
+    if (!out.some((k) => Math.abs(k.bounds.cy - n.bounds.cy) <= 36)) out.push(n);
+  }
+  return out;
+};
 export class BluestacksActiveRunner {
   constructor(
     public readonly devices: BluestacksDeviceManager,
@@ -94,6 +145,292 @@ export class BluestacksActiveRunner {
     onAction();
     return true;
   }
+  private async tryExpandPostText(
+    ops: ScreenOps,
+    xml: LiteXmlNode | null,
+    png: Buffer,
+    deadline: number,
+    humanLevel: 'standard' | 'light' | 'off',
+  ): Promise<void> {
+    if (humanLevel === 'off' || Date.now() + 2000 >= deadline) return;
+    if (Math.random() >= (humanLevel === 'standard' ? 0.22 : 0.1)) return;
+    const hadTabBar = detectHomeTabBar(xml) !== null;
+    const cands = filterClickableNodes(
+      xml,
+      (n) =>
+        n.bounds.y1 >= 200 &&
+        n.bounds.y2 <= 1380 &&
+        n.bounds.w >= 65 &&
+        n.bounds.w <= 360 &&
+        n.bounds.h >= 22 &&
+        n.bounds.h <= 68,
+    ).slice(0, 8);
+    const hit =
+      cands.find((n) => EXPAND_TEXT_RE.test(`${n.text} ${n.contentDesc}`.replace(/\s+/g, ''))) ??
+      (await ops.findOcr(png, cands.slice(0, 3), EXPAND_TEXT_RE))?.node ??
+      null;
+    if (!hit) return;
+    await ops.tap(
+      hit.bounds.cx,
+      hit.bounds.cy,
+      Math.min(Math.max(800, deadline - Date.now()), randInt(1200, 2200)),
+    );
+    if (hadTabBar && detectHomeTabBar(await ops.xml().catch(() => null)) === null) {
+      await ops.back(700);
+    }
+  }
+  private async browseCommentsReadOnly(
+    ops: ScreenOps,
+    commentBounds: RectBounds,
+    deadline: number,
+    onStatus: (text: string) => void,
+  ): Promise<boolean> {
+    if (Date.now() + 3500 >= deadline) return false;
+    const preXml = await ops.xml().catch(() => null);
+    const hadTabBar = detectHomeTabBar(preXml) !== null;
+    await ops.tap(commentBounds.cx, commentBounds.cy, 1300);
+    const { xml: sheetXml, png: sheetPng } = await ops.capture();
+    const sheetOpened =
+      (await isBottomSheetOpen(sheetPng).catch(() => false)) ||
+      findTextInputNode(sheetXml) !== null ||
+      (hadTabBar && detectHomeTabBar(sheetXml) === null);
+    if (!sheetOpened) return false;
+    try {
+      onStatus('正在浏览评论区（只读）…');
+      const totalReadMs = Math.min(Math.max(1200, deadline - Date.now()), randInt(3000, 6000));
+      const halfMs = Math.min(totalReadMs, randInt(1400, 2600));
+      await ops.wait(halfMs);
+      if (Date.now() + 1400 < deadline && totalReadMs - halfMs >= 1200) {
+        await ops.swipe(
+          450,
+          1180,
+          450,
+          680,
+          420,
+          Math.min(Math.max(800, deadline - Date.now()), totalReadMs - halfMs),
+        );
+      }
+    } finally {
+      await ops.back(850);
+      const afterXml = await ops.xml().catch(() => null);
+      const afterPng = await ops.png().catch(() => null);
+      if (
+        findTextInputNode(afterXml) !== null ||
+        (afterPng && (await isBottomSheetOpen(afterPng).catch(() => false)))
+      ) {
+        await ops.back(700);
+      }
+    }
+    return true;
+  }
+  private async trySharePostToStory(
+    inst: BluestacksInstance,
+    ops: ScreenOps,
+    shareBounds: RectBounds,
+    checkRiskLimit: RiskCheckFn | undefined,
+    onStoryShare: (() => void) | undefined,
+    onStatus: (text: string) => void,
+    shareState: StoryShareState,
+  ): Promise<boolean> {
+    if (!shareState.enabled || inst.identityType === 'page' || shareState.limitHit) return false;
+    if (Math.random() * 100 >= shareState.probability) return false;
+    if (checkRiskLimit) {
+      const cap = await checkRiskLimit('story-share');
+      if (!cap.allowed) {
+        shareState.limitHit = true;
+        return false;
+      }
+    }
+    const preXml = await ops.xml().catch(() => null);
+    const hadTabBar = detectHomeTabBar(preXml) !== null;
+    await ops.tap(shareBounds.cx, shareBounds.cy, 1400);
+    const { xml: sheetXml, png: sheetPng } = await ops.capture();
+    const sheetOpened =
+      (await isBottomSheetOpen(sheetPng).catch(() => false)) ||
+      (hadTabBar && detectHomeTabBar(sheetXml) === null) ||
+      findTextInputNode(sheetXml) !== null;
+    if (!sheetOpened) return false;
+    const dismissShareOverlay = async () => {
+      for (let b = 0; b < 3; b++) {
+        const curPng = await ops.png().catch(() => null);
+        const curXml = await ops.xml().catch(() => null);
+        const stillOverlay =
+          (curPng && (await isBottomSheetOpen(curPng).catch(() => false))) ||
+          (hadTabBar && detectHomeTabBar(curXml) === null) ||
+          findTextInputNode(curXml) !== null;
+        if (!stillOverlay) break;
+        await ops.back(750);
+        await ops.dismissDiscard().catch(() => null);
+      }
+    };
+    const findSheetOption = async (
+      sXml: LiteXmlNode | null,
+      sPng: Buffer,
+      pattern: RegExp,
+    ): Promise<LiteXmlNode | null> => {
+      const wideCands = filterClickableNodes(
+        sXml,
+        (n) =>
+          n.bounds.y1 >= 520 &&
+          n.bounds.y2 <= 1580 &&
+          n.bounds.w >= 300 &&
+          n.bounds.h >= 36 &&
+          n.bounds.h <= 170,
+        (a, b) => b.bounds.y1 - a.bounds.y1 || a.bounds.x1 - b.bounds.x1,
+      ).slice(0, 20);
+      const wideHit =
+        wideCands.find((n) => pattern.test(`${n.text} ${n.contentDesc}`.replace(/\s+/g, ''))) ??
+        (await ops.findOcr(sPng, wideCands, pattern))?.node ??
+        null;
+      if (wideHit) return wideHit;
+      const tileCands = filterClickableNodes(
+        sXml,
+        (n) =>
+          n.bounds.y1 >= 880 &&
+          n.bounds.y2 <= 1560 &&
+          n.bounds.w >= 120 &&
+          n.bounds.w < 300 &&
+          n.bounds.h >= 36 &&
+          n.bounds.h <= 170,
+        (a, b) => b.bounds.y1 - a.bounds.y1 || a.bounds.x1 - b.bounds.x1,
+      ).slice(0, 10);
+      return (
+        tileCands.find((n) => pattern.test(`${n.text} ${n.contentDesc}`.replace(/\s+/g, ''))) ??
+        (await ops.findOcr(sPng, tileCands, pattern))?.node ??
+        null
+      );
+    };
+    let storyOption = await findSheetOption(sheetXml, sheetPng, SHARE_TO_STORY_OPTION_RE);
+    if (!storyOption) {
+      const moreOption = await findSheetOption(sheetXml, sheetPng, SHARE_MORE_OPTIONS_RE);
+      if (moreOption) {
+        await ops.tap(moreOption.bounds.cx, moreOption.bounds.cy, 1500);
+        const { xml: subXml, png: subPng } = await ops.capture();
+        storyOption = await findSheetOption(subXml, subPng, SHARE_TO_STORY_OPTION_RE);
+      }
+    }
+    if (!storyOption) {
+      await dismissShareOverlay();
+      return false;
+    }
+    onStatus('正在将帖子分享到个人快拍…');
+    await ops.tap(storyOption.bounds.cx, storyOption.bounds.cy, 1800);
+    const { xml: prevXml, png: prevPng } = await ops.capture();
+    const inPreview =
+      detectHomeTabBar(prevXml) === null && !(await isBottomSheetOpen(prevPng).catch(() => false));
+    if (inPreview) {
+      const prevCompact = (
+        await ops.ocr(prevPng, makeCanonicalRect(0, 120, 900, 1520)).catch(() => '')
+      ).replace(/\s+/g, '');
+      if (POST_CONFIRM_TOAST_RE.test(prevCompact) || STORY_READBACK_RE.test(prevCompact)) {
+        onStoryShare?.();
+        return true;
+      }
+      const shareCands = filterClickableNodes(
+        prevXml,
+        (n) =>
+          (n.bounds.y1 >= 1150 && n.bounds.w >= 120 && n.bounds.h >= 38) ||
+          (n.bounds.y1 <= 180 && n.bounds.x1 >= 520 && n.bounds.h >= 34 && n.bounds.h <= 125),
+        (a, b) => b.bounds.y1 - a.bounds.y1 || b.bounds.x2 - a.bounds.x2,
+      );
+      let confirmBtn =
+        shareCands.find((n) =>
+          STORY_SHARE_CTA_RE.test(`${n.text}${n.contentDesc}`.replace(/\s+/g, '')),
+        ) ??
+        (await ops.findOcr(prevPng, shareCands, STORY_SHARE_CTA_RE))?.node ??
+        null;
+      if (!confirmBtn) {
+        for (const cand of shareCands) {
+          if (cand.bounds.y1 >= 1250 && (await isSolidBlueButton(prevPng, cand.bounds))) {
+            confirmBtn = cand;
+            break;
+          }
+        }
+      }
+      if (!confirmBtn) {
+        await dismissShareOverlay();
+        return false;
+      }
+      await ops.tap(confirmBtn.bounds.cx, confirmBtn.bounds.cy, 1400);
+    }
+    for (let tick = 0; tick < 5; tick++) {
+      const { xml: afterXml, png: afterPng } = await ops.capture();
+      const compact = (
+        await ops.ocr(afterPng, makeCanonicalRect(0, 120, 900, 1480)).catch(() => '')
+      ).replace(/\s+/g, '');
+      if (POST_ERROR_OCR_RE.test(compact)) {
+        await dismissShareOverlay();
+        return false;
+      }
+      if (
+        POST_CONFIRM_TOAST_RE.test(compact) ||
+        STORY_READBACK_RE.test(compact) ||
+        (inPreview && detectHomeTabBar(afterXml) !== null)
+      ) {
+        onStoryShare?.();
+        return true;
+      }
+      await ops.wait(1600);
+    }
+    await dismissShareOverlay();
+    return false;
+  }
+  private async swipeWithHumanVariation(
+    ops: ScreenOps,
+    deadline: number,
+    humanLevel: 'standard' | 'light' | 'off',
+    allowUpward: boolean,
+  ): Promise<void> {
+    if (Date.now() >= deadline) return;
+    await swipeVertical(ops, 1190, 1330, 320, 490, 440, 620, 800, 1650);
+    if (humanLevel !== 'off' && allowUpward && Date.now() + 1800 < deadline) {
+      const upChance = humanLevel === 'standard' ? 0.14 : 0.06;
+      if (Math.random() < upChance) {
+        await swipeVertical(ops, 520, 660, 920, 1080, 320, 480, 900, 1700);
+      }
+    }
+  }
+  private async interactWithVisibleFeedBar(
+    inst: BluestacksInstance,
+    ops: ScreenOps,
+    xml: LiteXmlNode | null,
+    png: Buffer,
+    deadline: number,
+    humanLevel: 'standard' | 'light' | 'off',
+    commentState: CommentBrowseState,
+    shareState: StoryShareState,
+    tryLike: (png: Buffer, findBounds: () => Promise<RectBounds | undefined>) => Promise<boolean>,
+    checkRiskLimit: RiskCheckFn | undefined,
+    onStoryShare: (() => void) | undefined,
+    onStatus: (text: string) => void,
+  ): Promise<void> {
+    const bar = extractActionBars(xml).find(
+      (b) => b.likeBounds.y1 >= 160 && b.likeBounds.y2 <= 1520,
+    );
+    await tryLike(png, async () => bar?.likeBounds);
+    await this.tryExpandPostText(ops, xml, png, deadline, humanLevel);
+    if (
+      bar &&
+      commentState.enabled &&
+      humanLevel !== 'off' &&
+      commentState.opened < commentState.maxOpens &&
+      Math.random() < (humanLevel === 'standard' ? 0.22 : 0.1) &&
+      (await this.browseCommentsReadOnly(ops, bar.commentBounds, deadline, onStatus))
+    ) {
+      commentState.opened++;
+    }
+    if (bar && Date.now() + 5000 < deadline) {
+      await this.trySharePostToStory(
+        inst,
+        ops,
+        bar.shareBounds,
+        checkRiskLimit,
+        onStoryShare,
+        onStatus,
+        shareState,
+      );
+    }
+  }
   private async runLikeBrowseLoop(
     ops: ScreenOps,
     spec: BluestacksActiveStepSpec,
@@ -102,6 +439,7 @@ export class BluestacksActiveRunner {
     checkRiskLimit: RiskCheckFn | undefined,
     cfg: {
       minMs?: number;
+      navTarget: 'home' | 'reels' | 'groups';
       openUrl: string;
       openWait: [number, number];
       openStatus: string;
@@ -124,7 +462,10 @@ export class BluestacksActiveRunner {
     let likes = 0,
       likeLimitHit = false;
     onStatus(cfg.openStatus);
-    await ops.open(cfg.openUrl, randInt(...cfg.openWait));
+    await navigateInFbLite(ops, cfg.navTarget, {
+      fallbackUrl: cfg.openUrl,
+      waitMs: randInt(...cfg.openWait),
+    });
     for (let idx = 1; Date.now() < deadline; idx++) {
       ops.guard();
       const status = likeLimitHit
@@ -150,13 +491,27 @@ export class BluestacksActiveRunner {
     return { likes };
   }
   private runFeedStep(
+    inst: BluestacksInstance,
     ops: ScreenOps,
     spec: BluestacksActiveStepSpec,
     onStatus: (text: string) => void,
     onAction: () => void,
     checkRiskLimit?: RiskCheckFn,
+    onStoryShare?: () => void,
   ) {
+    const humanLevel = spec.humanization ?? 'standard';
+    const commentState: CommentBrowseState = {
+      enabled: spec.browseComments ?? true,
+      opened: 0,
+      maxOpens: 3,
+    };
+    const shareState: StoryShareState = {
+      enabled: Boolean(spec.shareToStoryEnabled),
+      probability: spec.shareToStoryProbability ?? 5,
+      limitHit: false,
+    };
     return this.runLikeBrowseLoop(ops, spec, onStatus, onAction, checkRiskLimit, {
+      navTarget: 'home',
       openUrl: 'https://www.facebook.com/',
       openWait: [1900, 2600],
       openStatus: '正在打开首页信息流…',
@@ -164,28 +519,49 @@ export class BluestacksActiveRunner {
       step: async (scrollCount, deadline, _st, tryLike) => {
         const { xml, png } = await ops.capture();
         if (scrollCount === 1 || scrollCount % 4 === 0) await ops.healthy(xml, png);
-        await tryLike(
+        await this.interactWithVisibleFeedBar(
+          inst,
+          ops,
+          xml,
           png,
-          async () =>
-            extractActionBars(xml).find((b) => b.likeBounds.y1 >= 160 && b.likeBounds.y2 <= 1520)
-              ?.likeBounds,
+          deadline,
+          humanLevel,
+          commentState,
+          shareState,
+          tryLike,
+          checkRiskLimit,
+          onStoryShare,
+          onStatus,
         );
         await ops.wait(Math.min(Math.max(1400, deadline - Date.now()), randInt(2500, 5400)));
-        if (Date.now() < deadline)
-          await swipeVertical(ops, 1190, 1330, 320, 490, 440, 620, 800, 1650);
+        await this.swipeWithHumanVariation(ops, deadline, humanLevel, scrollCount >= 2);
       },
     });
   }
   private runReelsStep(
+    inst: BluestacksInstance,
     ops: ScreenOps,
     spec: BluestacksActiveStepSpec,
     onStatus: (text: string) => void,
     onAction: () => void,
     checkRiskLimit?: RiskCheckFn,
+    onStoryShare?: () => void,
   ) {
     const centerFrameBounds = makeCanonicalRect(120, 260, 780, 1180);
+    const humanLevel = spec.humanization ?? 'standard';
+    const commentState: CommentBrowseState = {
+      enabled: spec.browseComments ?? true,
+      opened: 0,
+      maxOpens: 3,
+    };
+    const shareState: StoryShareState = {
+      enabled: Boolean(spec.shareToStoryEnabled),
+      probability: spec.shareToStoryProbability ?? 5,
+      limitHit: false,
+    };
     return this.runLikeBrowseLoop(ops, spec, onStatus, onAction, checkRiskLimit, {
       minMs: 12_000,
+      navTarget: 'reels',
       openUrl: 'https://www.facebook.com/reel/',
       openWait: [2600, 3400],
       openStatus: '正在打开 Reels 短视频…',
@@ -196,29 +572,331 @@ export class BluestacksActiveRunner {
         const sig1 = await getRegionSignature(firstPng, centerFrameBounds);
         await ops.wait(Math.min(Math.max(1800, deadline - Date.now()), randInt(4400, 9600)));
         const secondPng = await ops.png(),
-          sig2 = await getRegionSignature(secondPng, centerFrameBounds);
-        if (!sig1 || !sig2 || signatureSimilarity(sig1, sig2) < 0.996)
-          await tryLike(
-            secondPng,
-            async () =>
-              filterClickableNodes(
-                await ops.xml(),
-                (n) =>
-                  n.bounds.x1 >= 750 &&
-                  n.bounds.x2 <= 900 &&
-                  n.bounds.y1 >= 760 &&
-                  n.bounds.y2 <= 1280 &&
-                  n.bounds.w >= 48 &&
-                  n.bounds.w <= 145 &&
-                  n.bounds.h >= 48 &&
-                  n.bounds.h <= 145,
-              )[0]?.bounds,
+          sig2 = await getRegionSignature(secondPng, centerFrameBounds),
+          reelXml = await ops.xml();
+        const railBtns = extractReelsRightRailButtons(reelXml);
+        const matchRail = (re: RegExp, fallbackIdx: number) =>
+          railBtns.find((n) => re.test(`${n.text} ${n.contentDesc} ${n.resourceId}`)) ??
+          railBtns[fallbackIdx];
+        if (!sig1 || !sig2 || signatureSimilarity(sig1, sig2) < 0.996) {
+          await tryLike(secondPng, async () => matchRail(/赞|讚|like/i, 0)?.bounds);
+        }
+        const commentBtn = matchRail(/评论|評論|comment/i, 1);
+        if (
+          commentBtn &&
+          commentState.enabled &&
+          humanLevel !== 'off' &&
+          commentState.opened < commentState.maxOpens &&
+          Math.random() < (humanLevel === 'standard' ? 0.22 : 0.1) &&
+          (await this.browseCommentsReadOnly(ops, commentBtn.bounds, deadline, onStatus))
+        ) {
+          commentState.opened++;
+        }
+        const shareBtn = matchRail(/分享|share/i, 2);
+        if (shareBtn && Date.now() + 5000 < deadline) {
+          await this.trySharePostToStory(
+            inst,
+            ops,
+            shareBtn.bounds,
+            checkRiskLimit,
+            onStoryShare,
+            onStatus,
+            shareState,
           );
+        }
         if (Date.now() < deadline)
           await swipeVertical(ops, 1240, 1340, 290, 380, 310, 440, 1100, 2000);
       },
-      after: () => ops.back(700),
+      after: async () => {
+        if (!(await returnToFbLiteHome(ops, 700))) {
+          if (
+            await isDarkScreenOrReelMode(await ops.png().catch(() => Buffer.alloc(0))).catch(
+              () => false,
+            )
+          )
+            await ops.back(700);
+        }
+      },
     });
+  }
+  private async runGroupsStep(
+    inst: BluestacksInstance,
+    ops: ScreenOps,
+    spec: BluestacksActiveStepSpec,
+    onStatus: (text: string) => void,
+    onLike: () => void,
+    onGroupJoin: () => void,
+    onStoryShare: () => void,
+    checkRiskLimit?: RiskCheckFn,
+  ): Promise<{ likes: number; joined: number; skipped: boolean; note?: string }> {
+    if (inst.identityType === 'page')
+      return {
+        likes: 0,
+        joined: 0,
+        ...skipStep(onStatus, '跳过小组浏览：当前为专页身份，Facebook 专页不支持个人小组浏览/加群'),
+      };
+    const mode = spec.groupBrowseMode ?? 'mixed';
+    const deadline = stepDeadline(spec.durationMinutes ?? 1);
+    const maxLikes = Math.max(0, spec.maxLikes ?? 2);
+    const likeProb = Math.max(0, Math.min(1, (spec.likeProbability ?? 35) / 100));
+    const humanLevel = spec.humanization ?? 'standard';
+    const visitTargetCount =
+      mode === 'feed_only' || mode === 'discover' ? 0 : Math.max(0, spec.visitMyGroupsCount ?? 2);
+    const maxJoins =
+      mode === 'feed_only' || mode === 'my_groups' ? 0 : Math.max(0, spec.maxJoins ?? 0);
+    const commentState: CommentBrowseState = {
+      enabled: spec.browseComments ?? true,
+      opened: 0,
+      maxOpens: 3,
+    };
+    const shareState: StoryShareState = {
+      enabled: Boolean(spec.shareToStoryEnabled),
+      probability: spec.shareToStoryProbability ?? 5,
+      limitHit: false,
+    };
+    let likes = 0,
+      joined = 0,
+      likeLimitHit = false;
+    const tryLikePost = async (png: Buffer, findBounds: () => Promise<RectBounds | undefined>) => {
+      if (likeLimitHit || likes >= maxLikes || Math.random() >= likeProb) return false;
+      const cap = checkRiskLimit ? await checkRiskLimit('like') : { allowed: true, reason: null };
+      if (!cap.allowed) {
+        likeLimitHit = true;
+        return false;
+      }
+      const bounds = await findBounds();
+      if (!bounds || !(await this.tryLikeBounds(ops, png, bounds, randInt(850, 1450), onLike)))
+        return false;
+      likes++;
+      return true;
+    };
+    const switchGroupsSubTab = async (pattern: RegExp, fallbackUrl: string): Promise<boolean> => {
+      const { xml, png } = await ops.capture();
+      const pills = filterClickableNodes(
+        xml,
+        (n) =>
+          n.bounds.y1 >= 90 &&
+          n.bounds.y2 <= 390 &&
+          n.bounds.w >= 70 &&
+          n.bounds.w <= 420 &&
+          n.bounds.h >= 34 &&
+          n.bounds.h <= 115,
+      );
+      const hit =
+        pills.find((n) => pattern.test(`${n.text} ${n.contentDesc}`.replace(/\s+/g, ''))) ??
+        (await ops.findOcr(png, pills, pattern))?.node ??
+        null;
+      if (hit) {
+        await ops.tap(hit.bounds.cx, hit.bounds.cy, 2000);
+        return true;
+      }
+      await ops.open(fallbackUrl, 2000);
+      return true;
+    };
+    const safeBackInGroups = async () => {
+      const xml = await ops.xml().catch(() => null);
+      if (detectHomeTabBar(xml) === null) await ops.back(900);
+    };
+    onStatus('正在打开 Groups 小组…');
+    const nav = await navigateInFbLite(ops, 'groups', {
+      fallbackUrl: 'https://www.facebook.com/groups/feed/',
+      waitMs: 2400,
+    });
+    await ops.healthy(nav.xml, nav.png);
+    const initText = await ops.ocr(nav.png, makeCanonicalRect(0, 120, 900, 1100));
+    if (GROUPS_UNAVAILABLE_RE.test(initText))
+      return {
+        likes: 0,
+        joined: 0,
+        ...skipStep(onStatus, '跳过小组浏览：当前账号/专页无权访问小组'),
+      };
+    if (mode === 'feed_only' || mode === 'mixed') {
+      const feedDeadline =
+        mode === 'feed_only'
+          ? deadline
+          : Math.min(
+              deadline,
+              Date.now() + Math.max(10_000, Math.round((deadline - Date.now()) * 0.4)),
+            );
+      for (let idx = 1; Date.now() < feedDeadline; idx++) {
+        ops.guard();
+        onStatus(`正在浏览小组动态 (${leftSec(deadline)}s · 已赞 ${likes}/${maxLikes})`);
+        const { xml, png } = await ops.capture();
+        await this.interactWithVisibleFeedBar(
+          inst,
+          ops,
+          xml,
+          png,
+          feedDeadline,
+          humanLevel,
+          commentState,
+          shareState,
+          tryLikePost,
+          checkRiskLimit,
+          onStoryShare,
+          onStatus,
+        );
+        await ops.wait(Math.min(Math.max(1200, feedDeadline - Date.now()), randInt(2200, 4400)));
+        await this.swipeWithHumanVariation(ops, feedDeadline, humanLevel, idx >= 2);
+      }
+    }
+    if (visitTargetCount > 0 && Date.now() < deadline) {
+      onStatus('正在打开已加入的小组列表…');
+      await switchGroupsSubTab(MY_GROUPS_TAB_RE, 'https://www.facebook.com/groups/joins/');
+      const visitedKeys = new Set<string>();
+      for (let gIdx = 0; gIdx < visitTargetCount && Date.now() < deadline; gIdx++) {
+        ops.guard();
+        let { xml: listXml, png: listPng } = await ops.capture();
+        const findRows = (x: LiteXmlNode | null) =>
+          filterClickableNodes(
+            x,
+            (n) =>
+              n.bounds.y1 >= 210 &&
+              n.bounds.y2 <= 1460 &&
+              n.bounds.w >= 260 &&
+              n.bounds.h >= 54 &&
+              n.bounds.h <= 185,
+          ).slice(0, 12);
+        let rows = findRows(listXml);
+        if (gIdx > 0 && rows.length === 0) {
+          await switchGroupsSubTab(MY_GROUPS_TAB_RE, 'https://www.facebook.com/groups/joins/');
+          ({ xml: listXml, png: listPng } = await ops.capture());
+          rows = findRows(listXml);
+        }
+        let pickedRow: LiteXmlNode | null = null;
+        let pickedLabel = '';
+        for (const row of rows) {
+          const rawLabel =
+            `${row.text} ${row.contentDesc}`.trim() ||
+            (await ops.ocr(listPng, row.bounds).catch(() => '')).trim();
+          const compactLabel = rawLabel.replace(/\s+/g, '');
+          if (
+            compactLabel &&
+            (MY_GROUP_EXCLUDE_ROW_RE.test(compactLabel) ||
+              MY_GROUPS_TAB_RE.test(compactLabel) ||
+              DISCOVER_GROUPS_TAB_RE.test(compactLabel))
+          ) {
+            continue;
+          }
+          const key = rawLabel.toLowerCase() || `${row.bounds.y1}`;
+          if (visitedKeys.has(key)) continue;
+          visitedKeys.add(key);
+          pickedRow = row;
+          pickedLabel = rawLabel || `小组 #${gIdx + 1}`;
+          break;
+        }
+        if (!pickedRow) break;
+        onStatus(`正在进入已加入小组 · ${pickedLabel.slice(0, 24)}`);
+        await ops.tap(pickedRow.bounds.cx, pickedRow.bounds.cy, 2100);
+        const insideDeadline = Math.min(deadline, Date.now() + randInt(9_000, 16_000));
+        for (let s = 1; s <= 3 && Date.now() < insideDeadline; s++) {
+          ops.guard();
+          const { xml: gXml, png: gPng } = await ops.capture();
+          await this.interactWithVisibleFeedBar(
+            inst,
+            ops,
+            gXml,
+            gPng,
+            insideDeadline,
+            humanLevel,
+            commentState,
+            shareState,
+            tryLikePost,
+            checkRiskLimit,
+            onStoryShare,
+            onStatus,
+          );
+          await ops.wait(
+            Math.min(Math.max(1000, insideDeadline - Date.now()), randInt(1600, 3200)),
+          );
+          await this.swipeWithHumanVariation(ops, insideDeadline, humanLevel, s >= 2);
+        }
+        await safeBackInGroups();
+      }
+    }
+    if ((mode === 'discover' || mode === 'mixed') && Date.now() < deadline) {
+      onStatus('正在浏览推荐小组 (Discover)…');
+      await switchGroupsSubTab(DISCOVER_GROUPS_TAB_RE, 'https://www.facebook.com/groups/discover/');
+      let joinLimitHit = false;
+      for (let dIdx = 1; Date.now() < deadline; dIdx++) {
+        ops.guard();
+        const { xml: discXml, png: discPng } = await ops.capture();
+        if (maxJoins > 0 && joined < maxJoins && !joinLimitHit) {
+          const cap = checkRiskLimit
+            ? await checkRiskLimit('group-join')
+            : { allowed: true, reason: null };
+          if (!cap.allowed) {
+            joinLimitHit = true;
+          } else {
+            const joinCands = filterClickableNodes(
+              discXml,
+              (n) =>
+                n.bounds.y1 >= 260 &&
+                n.bounds.y2 <= 1420 &&
+                n.bounds.w >= 90 &&
+                n.bounds.h >= 34 &&
+                n.bounds.h <= 115,
+            ).slice(0, 16);
+            let attemptsThisScroll = 0;
+            for (const btn of joinCands) {
+              if (joined >= maxJoins || Date.now() >= deadline || attemptsThisScroll >= 3) break;
+              const xmlLabel = `${btn.text} ${btn.contentDesc}`.replace(/\s+/g, '');
+              const label =
+                xmlLabel ||
+                (await ops.ocr(discPng, btn.bounds).catch(() => '')).replace(/\s+/g, '');
+              if (!label || GROUP_JOIN_EXCLUDE_RE.test(label) || !GROUP_JOIN_CTA_RE.test(label))
+                continue;
+              attemptsThisScroll++;
+              const wasBlue = await isLikeButtonBlue(discPng, btn.bounds);
+              const beforeBtnSig = await getRegionSignature(discPng, btn.bounds);
+              onStatus(`正在加入推荐小组 (${joined + 1}/${maxJoins})…`);
+              await ops.tap(btn.bounds.cx, btn.bounds.cy, 2000);
+              const { xml: afterXml, png: afterPng } = await ops.capture();
+              const afterTxt = (
+                await ops.ocr(afterPng, makeCanonicalRect(0, 100, 900, 1480)).catch(() => '')
+              ).replace(/\s+/g, '');
+              if (findTextInputNode(afterXml) !== null || GROUP_QUESTIONS_RE.test(afterTxt)) {
+                onStatus('检测到入群问答，安全跳过不提交…');
+                await safeBackInGroups();
+                await ops.dismissDiscard().catch(() => null);
+                continue;
+              }
+              const postBtnTxt = (await ops.ocr(afterPng, btn.bounds).catch(() => '')).replace(
+                /\s+/g,
+                '',
+              );
+              const afterBtnSig = await getRegionSignature(afterPng, btn.bounds);
+              const btnChanged =
+                (wasBlue && !(await isLikeButtonBlue(afterPng, btn.bounds))) ||
+                Boolean(
+                  beforeBtnSig &&
+                  afterBtnSig &&
+                  signatureSimilarity(beforeBtnSig, afterBtnSig) < 0.97,
+                );
+              if (GROUP_JOINED_CONFIRM_RE.test(postBtnTxt) || btnChanged) {
+                joined++;
+                onGroupJoin();
+                break;
+              }
+              const leftDiscover = flattenLiteNodes(afterXml).some(
+                (n) =>
+                  n.clickable &&
+                  n.bounds.x1 <= 16 &&
+                  n.bounds.x2 <= 96 &&
+                  n.bounds.y1 >= 24 &&
+                  n.bounds.y2 <= 112,
+              );
+              if (leftDiscover && !DISCOVER_GROUPS_TAB_RE.test(afterTxt)) {
+                await safeBackInGroups();
+              }
+            }
+          }
+        }
+        await ops.wait(Math.min(Math.max(1100, deadline - Date.now()), randInt(1800, 3600)));
+        await this.swipeWithHumanVariation(ops, deadline, humanLevel, dIdx >= 2);
+      }
+    }
+    return { likes, joined, skipped: false };
   }
   private async runMarketplaceStep(
     inst: BluestacksInstance,
@@ -272,17 +950,13 @@ export class BluestacksActiveRunner {
       deadline = stepDeadline(spec.durationMinutes ?? 15, 30_000);
     let accepted = 0;
     onStatus(isSuggest ? '正在打开「可能认识的人」推荐好友列表…' : '正在打开好友请求列表…');
-    let { xml, png } = await ops.openInspect(
-      isSuggest
-        ? 'https://www.facebook.com/friends/suggestions/'
-        : 'https://www.facebook.com/friends/requests/',
-      2600,
-    );
-    const tabBar = detectHomeTabBar(xml);
-    if (!isSuggest && tabBar && tabBar.identityHint === 'personal' && tabBar.tabs[1]) {
-      await ops.tap(tabBar.tabs[1].cx, tabBar.tabs[1].cy, 2200);
-      ({ xml, png } = await ops.capture());
-    }
+    let { xml, png } = isSuggest
+      ? await ops.openInspect('https://www.facebook.com/friends/suggestions/', 2600)
+      : await navigateInFbLite(ops, 'friends', {
+          fallbackUrl: 'https://www.facebook.com/friends/requests/',
+          waitMs: 2600,
+          inspectHealthy: true,
+        });
     let emptyScrolls = 0;
     for (
       let iter = 0;
@@ -457,8 +1131,10 @@ export class BluestacksActiveRunner {
         pushedRemote.push(await this.devices.pushMediaToGallery(ops.serial, mediaPath, signal));
       }
       onStatus(spec.type === 'story' ? '正在打开发布快拍入口…' : '正在打开时间线发帖编辑页…');
-      await ops.open('https://www.facebook.com/', 2200);
-      await ops.tapHomeTab0(1600);
+      await navigateInFbLite(ops, 'home', {
+        fallbackUrl: 'https://www.facebook.com/',
+        waitMs: 2200,
+      });
       if (spec.type === 'story') {
         const pickCard1 = async (xml: Awaited<ReturnType<ScreenOps['xml']>>, png: Buffer) => {
           const cands = filterClickableNodes(
@@ -879,6 +1555,8 @@ export class BluestacksActiveRunner {
       likes: 0,
       acceptedFriends: 0,
       published: 0,
+      storyShares: 0,
+      groupJoins: 0,
       notes: [],
     };
     if (steps.length === 0) return outcome;
@@ -898,6 +1576,18 @@ export class BluestacksActiveRunner {
       callbacks.onStepChange?.(i);
       const stepStart = Date.now();
       let stepFriends = 0;
+      let stepStoryShares = 0;
+      let stepGroupJoins = 0;
+      const onStoryShare = () => {
+        stepStoryShares++;
+        outcome.storyShares = (outcome.storyShares ?? 0) + 1;
+        callbacks.action('story-share');
+      };
+      const onGroupJoin = () => {
+        stepGroupJoins++;
+        outcome.groupJoins = (outcome.groupJoins ?? 0) + 1;
+        callbacks.action('group-join');
+      };
       const prefix = steps.length > 1 ? `[${i + 1}/${steps.length}] ` : '',
         status = (t: string) => callbacks.status(prefix + t);
       try {
@@ -906,25 +1596,42 @@ export class BluestacksActiveRunner {
             outcome.notes.push('蓝蝶暂不支持串门/搜专页浏览，已按首页 Feed 模式执行');
           outcome.likes += (
             await this.runFeedStep(
+              inst,
               ops,
               step,
               status,
               () => callbacks.action('like'),
               callbacks.checkRiskLimit,
+              onStoryShare,
             )
           ).likes;
           outcome.completedSteps++;
         } else if (step.type === 'video') {
           outcome.likes += (
             await this.runReelsStep(
+              inst,
               ops,
               step,
               status,
               () => callbacks.action('like'),
               callbacks.checkRiskLimit,
+              onStoryShare,
             )
           ).likes;
           outcome.completedSteps++;
+        } else if (step.type === 'groups') {
+          const r = await this.runGroupsStep(
+            inst,
+            ops,
+            step,
+            status,
+            () => callbacks.action('like'),
+            onGroupJoin,
+            onStoryShare,
+            callbacks.checkRiskLimit,
+          );
+          outcome.likes += r.likes;
+          recordSkipped(r);
         } else if (step.type === 'marketplace') {
           recordSkipped(await this.runMarketplaceStep(inst, ops, step, status));
         } else if (step.type === 'friends') {
@@ -1015,14 +1722,17 @@ export class BluestacksActiveRunner {
         }
       } finally {
         const elapsed = Math.max(0, Date.now() - stepStart);
-        if (elapsed > 0 || stepFriends > 0)
+        if (elapsed > 0 || stepFriends > 0 || stepStoryShares > 0 || stepGroupJoins > 0)
           callbacks.onProgressDelta?.({
             durationMsDelta: elapsed,
             friendsDelta: stepFriends,
+            ...(stepStoryShares > 0 ? { storySharesDelta: stepStoryShares } : {}),
+            ...(stepGroupJoins > 0 ? { groupJoinsDelta: stepGroupJoins } : {}),
             accountId: resolveEffectiveBsAccountId(inst),
           });
       }
     }
+    if (!signal.aborted) await returnToFbLiteHome(ops);
     callbacks.onStepChange?.(steps.length);
     return outcome;
   };

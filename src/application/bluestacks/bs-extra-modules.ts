@@ -4,7 +4,9 @@ import {
   StartBluestacksInviterInput,
   StartBluestacksPosterInput,
   type BluestacksModuleProfileStat,
+  type BluestacksRiskActionKind,
 } from '../../shared/bluestacks.js';
+import type { Step } from '../../shared/contracts.js';
 import { devDiag } from '../../shared/dev-diagnostics.js';
 import type { BumperTarget } from '../../shared/group-bumper.js';
 import { formatPosterCaptionPreview, type PosterMaterial } from '../../shared/group-poster.js';
@@ -96,28 +98,41 @@ export async function prepareBsPosterMaterials(
   }
   return prepared;
 }
+type BsActiveActionKind = 'like' | 'post' | 'action' | 'story-share' | 'group-join';
+const mapActiveActionToRiskKind = (
+  kind: BsActiveActionKind,
+  forPreCheck: boolean,
+): BluestacksRiskActionKind | undefined =>
+  kind === 'like'
+    ? 'active-like'
+    : kind === 'post'
+      ? 'post'
+      : kind === 'story-share'
+        ? forPreCheck
+          ? 'story-share'
+          : undefined
+        : kind === 'group-join' && forPreCheck
+          ? 'group-join'
+          : undefined;
 export const makeActiveActionRecorder =
   (
     ctx: BluestacksServiceContext,
     instanceId: string,
     ctrl: AbortController,
-    onLikeOrAction?: (kind: 'like' | 'post' | 'action') => void,
+    onLikeOrAction?: (kind: BsActiveActionKind) => void,
     hasPostRecords?: boolean,
   ) =>
-  (kind: 'like' | 'post' | 'action' = 'like') => {
+  (kind: BsActiveActionKind = 'like') => {
     onLikeOrAction?.(kind);
+    const repoKind: 'like' | 'action' | 'story-share' | 'group-join' =
+      kind === 'like' || kind === 'story-share' || kind === 'group-join' ? kind : 'action';
     void ignoreError(
       Promise.resolve(
         kind === 'post' && hasPostRecords
           ? undefined
-          : ctx.repo.recordDailyActiveAction?.(instanceId, kind === 'like' ? 'like' : 'action', 1),
+          : ctx.repo.recordDailyActiveAction?.(instanceId, repoKind, 1),
       ).then(() => {
-        triggerRiskQuotaAbort(
-          ctx,
-          instanceId,
-          kind === 'like' ? 'active-like' : kind === 'post' ? 'post' : undefined,
-          ctrl,
-        );
+        triggerRiskQuotaAbort(ctx, instanceId, mapActiveActionToRiskKind(kind, false), ctrl);
       }),
     );
   };
@@ -166,7 +181,8 @@ export function createBsActiveCallbacks(
         const cur = ctx.activeProfileStats.get(id);
         if (cur) {
           cur.session += 1;
-          if (kind === 'like' || kind === 'post') cur.today += 1;
+          if (kind === 'like' || kind === 'post' || kind === 'story-share' || kind === 'group-join')
+            cur.today += 1;
         }
       },
       Boolean(ctx.postBumpRecords),
@@ -175,7 +191,7 @@ export function createBsActiveCallbacks(
       const blocked = await guardInstanceRiskQuota(
         ctx,
         id,
-        kind === 'like' ? 'active-like' : kind === 'post' ? 'post' : undefined,
+        mapActiveActionToRiskKind(kind, true),
         false,
       );
       return { allowed: !blocked, reason: blocked };
@@ -348,17 +364,31 @@ const describeBsActiveStep = (s: BluestacksActiveStepParam): string =>
       ? `浏览 Reels (${s.durationMinutes ?? 3}分)`
       : s.type === 'marketplace'
         ? `浏览商城 (${s.durationMinutes ?? 3}分)`
-        : s.type === 'friends'
-          ? s.friendAction === 'add_suggested'
-            ? `加推荐好友 (${s.maxAccepts ?? 5}个)`
-            : `接受好友 (${s.maxAccepts ?? 5}个)`
-          : s.type === 'story'
-            ? s.sourceMode === 'resource-table'
-              ? `资源表发快拍 (${s.count ?? 1}条)`
-              : '发布快拍'
-            : s.sourceMode === 'resource-table'
-              ? `资源表发帖 (${s.count ?? 1}条)`
-              : '发时间线贴';
+        : s.type === 'groups'
+          ? `浏览小组 (${s.durationMinutes ?? 3}分)`
+          : s.type === 'friends'
+            ? s.friendAction === 'add_suggested'
+              ? `加推荐好友 (${s.maxAccepts ?? 5}个)`
+              : `接受好友 (${s.maxAccepts ?? 5}个)`
+            : s.type === 'story'
+              ? s.sourceMode === 'resource-table'
+                ? `资源表发快拍 (${s.count ?? 1}条)`
+                : '发布快拍'
+              : s.sourceMode === 'resource-table'
+                ? `资源表发帖 (${s.count ?? 1}条)`
+                : '发时间线贴';
+const pickBrowseHumanOptions = (
+  s: Extract<Step, { type: 'feed' | 'video' | 'groups' }>,
+): Partial<BluestacksActiveStepParam> => ({
+  ...(s.likeProbability !== undefined ? { likeProbability: s.likeProbability } : {}),
+  ...(s.humanization !== undefined ? { humanization: s.humanization } : {}),
+  ...(s.mixedReactions !== undefined ? { mixedReactions: s.mixedReactions } : {}),
+  ...(s.browseComments !== undefined ? { browseComments: s.browseComments } : {}),
+  ...(s.shareToStoryEnabled !== undefined ? { shareToStoryEnabled: s.shareToStoryEnabled } : {}),
+  ...(s.shareToStoryProbability !== undefined
+    ? { shareToStoryProbability: s.shareToStoryProbability }
+    : {}),
+});
 export function materializeActiveSteps(plan: {
   baseSteps: readonly BluestacksActiveStepParam[];
   rounds: number;
@@ -400,16 +430,29 @@ export async function resolveActivePlan(
         ...(s.feedMode ? { feedMode: s.feedMode } : {}),
         durationMinutes: s.durationMinutes,
         maxLikes: s.maxLikes,
-        ...(s.likeProbability !== undefined ? { likeProbability: s.likeProbability } : {}),
+        ...pickBrowseHumanOptions(s),
       });
-    else if (s.type === 'video' || s.type === 'marketplace')
+    else if (s.type === 'video')
       baseSteps.push({
-        type: s.type,
+        type: 'video',
         durationMinutes: s.durationMinutes,
-        ...(s.type === 'video' ? { maxLikes: s.maxLikes } : {}),
-        ...(s.type === 'video' && s.likeProbability !== undefined
-          ? { likeProbability: s.likeProbability }
-          : {}),
+        maxLikes: s.maxLikes,
+        ...pickBrowseHumanOptions(s),
+      });
+    else if (s.type === 'marketplace')
+      baseSteps.push({
+        type: 'marketplace',
+        durationMinutes: s.durationMinutes,
+      });
+    else if (s.type === 'groups')
+      baseSteps.push({
+        type: 'groups',
+        durationMinutes: s.durationMinutes,
+        maxLikes: s.maxLikes,
+        ...(s.groupBrowseMode !== undefined ? { groupBrowseMode: s.groupBrowseMode } : {}),
+        ...(s.visitMyGroupsCount !== undefined ? { visitMyGroupsCount: s.visitMyGroupsCount } : {}),
+        ...(s.maxJoins !== undefined ? { maxJoins: s.maxJoins } : {}),
+        ...pickBrowseHumanOptions(s),
       });
     else if (s.type === 'friends') {
       baseSteps.push({
@@ -486,7 +529,8 @@ export function activeStepRiskChecks(
   steps: readonly BluestacksActiveStepParam[],
 ): Array<Parameters<typeof guardInstanceRiskQuota>[2]> {
   const checks: Array<Parameters<typeof guardInstanceRiskQuota>[2]> = [];
-  if (steps.some((s) => s.type === 'feed' || s.type === 'video')) checks.push('active-like');
+  if (steps.some((s) => s.type === 'feed' || s.type === 'video' || s.type === 'groups'))
+    checks.push('active-like');
   if (steps.some((s) => s.type === 'post' || s.type === 'story')) checks.push('post');
   if (!checks.length || steps.some((s) => s.type === 'friends')) checks.push(undefined);
   return checks;
@@ -547,6 +591,8 @@ export async function startActive(ctx: BluestacksServiceContext, input: unknown)
         ...(outcome.likes > 0 ? [`点赞 ${outcome.likes}`] : []),
         ...(outcome.acceptedFriends > 0 ? [`加好友 ${outcome.acceptedFriends}`] : []),
         ...(outcome.published > 0 ? [`发布 ${outcome.published}`] : []),
+        ...((outcome.storyShares ?? 0) > 0 ? [`分享快拍 ${outcome.storyShares}`] : []),
+        ...((outcome.groupJoins ?? 0) > 0 ? [`加入小组 ${outcome.groupJoins}`] : []),
         ...(outcome.skippedSteps > 0 ? [`跳过 ${outcome.skippedSteps} 步`] : []),
       ];
       return `活跃完成 · ${parts.join(' · ')}`;

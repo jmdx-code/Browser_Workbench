@@ -23,6 +23,8 @@ import {
 } from '../shared/group-bumper.js';
 import {
   createScreenOps,
+  navigateInFbLite,
+  returnToFbLiteHome,
   sha256NumericId,
   type BluestacksDeviceManager,
   type ScreenOps,
@@ -359,6 +361,7 @@ async function assertBumperScreenHealthy(
     throw new AccountCircuitBreakError('FB Lite 账号已退出、需验证或受限');
   }
 }
+const runInstByCtx = new WeakMap<BluestacksBumperContext, BluestacksInstance>();
 async function openBumperFeedScreen(
   ctx: BluestacksBumperContext,
   ops: ScreenOps,
@@ -367,6 +370,7 @@ async function openBumperFeedScreen(
   waitMs: number,
   _signal: AbortSignal,
 ): Promise<{ xml: LiteXmlNode | null; png: Buffer }> {
+  runInstByCtx.set(ctx, inst);
   await ops.open(url, waitMs);
   const { xml, png } = await ops.capture();
   await assertBumperScreenHealthy(ctx, ops, inst, xml, png);
@@ -406,20 +410,19 @@ export async function enterAndVerifyGroup(
   inst: BluestacksInstance,
   group: BumperTarget,
   searchMode: BumperSettings['searchMode'],
-  signal: AbortSignal,
+  _signal: AbortSignal,
   status: (text: string) => void,
 ): Promise<BumperTarget> {
+  runInstByCtx.set(ctx, inst);
   let currentGroup = group;
   const targetUrl = buildGroupUrl(currentGroup.id, searchMode);
   status(`正在进入目标小组 · ${currentGroup.name}`);
-  let { xml: groupXml, png: groupPng } = await openBumperFeedScreen(
-    ctx,
+  let { xml: groupXml, png: groupPng } = await navigateInFbLite(
     ops,
-    inst,
-    targetUrl,
-    2400,
-    signal,
+    { kind: 'group', groupId: currentGroup.id, groupName: currentGroup.name },
+    { fallbackUrl: targetUrl, waitMs: 2400 },
   );
+  await assertBumperScreenHealthy(ctx, ops, inst, groupXml, groupPng);
   const joinBtn = searchMode !== 'random_browse' ? findJoinGroupButtonNode(groupXml) : null;
   if (joinBtn && (await isLikeButtonBlue(groupPng, joinBtn.bounds))) {
     status(`检测到尚未加入该小组，正在自动加入 · ${currentGroup.name}`);
@@ -521,18 +524,17 @@ export async function enterAndVerifyPage(
   ops: ScreenOps,
   inst: BluestacksInstance,
   page: BumperTarget,
-  signal: AbortSignal,
+  _signal: AbortSignal,
   status: (text: string) => void,
 ): Promise<BumperTarget> {
+  runInstByCtx.set(ctx, inst);
   status(`正在进入目标专页 · ${page.name}`);
-  let { xml: pageXml } = await openBumperFeedScreen(
-    ctx,
+  let { xml: pageXml, png: pagePng } = await navigateInFbLite(
     ops,
-    inst,
-    `https://www.facebook.com/${encodeURIComponent(page.id)}`,
-    2400,
-    signal,
+    { kind: 'page', pageId: page.id, pageName: page.name },
+    { fallbackUrl: `https://www.facebook.com/${encodeURIComponent(page.id)}`, waitMs: 2400 },
   );
+  await assertBumperScreenHealthy(ctx, ops, inst, pageXml, pagePng);
   const closeCarouselBtn = findRelatedGroupsCloseButtonNode(pageXml);
   if (closeCarouselBtn) {
     await ops.tap(closeCarouselBtn.bounds.cx, closeCarouselBtn.bounds.cy, 900);
@@ -777,8 +779,15 @@ export class BluestacksGroupBumperRunner {
         if (isFatalDeviceOrStopError(err, signal)) throw err;
       }
     }
+    if (!signal.aborted) await returnToFbLiteHome(ops);
     return { bumped, attempted };
   };
-  run: BluestacksBumperRunnerPort['run'] = (id, gs, ps, s, sig, cb, mode = 'group', opts) =>
-    runFeedBumperFlow(this.context(), id, gs, ps, s, sig, cb, mode, opts);
+  run: BluestacksBumperRunnerPort['run'] = async (id, gs, ps, s, sig, cb, mode = 'group', opts) => {
+    const ctx = this.context();
+    await runFeedBumperFlow(ctx, id, gs, ps, s, sig, cb, mode, opts);
+    const usedInst = runInstByCtx.get(ctx);
+    if (usedInst && !sig.aborted) {
+      await returnToFbLiteHome(createScreenOps(this.devices, this.ocr, usedInst, sig));
+    }
+  };
 }

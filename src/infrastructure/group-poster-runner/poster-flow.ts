@@ -3,6 +3,10 @@ import { type GroupPosterBrowserCallbacks } from '../../application/group-poster
 import type { CompatibleRepository } from '../../domain/persistence.js';
 import { isLocalAvatar, isPlaceholderTargetName } from '../../shared/group-bumper.js';
 import {
+  navigateViaFacebookUI,
+  probeFacebookNavCapabilities,
+} from '../active-account-runtime/facebook-spa-navigator.js';
+import {
   checkGroupPendingOrQuestions,
   FacebookGroupSessionHelper,
 } from '../facebook-group-session.js';
@@ -12,13 +16,16 @@ import type { SqliteGroupBumperRepository } from '../group-bumper-store.js';
 import { dismissFeatureInterventionDialogIfPresent } from '../group-inviter-effects.js';
 import { openAndFillPosterComposer } from './poster-composer.js';
 import {
+  createPosterSpaContext,
   readCheckedPosterSurface,
+  returnPosterToHomeSmoothly,
   searchAndEnterPosterGroup,
+  tryEnterPosterLeftRailGroup,
   type PosterExecOp,
   type PosterIdentityMeta,
   type PosterOpContext,
 } from './poster-support.js';
-export { openAndFillPosterComposer };
+export { openAndFillPosterComposer, returnPosterToHomeSmoothly };
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export async function preparePosterTargetSurface(input: {
   getPage: () => Page;
@@ -64,13 +71,25 @@ export async function preparePosterTargetSurface(input: {
   let resolvedGroupAvatar: string | null = null;
   if (isPageTimeline) {
     callbacks.status(`正在打开专页时间线 · ${effectiveGroupName}`);
-    await execOp('打开小组页面', async () => {
-      await getPage().goto('https://www.facebook.com/', {
-        waitUntil: 'domcontentloaded',
-        timeout: 30000,
+    const caps = await probeFacebookNavCapabilities(getPage()).catch(() => null);
+    let navigatedViaSpa = false;
+    if (caps?.onFacebook) {
+      const { signal, spaGuard, spaExecOp } = createPosterSpaContext(execOp, guard);
+      const navRes = await navigateViaFacebookUI(spaExecOp, getPage(), spaGuard, signal, 'home', {
+        capabilities: caps,
+        fallbackUrl: '',
+      }).catch(() => null);
+      navigatedViaSpa = navRes?.status === 'navigated' && navRes.method !== 'fallback_goto';
+    }
+    if (!navigatedViaSpa) {
+      await execOp('打开小组页面', async () => {
+        await getPage().goto('https://www.facebook.com/', {
+          waitUntil: 'domcontentloaded',
+          timeout: 30000,
+        });
+        return getPage().url();
       });
-      return getPage().url();
-    });
+    }
     await paceWait(1200);
     surface = await readCheckedPosterSurface(getPage(), { groupId: '-', pageId: accountId }, guard);
     return {
@@ -83,9 +102,14 @@ export async function preparePosterTargetSurface(input: {
   }
   callbacks.status(`正在搜索小组 · ${effectiveGroupName}`);
   const directUrl = `https://www.facebook.com/groups/${encodeURIComponent(rawGroupId)}/`;
-  let enteredGroup = false;
-  let enteredViaDirectOrId = false;
-  if (!isPlaceholderTargetName(effectiveGroupName, rawGroupId)) {
+  let { enteredGroup, enteredViaDirectOrId } = await tryEnterPosterLeftRailGroup({
+    getPage,
+    rawGroupId,
+    effectiveGroupName,
+    guard,
+    execOp,
+  });
+  if (!enteredGroup && !isPlaceholderTargetName(effectiveGroupName, rawGroupId)) {
     ({ enteredGroup, enteredViaDirectOrId } = await searchAndEnterPosterGroup({
       getPage,
       rawGroupId,

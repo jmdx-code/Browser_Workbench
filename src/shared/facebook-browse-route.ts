@@ -1,4 +1,4 @@
-type FacebookBrowseType = 'feed' | 'video' | 'marketplace' | 'friends';
+export type FacebookBrowseType = 'feed' | 'video' | 'marketplace' | 'friends' | 'groups';
 type FacebookAbnormalAccountReason =
   | 'FACEBOOK_ACCOUNT_VERIFICATION_REQUIRED'
   | 'FACEBOOK_ACCOUNT_RESTRICTED'
@@ -33,6 +33,14 @@ export const FACEBOOK_FRIEND_CONFIRM_CSS = '[data-wb-friend-confirm="1"]';
 export const FACEBOOK_FRIEND_ADD_CSS = '[data-wb-friend-add="1"]';
 export const FACEBOOK_BROWSE_LIKE_CSS = '[data-wb-browse-like="1"]';
 export const FACEBOOK_BROWSE_DIALOG_DISMISS_CSS = '[data-wb-browse-dialog-dismiss="1"]';
+export const FACEBOOK_SPA_NAV_ATTR = 'data-wb-spa-nav';
+export const FACEBOOK_DETOUR_LINK_ATTR = 'data-wb-detour-url';
+export const FACEBOOK_GROUP_JOIN_CSS = '[data-wb-group-join="1"]';
+export const FACEBOOK_MICRO_SEE_MORE_CSS = '[data-wb-micro-seemore="1"]';
+export const FACEBOOK_MICRO_PHOTO_CSS = '[data-wb-micro-photo="1"]';
+export const FACEBOOK_MICRO_COMMENT_BTN_CSS = '[data-wb-micro-comment="1"]';
+export const FACEBOOK_MICRO_SHARE_BTN_CSS = '[data-wb-micro-share="1"]';
+export const FACEBOOK_STORY_TRAY_ITEM_CSS = '[data-wb-story-item="1"]';
 const RESERVED_DETOUR_SEGMENTS = new Set(
   'login login.php recover checkpoint disabled suspended account_status restriction groups messages settings help privacy policies ads business marketplace watch reels reel stories friends events pages search photo photo.php photos videos video.php permalink.php posts bookmarks notifications memories saved gaming hashtag share sharer sharer.php l.php ajax api dialog profile.php post composer feed home.php index.php logout.php reg r.php fundraisers live offers jobs weather crisisresponse professional_dashboard latest me menu directory legal about careers developers communitystandards support p'.split(
     ' ',
@@ -142,6 +150,12 @@ export function facebookBrowseSurface(value: string): FacebookBrowseType | null 
     return 'marketplace';
   if (/^\/friends(?:\/(?:requests|suggestions))?\/?$/.test(p) && !url.search && !url.hash)
     return 'friends';
+  if (
+    /^\/groups(?:\/(?:feed|discover|joins|(?!create(?:\/|$)|notifications(?:\/|$)|settings(?:\/|$))(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2}){1,160}))?\/?$/i.test(
+      p,
+    )
+  )
+    return 'groups';
   return null;
 }
 interface MarketplaceFilter {

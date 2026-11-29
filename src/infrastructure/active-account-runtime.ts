@@ -18,7 +18,12 @@ import { executeDirectPostStep } from './facebook-direct-publisher.js';
 import type { KernelBridge } from './kernel-bridge.js';
 import type { WorkspaceStorePort } from './persistence-port.js';
 import { executeBrowseStep } from './active-account-runtime/browse-step-executor.js';
+import {
+  createSessionNavContext,
+  type SessionNavContext,
+} from './active-account-runtime/facebook-spa-navigator.js';
 import type { z } from 'zod';
+export type { SessionNavContext };
 export interface ActiveAccountRuntimeOptions {
   readonly workboard: Workboard;
   readonly store: WorkspaceStorePort;
@@ -40,6 +45,7 @@ export interface ActiveAccountRuntimeOptions {
     post?: () => boolean;
     story?: () => boolean;
     friends?: () => boolean;
+    groups?: () => boolean;
   };
   readonly beforeStart?: () => void;
 }
@@ -86,6 +92,7 @@ export class ActiveAccountRuntime implements TaskExecutionPort {
     if (!this.options.executionAcceptance?.friends || this.options.executionAcceptance.friends()) {
       types.push('friends');
     }
+    if (await this.supportsFeature('groups')) types.push('groups');
     const postReady = await this.supportsFeature('post');
     const storyReady = await this.supportsFeature('story');
     if (postReady || storyReady) types.push('post');
@@ -245,6 +252,7 @@ export class ActiveAccountRuntime implements TaskExecutionPort {
               signal,
             },
             async (lease) => {
+              const sessionCtx = createSessionNavContext();
               currentPlan = await this.options.store.tasks.bindPlanAccount(
                 currentPlan.id,
                 lease.accountId,
@@ -269,6 +277,7 @@ export class ActiveAccountRuntime implements TaskExecutionPort {
                       dataDirectory: this.options.dataDirectory,
                       uploadCacheRoot: this.options.uploadCacheRoot,
                       claimedSourceKeys: this.claimedSourceKeys,
+                      sessionCtx,
                       onProgress: async (nextProgress) => {
                         try {
                           await this.options.store.tasks.updateStepProgress(
@@ -305,6 +314,7 @@ export class ActiveAccountRuntime implements TaskExecutionPort {
                       currentPlan,
                       step,
                       lease,
+                      sessionCtx,
                     );
                     if (browseResult.kind === 'SKIPPED') {
                       currentPlan = await this.options.store.tasks.skipStepDirect(

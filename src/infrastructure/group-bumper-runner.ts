@@ -358,8 +358,10 @@ export class GroupBumperBrowserAdapter implements BumperRunner {
               initialFeed,
               initialSurface: surface,
             })) === 'quota_reached'
-          )
+          ) {
+            if (!callbacks.cancelled()) await session.returnHomeSmoothly?.();
             return;
+          }
         } catch (error) {
           if (session.isCanceledByUserDetach(error))
             throw new BumperFatalError(BUMPER_DEBUGGER_CANCELED_MESSAGE);
@@ -404,6 +406,7 @@ export class GroupBumperBrowserAdapter implements BumperRunner {
         else if (stats.skippedByQuotaPosts > 0)
           callbacks.status('已完成 · 0 次（目标帖均已顶过或冷却中）');
       }
+      if (!callbacks.cancelled()) await session.returnHomeSmoothly?.();
     } catch (runErr) {
       const effectiveRunErr = session.isCanceledByUserDetach(runErr)
         ? new BumperFatalError(BUMPER_DEBUGGER_CANCELED_MESSAGE)

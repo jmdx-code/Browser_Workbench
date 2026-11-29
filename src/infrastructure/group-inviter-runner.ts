@@ -10,15 +10,26 @@ import type { Core } from '../bridge/core.js';
 import type { Awaitable } from '../domain/persistence.js';
 import { failError } from '../domain/workspace.js';
 import { devDiag } from '../shared/dev-diagnostics.js';
-import { isLocalAvatar } from '../shared/group-bumper.js';
+import { FACEBOOK_SPA_NAV_ATTR } from '../shared/facebook-browse-route.js';
+import { isLocalAvatar, isPlaceholderTargetName } from '../shared/group-bumper.js';
 import type { InviterGroupRow } from '../shared/group-inviter.js';
 import { kernelOperationPending } from '../shared/kernel-state.js';
+import {
+  performNaturalSearch,
+  probeFacebookNavCapabilities,
+  returnToHomeSmoothly,
+  type SpaNavExecOp,
+} from './active-account-runtime/facebook-spa-navigator.js';
 import {
   FacebookGroupSessionHelper,
   reportGlobalRouteAbnormalIfNeeded,
 } from './facebook-group-session.js';
 import { invitationDigest, prepareFacebookWorkspace } from './facebook-workspace-preparation.js';
 import { fetchAndLocalizeAvatar } from './group-bumper-avatar.js';
+import {
+  isFacebookGroupRootUrl,
+  markGroupRootLinkInScope,
+} from './group-poster-runner/poster-support.js';
 import {
   dismissFeatureInterventionDialogIfPresent,
   groupInvitationEffect,
@@ -451,11 +462,116 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
       if (callbacks.isCancelled(profileId)) return;
       if (!atGroup()) {
         await callbacks.setProfileStatus(profileId, `打开小组 · ${group.groupName.slice(0, 12)}`);
+        const directGroupUrl = `https://www.facebook.com/groups/${encodeURIComponent(group.groupId)}/`;
+        const isTargetGroupUrl = (rawUrl: string): boolean => {
+          if (isGroupRouteUrl(rawUrl, group.groupId, scopeRef.groupId)) return true;
+          if (!/^\d+$/.test(group.groupId)) {
+            try {
+              const u = new URL(rawUrl);
+              const seg = u.pathname.split('/');
+              return (
+                u.origin === 'https://www.facebook.com' &&
+                seg[1] === 'groups' &&
+                /^\d{5,25}$/.test(seg[2] ?? '')
+              );
+            } catch {
+              return false;
+            }
+          }
+          return false;
+        };
         await this.execBoundOp(conn, boundAccountId, 'enter-group', async () => {
-          await page.goto(`https://www.facebook.com/groups/${encodeURIComponent(group.groupId)}/`, {
-            waitUntil: 'commit',
-            timeout: 30000,
-          });
+          const caps = await probeFacebookNavCapabilities(page).catch(() => null);
+          if (caps?.onFacebook) {
+            const ac = new AbortController();
+            const spaGuard = () => {
+              try {
+                guard();
+              } catch (err) {
+                ac.abort();
+                throw err;
+              }
+            };
+            const spaExecOp: SpaNavExecOp = async (_label, work) => work();
+            const spaDeadline = Date.now() + 8_000;
+            const targetName = isPlaceholderTargetName(group.groupName, group.groupId)
+              ? ''
+              : group.groupName;
+            const tryClickMarkedGroup = async (scope: 'left_nav' | 'main'): Promise<boolean> => {
+              if (Date.now() >= spaDeadline) return false;
+              const matched = await markGroupRootLinkInScope(
+                page,
+                [group.groupId],
+                targetName,
+                scope,
+              );
+              if (!matched || Date.now() >= spaDeadline) return false;
+              try {
+                const loc = page.locator(`[${FACEBOOK_SPA_NAV_ATTR}="1"]`).first();
+                await loc.scrollIntoViewIfNeeded({ timeout: 2_000 }).catch(() => {});
+                await loc.click({ timeout: 3_500 });
+              } catch {
+                spaGuard();
+                return false;
+              }
+              const waitMs = Math.min(3_500, Math.max(250, spaDeadline - Date.now()));
+              return page
+                .waitForURL((u) => isTargetGroupUrl(u.href) || isFacebookGroupRootUrl(u), {
+                  timeout: waitMs,
+                })
+                .then(() => isTargetGroupUrl(page.url()))
+                .catch(() => isTargetGroupUrl(page.url()));
+            };
+            let enteredViaSpa = await tryClickMarkedGroup('left_nav');
+            if (!enteredViaSpa && targetName && Date.now() + 1_500 < spaDeadline) {
+              const currentPath = (() => {
+                try {
+                  return new URL(page.url()).pathname;
+                } catch {
+                  return '';
+                }
+              })();
+              const searchScope = /^\/groups(?:\/|$)/i.test(currentPath) ? 'groups' : 'global';
+              const remainingSearchMs = Math.max(500, spaDeadline - Date.now());
+              let searchTimer: ReturnType<typeof setTimeout> | undefined;
+              const searched = await Promise.race([
+                performNaturalSearch(
+                  spaExecOp,
+                  page,
+                  spaGuard,
+                  ac.signal,
+                  searchScope,
+                  targetName,
+                ).catch(() => {
+                  spaGuard();
+                  return false;
+                }),
+                new Promise<boolean>((resolve) => {
+                  searchTimer = setTimeout(() => {
+                    ac.abort();
+                    resolve(false);
+                  }, remainingSearchMs);
+                }),
+              ]).finally(() => {
+                if (searchTimer !== undefined) clearTimeout(searchTimer);
+              });
+              if (searched && Date.now() + 500 < spaDeadline) {
+                const pollEnd = Math.min(spaDeadline, Date.now() + 2_000);
+                while (Date.now() < pollEnd && !enteredViaSpa) {
+                  spaGuard();
+                  enteredViaSpa = await tryClickMarkedGroup('main');
+                  if (enteredViaSpa) break;
+                  await sleep(250);
+                }
+              }
+            }
+          }
+          if (!isTargetGroupUrl(page.url())) {
+            await page.goto(directGroupUrl, {
+              waitUntil: 'commit',
+              timeout: 30000,
+            });
+          }
         });
       }
       const pageMeta = await readGroupCoverAndTitle(page);
@@ -532,6 +648,74 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
         selectRecipient: this.selectRecipient.bind(this),
         releaseSelections: this.releaseSelections.bind(this),
       });
+      if (!callbacks.isCancelled(profileId) && typeof conn.execute === 'function') {
+        try {
+          const ac = new AbortController();
+          const spaGuard = () => {
+            try {
+              guard();
+            } catch (err) {
+              ac.abort();
+              throw err;
+            }
+          };
+          const homeExecOp: SpaNavExecOp = async (spaLabel, work) => {
+            spaGuard();
+            const ctx = await conn.context(boundAccountId);
+            if (!ctx) return undefined as never;
+            const operationId = randomUUID();
+            const binding = {
+              ...ctx,
+              operationId,
+              jobId: scopeRef.jobId,
+              stepId: scopeRef.stepId,
+              actionDigest: invitationDigest(
+                `return-home:${spaLabel}`,
+                boundAccountId,
+                operationId,
+              ),
+            };
+            const homeFence = async () => {
+              spaGuard();
+              const st = await readVerifiedInviteState(page, spaGuard, true);
+              if (st.accountId !== boundAccountId)
+                failError(
+                  'GROUP_INVITER_ACCOUNT_CHANGED',
+                  '当前登录账号已变化，已停止本次邀请；请检查浏览器中的实际账号',
+                  409,
+                );
+            };
+            const execRes = await conn.execute(
+              binding,
+              async () => {
+                try {
+                  return await work();
+                } catch {
+                  spaGuard();
+                  return undefined as never;
+                }
+              },
+              homeFence,
+              async () => {
+                await conn.close(scopeRef.stopId);
+              },
+            );
+            await conn.reconcile(binding, {
+              id: randomUUID(),
+              outcome: 'VERIFIED',
+              evidenceDigest: createHash('sha256')
+                .update(JSON.stringify({ binding, label: 'return-home', spaLabel }))
+                .digest('hex'),
+            });
+            return execRes.value;
+          };
+          await returnToHomeSmoothly(homeExecOp, page, spaGuard, ac.signal, {
+            fallbackUrl: 'https://www.facebook.com/',
+          });
+        } catch {
+          // Best-effort non-fatal Home return
+        }
+      }
     } catch (runErr) {
       await reportGlobalRouteAbnormalIfNeeded({
         profileId,

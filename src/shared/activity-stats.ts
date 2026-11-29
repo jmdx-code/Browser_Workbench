@@ -25,6 +25,8 @@ export const ActivitySummaryTotalsSchema = strictObj({
   activeDurationMs: NonNegInt,
   activeLikes: NonNegInt,
   activeFriends: NonNegInt,
+  storyShares: NonNegInt.optional(),
+  groupJoins: NonNegInt.optional(),
   failures: NonNegInt,
   totalActions: NonNegInt,
 });
@@ -39,6 +41,8 @@ export const emptyActivityTotals = (): ActivitySummaryTotals => ({
   activeDurationMs: 0,
   activeLikes: 0,
   activeFriends: 0,
+  storyShares: 0,
+  groupJoins: 0,
   failures: 0,
   totalActions: 0,
 });
@@ -59,6 +63,8 @@ export const AccountActivityRowSchema = strictObj({
   activeDurationMs: NonNegInt,
   activeLikes: NonNegInt,
   activeFriends: NonNegInt,
+  storyShares: NonNegInt.optional(),
+  groupJoins: NonNegInt.optional(),
   failures: NonNegInt,
   totalActions: NonNegInt,
   lastActiveAt: NonNegInt.nullable(),
@@ -106,6 +112,8 @@ export interface RecordDailyActivityInput {
   durationMsDelta?: number;
   likesDelta?: number;
   friendsDelta?: number;
+  storySharesDelta?: number;
+  groupJoinsDelta?: number;
   actionsDelta?: number;
   at?: number;
 }

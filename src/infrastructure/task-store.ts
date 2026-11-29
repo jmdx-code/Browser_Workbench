@@ -292,6 +292,8 @@ export class SqliteTaskRepository implements TaskRepository {
       | 'RESOURCE_EXHAUSTED'
       | 'FEATURE_UNAVAILABLE'
       | 'MARKETPLACE_UNAVAILABLE'
+      | 'FRIENDS_UNAVAILABLE'
+      | 'GROUPS_UNAVAILABLE'
       | 'USER_STOP',
     dependencyStepId?: string,
   ): TC.Plan => Ops.skipTaskStepDirect(this.ctx(), id, stepId, reason, dependencyStepId);

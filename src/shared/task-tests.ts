@@ -6,6 +6,7 @@ import {
   addIssue,
   browseFields,
   feedDetourFields,
+  groupsFields,
   intRange,
   optBool,
   priceField,
@@ -31,6 +32,7 @@ const TEST_MODULE_ROWS = [
   ['marketplace', '浏览商城', '浏览商品列表、打开详情并返回；可选关键词和价格。', 'marketplace'],
   ['friends', '接受好友请求', '进入好友请求页面，按指定数量或全部确认通过好友请求。', 'friends'],
   ['add_friends', '加推荐好友', '进入推荐好友页面，按指定数量发送加好友请求。', 'friends'],
+  ['groups', '浏览小组', '进入小组动态流、巡检已加入小组或发现并加入新小组。', 'groups'],
   ['post', '发布帖子', '文字、单图、多图、视频；在组合中配置资源后运行。', 'post'],
   ['story', '发布快拍', '好友范围的文字、单图或视频快拍；在组合中配置资源后运行。', null],
 ] as const;
@@ -44,9 +46,20 @@ export const TEST_COMBINATION_NOTE = '单项测试工作台：';
 export const TaskTestRequest = strictObj({
   requestId: Id,
   profileIds: z.array(Id).min(1).max(1000),
-  module: z.enum(['feed', 'explore_pages', 'video', 'marketplace', 'friends', 'add_friends']),
+  module: z.enum([
+    'feed',
+    'explore_pages',
+    'video',
+    'marketplace',
+    'friends',
+    'add_friends',
+    'groups',
+  ]),
   ...browseFields,
   ...feedDetourFields,
+  groupBrowseMode: groupsFields.groupBrowseMode,
+  visitMyGroupsCount: groupsFields.visitMyGroupsCount,
+  maxJoins: groupsFields.maxJoins,
   durationMinutes: browseFields.durationMinutes.default(15),
   maxLikes: browseFields.maxLikes.default(0),
   minLikeCount: browseFields.minLikeCount.default(0),
@@ -76,7 +89,7 @@ const pickDefined = <T extends Record<string, unknown>>(obj: T, keys: readonly (
 export function taskTestStep(value: Omit<TestRequest, 'requestId' | 'profileIds'>, id: string) {
   const isFeedLike = value.module === 'feed' || value.module === 'explore_pages',
     zero = 0 as const,
-    keepLikes = isFeedLike || value.module === 'video',
+    keepLikes = isFeedLike || value.module === 'video' || value.module === 'groups',
     common = {
       id,
       durationMinutes: value.durationMinutes,
@@ -102,10 +115,25 @@ export function taskTestStep(value: Omit<TestRequest, 'requestId' | 'profileIds'
       ...pickDefined(value, ['minPrice', 'maxPrice']),
     };
   const sharedBrowse = {
-    ...pickDefined(value, ['likeProbability', 'skipSponsored']),
+    ...pickDefined(value, [
+      'likeProbability',
+      'skipSponsored',
+      'humanization',
+      'mixedReactions',
+      'browseComments',
+      'shareToStoryEnabled',
+      'shareToStoryProbability',
+    ]),
     ...(value.includeKeywords ? { includeKeywords: value.includeKeywords } : {}),
     ...(value.excludeKeywords ? { excludeKeywords: value.excludeKeywords } : {}),
   };
+  if (value.module === 'groups')
+    return {
+      ...common,
+      type: 'groups' as const,
+      ...pickDefined(value, ['groupBrowseMode', 'visitMyGroupsCount', 'maxJoins']),
+      ...sharedBrowse,
+    };
   if (value.module === 'explore_pages')
     return {
       ...common,

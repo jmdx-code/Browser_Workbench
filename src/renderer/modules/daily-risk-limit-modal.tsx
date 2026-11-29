@@ -37,10 +37,12 @@ const RULE_SPECS: ReadonlyArray<
   ['帖', '每日发帖上限', '发帖上限', 'dailyMaxPosts', 200, 10],
   ['邀', '每日邀人上限', '邀人上限', 'dailyMaxInvites', 300, 20],
   ['赞', '每日活跃点赞上限', '点赞上限', 'dailyMaxActiveLikes', 300, 25],
+  ['快', '每日分享快拍上限', '快拍上限', 'dailyMaxStoryShares', 50, 2],
 ];
 const emptyUsage = (targetId: string, rules: DailyRiskLimitRule): TargetDailyUsage => ({
   targetId,
   ...ZERO_DAILY_ACTION_COUNTS,
+  storySharesToday: 0,
   totalActionsToday: 0,
   effectiveLimits: { ...rules },
   hasOverride: false,
@@ -76,6 +78,7 @@ export function DailyRiskLimitModal(p: {
           dailyMaxPosts: bsInit.dailyMaxPosts,
           dailyMaxInvites: bsInit.dailyMaxInvites,
           dailyMaxActiveLikes: bsInit.dailyMaxActiveLikes,
+          dailyMaxStoryShares: bsInit.dailyMaxStoryShares,
           perTargetOverrides: bsInit.perInstanceOverrides ?? {},
         }
       : DEFAULT_DAILY_RISK_LIMIT_SETTINGS,
@@ -161,6 +164,9 @@ export function DailyRiskLimitModal(p: {
   };
   const reachedCount = [...usageById.values()].filter((u) => u.limitReached).length;
   const overrideCount = Object.keys(cfg.perTargetOverrides).length;
+  const totalStoryShares = isBs
+    ? (p.bluestacksState?.dailyUsage?.totalStoryShares ?? 0)
+    : (browserData?.dailyUsage.totalStoryShares ?? 0);
   return (
     <BackdropModal
       label="单号日限额设置"
@@ -195,6 +201,11 @@ export function DailyRiskLimitModal(p: {
             {overrideCount > 0 && (
               <TonePill label={`单号覆盖 ${overrideCount} 个`} color="#255fd6" bg="#e9f0fe" />
             )}
+            <TonePill
+              label={`今日快拍 ${totalStoryShares}`}
+              color={totalStoryShares > 0 ? '#6d28d9' : '#475569'}
+              bg={totalStoryShares > 0 ? '#f5f3ff' : '#f1f5f9'}
+            />
           </div>
           <Btn
             v="primary"
@@ -204,7 +215,7 @@ export function DailyRiskLimitModal(p: {
             {busy ? '保存中…' : '保存全局限额'}
           </Btn>
         </div>
-        <div className="grid grid-cols-5 gap-2 max-[760px]:grid-cols-2">
+        <div className="grid grid-cols-6 gap-2 max-[860px]:grid-cols-3 max-[560px]:grid-cols-2">
           {RULE_SPECS.map(([, label, short, key, max, def]) => (
             <CtrlNum
               key={key}
@@ -245,8 +256,14 @@ export function DailyRiskLimitModal(p: {
         <DataTbl
           headers={[
             '窗口 / 账号',
-            '今日动作 (总/顶/帖/邀/赞)',
-            '生效上限 (总/顶/帖/邀/赞)',
+            <>
+              今日动作 (总/顶/帖/邀/赞)
+              <span className="ml-1 text-[10px] font-medium text-[var(--text-3)]">· 快拍</span>
+            </>,
+            <>
+              生效上限 (总/顶/帖/邀/赞)
+              <span className="ml-1 text-[10px] font-medium text-[var(--text-3)]">· 快拍</span>
+            </>,
             '状态',
             '操作',
           ]}
@@ -266,12 +283,16 @@ export function DailyRiskLimitModal(p: {
                   <strong className="text-[var(--text)]">{stat.totalActionsToday}</strong> /{' '}
                   {stat.groupBumpsToday + stat.pageBumpsToday} / {stat.postsToday} /{' '}
                   {stat.invitesToday} / {stat.activeLikesToday}
+                  <span className="text-[var(--text-3)]"> · {stat.storySharesToday ?? 0}</span>
                 </td>
                 <td
                   className="px-2.5 py-1.5 align-middle font-mono text-[11px] tabular-nums text-[var(--text-3)]"
-                  title="顺序：总动作 / 顶贴 / 发帖 / 邀人 / 活跃点赞（0 表示不限）"
+                  title="顺序：总动作 / 顶贴 / 发帖 / 邀人 / 活跃点赞 · 分享快拍（0 表示不限）"
                 >
-                  {DAILY_RISK_RULE_KEYS.map((k) => ovRule?.[k] ?? cfg[k]).join(' / ')}
+                  {DAILY_RISK_RULE_KEYS.slice(0, 5)
+                    .map((k) => ovRule?.[k] ?? cfg[k])
+                    .join(' / ')}
+                  <span> · {ovRule?.dailyMaxStoryShares ?? cfg.dailyMaxStoryShares}</span>
                   {ovRule && (
                     <span className="ml-1.5 rounded bg-blue-50 px-1 py-0.5 text-[10px] font-sans text-blue-700">
                       单独
@@ -326,7 +347,7 @@ export function DailyRiskLimitModal(p: {
             </span>
             <span className="font-normal text-[var(--text-3)]">留空则沿用上方全局值</span>
           </div>
-          <div className="grid grid-cols-5 gap-2 max-[760px]:grid-cols-2">
+          <div className="grid grid-cols-6 gap-2 max-[860px]:grid-cols-3 max-[560px]:grid-cols-2">
             {RULE_SPECS.map(([, label, , key, max]) => (
               <InFld
                 key={key}

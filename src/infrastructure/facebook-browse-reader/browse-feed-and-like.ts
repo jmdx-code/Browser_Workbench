@@ -1,5 +1,9 @@
 import type {
   FACEBOOK_BROWSE_LIKE_CSS,
+  FACEBOOK_MICRO_COMMENT_BTN_CSS,
+  FACEBOOK_MICRO_PHOTO_CSS,
+  FACEBOOK_MICRO_SEE_MORE_CSS,
+  FACEBOOK_MICRO_SHARE_BTN_CSS,
   FACEBOOK_REEL_NEXT_CSS,
 } from '../../shared/facebook-browse-route.js';
 import type { BrowseRuntime, DOMRecord } from './browse-surfaces.js';
@@ -665,4 +669,274 @@ export function readBrowseLikeTarget(
     .trim()
     .slice(0, 1000);
   return { css: likeCSS, liked, likeCount, sponsored, text };
+}
+export interface BrowseMicroTargets {
+  seeMoreCSS: typeof FACEBOOK_MICRO_SEE_MORE_CSS | null;
+  photoCSS: typeof FACEBOOK_MICRO_PHOTO_CSS | null;
+  commentBtnCSS: typeof FACEBOOK_MICRO_COMMENT_BTN_CSS | null;
+  shareBtnCSS: typeof FACEBOOK_MICRO_SHARE_BTN_CSS | null;
+  storyItemCount: number;
+  postId: string | null;
+  feedbackId: string | null;
+}
+export function readBrowseMicroTargets(
+  rt: BrowseRuntime,
+  feed: BrowseFeedSnapshot,
+  likeTarget: BrowseLikeTarget | null,
+): BrowseMicroTargets {
+  const {
+    homeSurface,
+    reelSurface,
+    feedLikeSurface,
+    record,
+    frames,
+    visibleArea,
+    main,
+    video,
+    canHitCenter,
+  } = rt;
+  const { article, structuralPost } = feed;
+  for (const attr of [
+    'data-wb-micro-seemore',
+    'data-wb-micro-photo',
+    'data-wb-micro-comment',
+    'data-wb-micro-share',
+    'data-wb-story-item',
+  ]) {
+    for (const old of Array.from(document.querySelectorAll(`[${attr}]`))) {
+      old.removeAttribute(attr);
+    }
+  }
+  const activeReelVideo = video ?? (reelSurface ? (rt.videos[0]?.el ?? null) : null);
+  let activeReelContainer: Element | null = null;
+  if (reelSurface && activeReelVideo) {
+    const activeArea = visibleArea(activeReelVideo);
+    const siblingThreshold = Math.max(1000, activeArea * 0.25);
+    for (
+      let parent = activeReelVideo.parentElement;
+      parent && parent !== main && parent !== document.body;
+      parent = parent.parentElement
+    ) {
+      const hasSiblingReelVideo = Array.from(parent.querySelectorAll('video')).some(
+        (v) =>
+          v !== activeReelVideo &&
+          (visibleArea(v) >= siblingThreshold || v.getBoundingClientRect().height >= 200),
+      );
+      if (hasSiblingReelVideo) break;
+      activeReelContainer = parent;
+    }
+    activeReelContainer ??= activeReelVideo.parentElement;
+  }
+  const scopeRoot = feedLikeSurface
+    ? (structuralPost?.root ?? article?.el ?? null)
+    : reelSurface && activeReelVideo
+      ? activeReelContainer
+      : null;
+
+  let seeMoreCSS: typeof FACEBOOK_MICRO_SEE_MORE_CSS | null = null;
+  let photoCSS: typeof FACEBOOK_MICRO_PHOTO_CSS | null = null;
+  let commentBtnCSS: typeof FACEBOOK_MICRO_COMMENT_BTN_CSS | null = null;
+  let shareBtnCSS: typeof FACEBOOK_MICRO_SHARE_BTN_CSS | null = null;
+  let postId: string | null = null;
+  let feedbackId: string | null = null;
+
+  const isSponsoredRoot = (root: Element): boolean =>
+    Boolean(
+      likeTarget?.sponsored ||
+      root.querySelector(
+        'a[href*="/ads/about"],a[aria-label*="Sponsored" i],a[aria-label*="赞助"],a[aria-label*="贊助"],a[aria-label*="广告"],a[aria-label*="廣告"]',
+      ) !== null ||
+      Array.from(root.querySelectorAll('span,a'))
+        .slice(0, 36)
+        .some((el) =>
+          /^(?:Sponsored|赞助内容|贊助內容|赞助|贊助|广告|廣告)$/i.test(
+            (el.textContent || '').trim(),
+          ),
+        ),
+    );
+
+  if (scopeRoot) {
+    const sponsored = isSponsoredRoot(scopeRoot);
+    const isEnabled = (el: Element) =>
+      el.getAttribute('aria-disabled') !== 'true' && !el.hasAttribute('disabled');
+
+    if (feedLikeSurface) {
+      const seeMoreRx =
+        /^(?:See\s+more|Read\s+more|查看更多|顯示更多|显示更多|展開|展开|Xem\s+thêm|ดูเพิ่มเติม|ပိုမိုကြည့်ရှုရန်)$/iu;
+      const seeMoreBtn = Array.from(scopeRoot.querySelectorAll('[role="button"], button'))
+        .slice(0, 80)
+        .find((el) => {
+          if (
+            !isEnabled(el) ||
+            visibleArea(el) <= 0 ||
+            el.closest('[role="article"] [role="article"]')
+          )
+            return false;
+          const lbl = (el.getAttribute('aria-label') || el.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          return seeMoreRx.test(lbl) && canHitCenter(el);
+        });
+      if (seeMoreBtn) {
+        seeMoreBtn.setAttribute('data-wb-micro-seemore', '1');
+        seeMoreCSS = '[data-wb-micro-seemore="1"]';
+      }
+
+      const photoTarget = Array.from(scopeRoot.querySelectorAll('a[href], [role="link"]'))
+        .slice(0, 40)
+        .find((el) => {
+          if (visibleArea(el) < 10_000 || el.closest('[data-ad-rendering-role="profile_name"]'))
+            return false;
+          const href = el instanceof HTMLAnchorElement ? el.href : el.getAttribute('href') || '';
+          const img = el.querySelector('img');
+          if (!(img instanceof HTMLImageElement) || !img.complete || img.naturalWidth < 120)
+            return false;
+          if (!/\/photo|fbid=|set=pcb\.|set=a\./i.test(href) && visibleArea(img) < 16_000)
+            return false;
+          return canHitCenter(el);
+        });
+      if (photoTarget) {
+        photoTarget.setAttribute('data-wb-micro-photo', '1');
+        photoCSS = '[data-wb-micro-photo="1"]';
+      }
+    }
+
+    const hasVisibleBox = (el: Element) => {
+      if (rt.isElementHiddenByAncestor?.(el)) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      const st = getComputedStyle(el);
+      return (
+        st.display !== 'none' &&
+        st.visibility !== 'hidden' &&
+        Number.parseFloat(st.opacity || '1') > 0
+      );
+    };
+    const canInteractBtn = (el: Element) =>
+      isEnabled(el) &&
+      (feedLikeSurface ? hasVisibleBox(el) : visibleArea(el) > 0 && canHitCenter(el));
+
+    const commentExcludeRx = /like|share|send|赞|讚|分享|发送|發送|ကြိုက်|မျှဝေ/i;
+    const commentRx =
+      /^(?:Comment|Comments|Leave\s+a\s+comment|评论|評論|留言|发表评论|發表評論|写评论|寫評論|Bình\s+luận|แสดงความคิดเห็น|မှတ်ချက်|ကွန်မန့်)(?:$|[\s,，·•:：0-9])/iu;
+    const adComment = scopeRoot.querySelector('[data-ad-rendering-role="comment_button"]');
+    const commentBtn =
+      (adComment ? (adComment.closest('[role="button"], button') ?? adComment) : null) ??
+      Array.from(scopeRoot.querySelectorAll('[role="button"], button'))
+        .slice(0, 100)
+        .find((el) => {
+          if (!canInteractBtn(el)) return false;
+          const aria = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if ((aria && commentExcludeRx.test(aria)) || (txt && commentExcludeRx.test(txt)))
+            return false;
+          if ((aria && commentRx.test(aria)) || (txt && commentRx.test(txt))) return true;
+          return frames(el, 32).some((f) => /CometUFICommentButton|UFI.*Comment/i.test(f.name));
+        });
+    if (commentBtn && canInteractBtn(commentBtn)) {
+      commentBtn.setAttribute('data-wb-micro-comment', '1');
+      commentBtnCSS = '[data-wb-micro-comment="1"]';
+    }
+
+    if (!sponsored) {
+      const shareExcludeRx = /like|comment|赞|讚|评论|評論|ကြိုက်|မှတ်ချက်/i;
+      const shareRx =
+        /^(?:Share|Send\s+this\s+to\s+friends|分享|轉發|转发|Chia\s+sẻ|แชร์|မျှဝေ|ဝေမျှ)(?:$|[\s,，·•:：0-9])/iu;
+      const shareAriaRx =
+        /(?:Send\s+this\s+to\s+friends|分享给好友|分享給好友|将此.+分享|分享到(?:你的)?个人主页)/iu;
+      const adShare = scopeRoot.querySelector('[data-ad-rendering-role="share_button"]');
+      const shareBtn =
+        (adShare ? (adShare.closest('[role="button"], button') ?? adShare) : null) ??
+        Array.from(scopeRoot.querySelectorAll('[role="button"], button'))
+          .slice(0, 100)
+          .find((el) => {
+            if (!canInteractBtn(el)) return false;
+            const aria = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if ((aria && shareExcludeRx.test(aria)) || (txt && shareExcludeRx.test(txt)))
+              return false;
+            if (
+              (aria && (shareRx.test(aria) || shareAriaRx.test(aria))) ||
+              (txt && shareRx.test(txt))
+            )
+              return true;
+            return frames(el, 36).some((f) => /CometUFIShare|ShareButton/i.test(f.name));
+          });
+      if (shareBtn && canInteractBtn(shareBtn)) {
+        shareBtn.setAttribute('data-wb-micro-share', '1');
+        shareBtnCSS = '[data-wb-micro-share="1"]';
+      }
+    }
+
+    if (reelSurface) {
+      postId = /^\/reel\/(\d{5,30})\/?/i.exec(location.pathname)?.[1] ?? null;
+    } else if (feedLikeSurface) {
+      for (const a of Array.from(scopeRoot.querySelectorAll<HTMLAnchorElement>('a[href]')).slice(
+        0,
+        30,
+      )) {
+        const m =
+          /\/posts\/(\d{5,30})|story_fbid=(\d{5,30})|\/videos\/(\d{5,30})|fbid=(\d{5,30})/.exec(
+            a.href,
+          );
+        const hit = m?.[1] ?? m?.[2] ?? m?.[3] ?? m?.[4];
+        if (hit) {
+          postId = hit;
+          break;
+        }
+      }
+    }
+    const probeEl = shareBtnCSS
+      ? scopeRoot.querySelector(shareBtnCSS)
+      : commentBtnCSS
+        ? scopeRoot.querySelector(commentBtnCSS)
+        : scopeRoot;
+    if (probeEl) {
+      for (const f of frames(probeEl, 64)) {
+        const fb = f.props.feedback;
+        if (record(fb) && typeof fb.__id === 'string' && fb.__id.trim()) {
+          feedbackId = fb.__id.trim();
+        }
+        const st = f.props.story;
+        if (record(st)) {
+          if (!postId && typeof st.post_id === 'string' && st.post_id.trim()) {
+            postId = st.post_id.trim();
+          }
+          if (!feedbackId && record(st.feedback) && typeof st.feedback.__id === 'string') {
+            feedbackId = st.feedback.__id.trim();
+          }
+        }
+        if (postId && feedbackId) break;
+      }
+    }
+  }
+
+  let storyItemCount = 0;
+  if (homeSurface && main) {
+    const storyCandidates = Array.from(
+      main.querySelectorAll<HTMLElement>('a[href*="/stories/"], [role="link"]'),
+    )
+      .slice(0, 60)
+      .filter((el) => {
+        if (visibleArea(el) < 1_500 || !canHitCenter(el)) return false;
+        const href = el instanceof HTMLAnchorElement ? el.href : el.getAttribute('href') || '';
+        if (/\/stories\/create/i.test(href)) return false;
+        if (/\/stories\//i.test(href)) return true;
+        return frames(el, 28).some((f) => /StoriesTray|StoryCard|CometStoriesTray/i.test(f.name));
+      });
+    for (const card of storyCandidates.slice(0, 6)) {
+      card.setAttribute('data-wb-story-item', '1');
+      storyItemCount += 1;
+    }
+  }
+
+  return {
+    seeMoreCSS,
+    photoCSS,
+    commentBtnCSS,
+    shareBtnCSS,
+    storyItemCount,
+    postId,
+    feedbackId,
+  };
 }

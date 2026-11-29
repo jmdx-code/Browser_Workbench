@@ -8,6 +8,11 @@ import { isLocalAvatar } from '../../shared/group-bumper.js';
 import { kernelOperationPending } from '../../shared/kernel-state.js';
 import type { Binding } from '../../shared/task-execution.js';
 import {
+  performNaturalSearch,
+  returnToHomeSmoothly,
+  type SpaNavExecOp,
+} from '../active-account-runtime/facebook-spa-navigator.js';
+import {
   assertFacebookPageIdentityReady,
   FacebookGroupSessionHelper,
 } from '../facebook-group-session.js';
@@ -76,6 +81,7 @@ export interface BumperSessionRuntime {
   paceWait: (ms: number) => Promise<void>;
   navigate: (url: string) => Promise<string>;
   searchViaInputOrUrl: (query: string, fallbackSearchUrl: string) => Promise<void>;
+  returnHomeSmoothly?: () => Promise<void>;
   updateAvatar: (kind: 'groups' | 'pages', id: string, rawUrl: string) => Promise<void>;
   updateMetadata: (
     kind: 'groups' | 'pages',
@@ -592,6 +598,32 @@ export async function createBumperSessionRuntime(
           );
         },
       );
+  const createSpaContext = () => {
+    const ac = new AbortController();
+    const spaGuard = () => {
+      try {
+        guard();
+      } catch (err) {
+        ac.abort();
+        throw err;
+      }
+    };
+    const spaExecOp: SpaNavExecOp = async (label, work) =>
+      op(
+        label.includes('search') ? '打开搜索结果' : '打开小组页面',
+        async () => {
+          try {
+            return await work();
+          } catch (err) {
+            if (isBumperFatal(err)) throw err;
+            spaGuard();
+            return undefined as never;
+          }
+        },
+        async () => true,
+      );
+    return { signal: ac.signal, spaGuard, spaExecOp };
+  };
   const searchViaInputOrUrl = async (query: string, fallbackSearchUrl: string) => {
     const searchSelector = [
       '[role="banner"] input[type="search"]',
@@ -604,6 +636,14 @@ export async function createBumperSessionRuntime(
       '[role="banner"] input[placeholder*="搜索"]',
       '[role="banner"] input[placeholder*="搜尋"]',
     ].join(', ');
+    const isSearchLanded = () => {
+      try {
+        const landed = new URL(getPage().url());
+        return landed.origin === 'https://www.facebook.com' && /search/i.test(landed.pathname);
+      } catch {
+        return false;
+      }
+    };
     let typed = false;
     try {
       const hasVisibleInput = await getPage()
@@ -617,7 +657,22 @@ export async function createBumperSessionRuntime(
           return false;
         }, searchSelector)
         .catch(() => false);
-      if (hasVisibleInput === true) {
+      const scope = fallbackSearchUrl.includes('/groups/search/') ? 'groups' : 'global';
+      const { signal, spaGuard, spaExecOp } = createSpaContext();
+      const naturalUsed = await performNaturalSearch(
+        spaExecOp,
+        getPage(),
+        spaGuard,
+        signal,
+        scope,
+        query,
+      ).catch((err) => {
+        if (isBumperFatal(err)) throw err;
+        return false;
+      });
+      if (naturalUsed && isSearchLanded()) {
+        typed = true;
+      } else if (hasVisibleInput === true) {
         await op(
           '打开搜索结果',
           async () => {
@@ -647,13 +702,25 @@ export async function createBumperSessionRuntime(
           },
           async () => true,
         );
-        const landed = new URL(getPage().url());
-        typed = landed.origin === 'https://www.facebook.com' && /search/i.test(landed.pathname);
+        typed = isSearchLanded();
       }
     } catch (err) {
       if (isBumperFatal(err)) throw err;
     }
     if (!typed) await navigate(fallbackSearchUrl);
+  };
+  const returnHomeSmoothly = async (): Promise<void> => {
+    try {
+      if (callbacks.cancelled()) return;
+      const activePage = page;
+      if (!activePage) return;
+      const { signal, spaGuard, spaExecOp } = createSpaContext();
+      await returnToHomeSmoothly(spaExecOp, activePage, spaGuard, signal, {
+        fallbackUrl: 'https://www.facebook.com/',
+      });
+    } catch {
+      // Best-effort non-fatal Home return
+    }
   };
   return {
     runId,
@@ -673,6 +740,7 @@ export async function createBumperSessionRuntime(
     paceWait,
     navigate,
     searchViaInputOrUrl,
+    returnHomeSmoothly,
     updateAvatar,
     updateMetadata,
     getOperationContext: () => operationContext,

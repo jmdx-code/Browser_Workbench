@@ -1,4 +1,5 @@
 import type { z } from 'zod';
+import type { Step } from '../shared/contracts.js';
 import type { TaskProgress, TaskStepBudget } from '../shared/task-contracts.js';
 type Budget = z.infer<typeof TaskStepBudget>;
 const duration = (milliseconds: number) => {
@@ -28,13 +29,35 @@ export function TaskProgressView({
   maxLikes,
   compact = false,
 }: {
-  type: 'feed' | 'video' | 'marketplace' | 'post' | 'friends';
+  type: Step['type'];
   friendAction?: 'accept' | 'add_suggested' | undefined;
   progress: z.infer<typeof TaskProgress>;
   budget?: Budget;
   maxLikes?: number;
   compact?: boolean;
 }) {
+  const joinedGroups = progress.joinedGroups ?? 0;
+  const storyShares = progress.storyShares ?? 0;
+  const extraBadges = (
+    <>
+      {joinedGroups > 0 && (
+        <span
+          className="shrink-0 rounded bg-teal-50 px-1 py-px text-[10px] leading-none font-semibold whitespace-nowrap text-teal-700"
+          title={`已加入 ${joinedGroups} 个小组`}
+        >
+          加群 {joinedGroups}
+        </span>
+      )}
+      {storyShares > 0 && (
+        <span
+          className="shrink-0 rounded bg-violet-50 px-1 py-px text-[10px] leading-none font-semibold whitespace-nowrap text-violet-700"
+          title={`已分享 ${storyShares} 次快拍`}
+        >
+          快拍 {storyShares}
+        </span>
+      )}
+    </>
+  );
   if (type === 'friends') {
     const accepted = progress.accepted ?? 0;
     const maximum = budget?.kind === 'friends' ? budget.count : null;
@@ -47,9 +70,10 @@ export function TaskProgressView({
         : `${prefix}${accepted} ${unit}（全部）`;
     return (
       <span
-        className={`task-progress flex items-center tabular-nums ${compact ? 'compact gap-1.5 text-[11px]' : 'gap-2'}`}
+        className={`task-progress flex items-center tabular-nums ${compact ? 'compact shrink-0 gap-1 text-[11px]' : 'gap-2'}`}
       >
         <span>{label}</span>
+        {extraBadges}
         {maximum !== null && !compact && <MiniBar max={maximum} value={accepted} label={label} />}
       </span>
     );
@@ -67,14 +91,16 @@ export function TaskProgressView({
   const likesSuffix = showLikes
     ? ` · 赞 ${progress.likes}${maxLikes && maxLikes > 0 ? '/' + maxLikes : ''}`
     : '';
+  const prefix = compact ? '' : type === 'groups' ? '浏览小组 ' : '有效浏览 ';
   const label = post
     ? `${compact ? '' : '确认发布 '}${value}${maximum !== null ? '/' + maximum : ''} 条`
-    : `${compact ? '' : '有效浏览 '}${duration(value)}${maximum !== null ? ' / ' + duration(maximum) : ''}${likesSuffix}`;
+    : `${prefix}${duration(value)}${maximum !== null ? ' / ' + duration(maximum) : ''}${likesSuffix}`;
   return (
     <span
-      className={`task-progress flex items-center tabular-nums ${compact ? 'compact gap-1.5 text-[11px]' : 'gap-2'}`}
+      className={`task-progress flex items-center tabular-nums ${compact ? 'compact shrink-0 gap-1 text-[11px]' : 'gap-2'}`}
     >
       <span>{label}</span>
+      {extraBadges}
       {maximum !== null && !compact && <MiniBar max={maximum} value={value} label={label} />}
     </span>
   );

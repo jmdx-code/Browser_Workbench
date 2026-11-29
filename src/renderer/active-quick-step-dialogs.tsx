@@ -3,12 +3,19 @@ import {
   StartBluestacksActiveInput,
   type BluestacksQuickActiveStepType,
 } from '../shared/bluestacks.js';
-import type { Combination, Step } from '../shared/contracts.js';
+import type { Combination, HumanizationLevel, Step } from '../shared/contracts.js';
 import type { BumperTarget } from '../shared/group-bumper.js';
 import { taskTestModules, TaskTestRequest, type TestRequest } from '../shared/task-tests.js';
 import { api } from './api.js';
 import { Chk, NativeFormDialog, useBusyTask } from './modules/shared/module-ui.js';
-import { Num, StepConfigFields, type FeedModeValue } from './step-config-fields.js';
+import {
+  GroupsBrowseFields,
+  HumanizationStoryFold,
+  Num,
+  StepConfigFields,
+  type FeedModeValue,
+  type GroupBrowseModeValue,
+} from './step-config-fields.js';
 import { UI_COUNT_CHIP, UI_INPUT_SM } from './ui/primitives.js';
 export type BrowseModule = TestRequest['module'];
 export const BROWSER_INSTANT_MODULES = taskTestModules.filter(
@@ -48,6 +55,13 @@ export const BLUESTACKS_QUICK_ACTIONS: ReadonlyArray<ReturnType<typeof bsAct>> =
     'bg-sky-500',
     '按时长或通过上限确认 FB Lite 好友请求（个人号支持）',
     { dur: true, accepts: true },
+  ),
+  bsAct(
+    'groups',
+    '浏览小组',
+    'bg-teal-500',
+    '按设定时长巡游 FB Lite 小组动态、逛已加小组或发现并加入新小组',
+    { dur: true, likes: true },
   ),
   bsAct('post', '发时间线', 'bg-pink-500', '向当前 FB Lite 个人或专页时间线发布文案/本地媒体', {
     comp: true,
@@ -143,6 +157,19 @@ function defaultStepForModule(module: BrowseModule): Step {
       maxLikes: 0,
       minLikeCount: 0,
     };
+  if (module === 'groups')
+    return {
+      id,
+      type: 'groups',
+      durationMinutes: 5,
+      groupBrowseMode: 'mixed',
+      visitMyGroupsCount: 2,
+      maxJoins: 0,
+      maxLikes: 2,
+      minLikeCount: 0,
+      likeProbability: 35,
+      skipSponsored: true,
+    };
   return {
     id,
     type: module === 'video' ? 'video' : 'feed',
@@ -177,7 +204,7 @@ function stepToTestRequest(
       ...(step.minPrice !== undefined ? { minPrice: step.minPrice } : {}),
       ...(step.maxPrice !== undefined ? { maxPrice: step.maxPrice } : {}),
     };
-  if (step.type !== 'feed' && step.type !== 'video') return base;
+  if (step.type !== 'feed' && step.type !== 'video' && step.type !== 'groups') return base;
   const likes = Math.max(0, step.maxLikes);
   return {
     ...base,
@@ -189,6 +216,24 @@ function stepToTestRequest(
           ...(step.includeKeywords ? { includeKeywords: step.includeKeywords } : {}),
           ...(step.excludeKeywords ? { excludeKeywords: step.excludeKeywords } : {}),
           skipSponsored: step.skipSponsored ?? true,
+        }
+      : {}),
+    ...(step.humanization !== undefined ? { humanization: step.humanization } : {}),
+    ...(step.browseComments !== undefined ? { browseComments: step.browseComments } : {}),
+    ...(step.mixedReactions !== undefined ? { mixedReactions: step.mixedReactions } : {}),
+    ...(step.shareToStoryEnabled !== undefined
+      ? { shareToStoryEnabled: step.shareToStoryEnabled }
+      : {}),
+    ...(step.shareToStoryEnabled
+      ? { shareToStoryProbability: step.shareToStoryProbability ?? 5 }
+      : {}),
+    ...(step.type === 'groups'
+      ? {
+          groupBrowseMode: step.groupBrowseMode ?? 'mixed',
+          ...(step.visitMyGroupsCount !== undefined
+            ? { visitMyGroupsCount: step.visitMyGroupsCount }
+            : {}),
+          ...(step.maxJoins !== undefined ? { maxJoins: step.maxJoins } : {}),
         }
       : {}),
     ...(step.type === 'feed' && module === 'explore_pages'
@@ -296,9 +341,21 @@ export function BluestacksQuickStepDialog(p: {
 }) {
   const def =
     BLUESTACKS_QUICK_ACTIONS.find((a) => a.type === p.stepType) ?? BLUESTACKS_QUICK_ACTIONS[0];
-  const [durationMinutes, setDurationMinutes] = useState(p.stepType === 'friends' ? 15 : 3);
+  const isBrowseStep = p.stepType === 'feed' || p.stepType === 'video' || p.stepType === 'groups';
+  const [durationMinutes, setDurationMinutes] = useState(
+    p.stepType === 'friends' ? 15 : p.stepType === 'groups' ? 5 : 3,
+  );
   const [maxLikes, setMaxLikes] = useState(2);
+  const [likeProbability, setLikeProbability] = useState(35);
   const [maxAccepts, setMaxAccepts] = useState(3);
+  const [groupBrowseMode, setGroupBrowseMode] = useState<GroupBrowseModeValue>('mixed');
+  const [visitMyGroupsCount, setVisitMyGroupsCount] = useState(2);
+  const [maxJoins, setMaxJoins] = useState(0);
+  const [humanization, setHumanization] = useState<HumanizationLevel>('standard');
+  const [browseComments, setBrowseComments] = useState(true);
+  const [mixedReactions, setMixedReactions] = useState(true);
+  const [shareToStoryEnabled, setShareToStoryEnabled] = useState(false);
+  const [shareToStoryProbability, setShareToStoryProbability] = useState(5);
   const [caption, setCaption] = useState('');
   const [mediaPath, setMediaPath] = useState('');
   const [closeWindowOnFinish, setCloseWindowOnFinish] = useState(p.defaultCloseWindow);
@@ -313,8 +370,26 @@ export function BluestacksQuickStepDialog(p: {
     const quickStep: Record<string, unknown> = {
       type: p.stepType,
       ...(def?.dur ? { durationMinutes } : {}),
-      ...(def?.likes ? { maxLikes } : {}),
+      ...(def?.likes ? { maxLikes, ...(maxLikes > 0 ? { likeProbability } : {}) } : {}),
       ...(def?.accepts ? { maxAccepts } : {}),
+      ...(p.stepType === 'groups'
+        ? {
+            groupBrowseMode,
+            ...(groupBrowseMode === 'mixed' || groupBrowseMode === 'my_groups'
+              ? { visitMyGroupsCount }
+              : {}),
+            ...(groupBrowseMode === 'mixed' || groupBrowseMode === 'discover' ? { maxJoins } : {}),
+          }
+        : {}),
+      ...(isBrowseStep
+        ? {
+            humanization,
+            browseComments,
+            mixedReactions,
+            shareToStoryEnabled,
+            ...(shareToStoryEnabled ? { shareToStoryProbability } : {}),
+          }
+        : {}),
       ...(p.stepType === 'post' && caption.trim() ? { caption: caption.trim() } : {}),
       ...(def?.comp && mediaPath.trim() ? { mediaPath: mediaPath.trim() } : {}),
     };
@@ -331,7 +406,7 @@ export function BluestacksQuickStepDialog(p: {
     <NativeFormDialog
       ariaLabel={def?.name ?? ''}
       title={def?.name ?? ''}
-      className="w-[min(460px,calc(100vw-32px))]"
+      className="w-[min(480px,calc(100vw-32px))]"
       busy={busy}
       error={error}
       submitLabel={busy ? '启动中…' : '开始执行'}
@@ -342,6 +417,20 @@ export function BluestacksQuickStepDialog(p: {
         <span className={UI_COUNT_CHIP}>{p.instanceIds.length} 台蓝蝶</span>
       </div>
       <div className="grid grid-cols-2 gap-x-3 gap-y-2.5 max-[600px]:grid-cols-1">
+        {p.stepType === 'groups' && (
+          <GroupsBrowseFields
+            groupBrowseMode={groupBrowseMode}
+            visitMyGroupsCount={visitMyGroupsCount}
+            maxJoins={maxJoins}
+            disabled={busy}
+            onChange={(patch) => {
+              if (patch.groupBrowseMode !== undefined) setGroupBrowseMode(patch.groupBrowseMode);
+              if (patch.visitMyGroupsCount !== undefined)
+                setVisitMyGroupsCount(patch.visitMyGroupsCount);
+              if (patch.maxJoins !== undefined) setMaxJoins(patch.maxJoins);
+            }}
+          />
+        )}
         {def?.dur && (
           <Num
             l="浏览时长"
@@ -355,16 +444,30 @@ export function BluestacksQuickStepDialog(p: {
           />
         )}
         {def?.likes && (
-          <Num
-            l="点赞上限"
-            aria="最多点赞次数"
-            u="次"
-            min={0}
-            max={50}
-            val={maxLikes}
-            dis={busy}
-            set={setMaxLikes}
-          />
+          <>
+            <Num
+              l="点赞上限"
+              aria="最多点赞次数"
+              u="次"
+              min={0}
+              max={50}
+              val={maxLikes}
+              dis={busy}
+              set={setMaxLikes}
+            />
+            {maxLikes > 0 && (
+              <Num
+                l="触发概率"
+                aria="单帖触发概率"
+                u="%"
+                min={1}
+                max={100}
+                val={likeProbability}
+                dis={busy}
+                set={setLikeProbability}
+              />
+            )}
+          </>
         )}
         {def?.accepts && (
           <Num
@@ -403,6 +506,26 @@ export function BluestacksQuickStepDialog(p: {
               }
             />
           </label>
+        )}
+        {isBrowseStep && (
+          <HumanizationStoryFold
+            isBs={true}
+            humanization={humanization}
+            browseComments={browseComments}
+            mixedReactions={mixedReactions}
+            shareToStoryEnabled={shareToStoryEnabled}
+            shareToStoryProbability={shareToStoryProbability}
+            disabled={busy}
+            onChange={(patch) => {
+              if (patch.humanization !== undefined) setHumanization(patch.humanization);
+              if (patch.browseComments !== undefined) setBrowseComments(patch.browseComments);
+              if (patch.mixedReactions !== undefined) setMixedReactions(patch.mixedReactions);
+              if (patch.shareToStoryEnabled !== undefined)
+                setShareToStoryEnabled(patch.shareToStoryEnabled);
+              if (patch.shareToStoryProbability !== undefined)
+                setShareToStoryProbability(patch.shareToStoryProbability);
+            }}
+          />
         )}
       </div>
       <Chk

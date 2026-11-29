@@ -16,20 +16,46 @@ import {
   facebookSearchPagesURL,
   FACEBOOK_BROWSE_DIALOG_DISMISS_CSS,
   FACEBOOK_BROWSE_LIKE_CSS,
+  FACEBOOK_DETOUR_LINK_ATTR,
   FACEBOOK_FRIEND_ADD_CSS,
   FACEBOOK_FRIEND_CONFIRM_CSS,
+  FACEBOOK_GROUP_JOIN_CSS,
   FACEBOOK_REEL_NEXT_CSS,
 } from '../../shared/facebook-browse-route.js';
 import type { Plan, Progress, StepInstance } from '../../shared/task-contracts.js';
 import type { BrowserSessionLease } from '../browser-session-lease.js';
+import type { BrowsePage } from '../facebook-browse-reader.js';
+import type { WorkspaceStorePort } from '../persistence-port.js';
 import {
   clickSelector,
   defaultBrowseUrl,
+  defaultSpaDestination,
   navigateBrowseUrl,
   readBrowsePageSafely,
 } from './browse-dom-helpers.js';
-import type { BrowsePage } from '../facebook-browse-reader.js';
-import type { WorkspaceStorePort } from '../persistence-port.js';
+import {
+  createSessionNavContext,
+  navigateViaFacebookUI,
+  performNaturalSearch,
+  probeFacebookNavCapabilities,
+  type FacebookSpaDestination,
+  type SessionNavContext,
+} from './facebook-spa-navigator.js';
+import {
+  backtrackOneReel,
+  browseCommentsReadOnly,
+  expandSeeMore,
+  glanceNotifications,
+  humanHoverAndClick,
+  humanSmoothScroll,
+  peekFriendStory,
+  peekMarketplaceCategoryOrGallery,
+  peekPostPhotoLightbox,
+  performMixedReactionLike,
+  toggleReelFollowingTab,
+  trySharePostToStory,
+} from './human-motion-and-micro-actions.js';
+
 interface FeedDetourState {
   phase: 'home' | 'search' | 'detour';
   detourUrl?: string;
@@ -44,6 +70,20 @@ interface FeedDetourState {
   visitedUrls: Set<string>;
   evaluatedHomeContentIds: Set<string>;
 }
+
+interface GroupsStepState {
+  mode: 'mixed' | 'feed_only' | 'my_groups' | 'discover';
+  phase: 'feed' | 'my_groups' | 'discover';
+  visitTarget: number;
+  maxJoins: number;
+  knownJoinedGroups: Map<string, { url: string; id: string; name: string }>;
+  visitedGroupIds: Set<string>;
+  checkedJoinsPage: boolean;
+  phaseStartedAt: number;
+  phaseDwellMs: number;
+  discoverAttempts: number;
+}
+
 const isTransientContextError = (err: unknown): boolean =>
   /Execution context was destroyed|Cannot find context|frame was detached/i.test(
     err instanceof Error ? err.message : String(err ?? ''),
@@ -57,12 +97,33 @@ const jitterCooldownMs = (mode: string) =>
   mode === 'home'
     ? 16_000 + Math.floor(Math.random() * 18_000)
     : 6_000 + Math.floor(Math.random() * 8_000);
+
+async function navigateSpaOrFallback(
+  lease: BrowserSessionLease,
+  plan: Plan,
+  stepId: string,
+  sessionCtx: SessionNavContext,
+  destination: FacebookSpaDestination,
+  fallbackUrl: string,
+) {
+  return navigateViaFacebookUI(lease.execOp, lease.page, lease.guard, lease.signal, destination, {
+    fallbackUrl,
+    capabilities: sessionCtx.capabilities ?? undefined,
+    profileId: lease.profileId,
+    planId: plan.id,
+    stepId,
+  });
+}
+
 async function handleFeedDetour(
   plan: Plan,
+  stepId: string,
   spec: Extract<Step, { type: 'feed' }>,
   lease: BrowserSessionLease,
   page: BrowsePage,
   detour: FeedDetourState,
+  sessionCtx: SessionNavContext,
+  humanization: 'standard' | 'light' | 'off',
   contentId: string,
   dwell: number,
   dwellTargetMs: number,
@@ -77,6 +138,27 @@ async function handleFeedDetour(
   const isSearchPages = /^\/search\/pages\/?$/i.test(parsedPath);
   const isDetourTimeline = !isSearchPages && facebookFeedDetourURL(page.url);
   const detourDurationMs = detour.detourDurationMs ?? jitterDetourMs(spec.detourDwellSeconds);
+
+  const openDetourUrl = async (url: string) => {
+    if (humanization !== 'off') {
+      const escaped = url.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      await navigateSpaOrFallback(
+        lease,
+        plan,
+        stepId,
+        sessionCtx,
+        {
+          kind: 'selector',
+          selector: `a[${FACEBOOK_DETOUR_LINK_ATTR}="${escaped}"]`,
+          fallbackUrl: url,
+        },
+        url,
+      );
+    } else {
+      await navigateBrowseUrl(lease, url);
+    }
+  };
+
   if (spec.feedMode === 'search_pages' && !detour.searchExhausted && spec.targetPages?.length) {
     const targets = spec.targetPages;
     const curIdx = detour.searchTargetIndex % targets.length;
@@ -126,7 +208,14 @@ async function handleFeedDetour(
         if (await nextSearchTarget(false)) return true;
         detour.searchExhausted = true;
         detour.phase = 'home';
-        await navigateBrowseUrl(lease, 'https://www.facebook.com/');
+        await navigateSpaOrFallback(
+          lease,
+          plan,
+          stepId,
+          sessionCtx,
+          'home',
+          'https://www.facebook.com/',
+        );
         return true;
       }
       return false;
@@ -147,7 +236,14 @@ async function handleFeedDetour(
       detour.detourDurationMs = undefined;
       detour.lastDetourEndedAt = now;
       detour.nextDetourCooldownMs = jitterCooldownMs(spec.feedMode ?? 'home');
-      await navigateBrowseUrl(lease, 'https://www.facebook.com/');
+      await navigateSpaOrFallback(
+        lease,
+        plan,
+        stepId,
+        sessionCtx,
+        'home',
+        'https://www.facebook.com/',
+      );
       return true;
     }
     return false;
@@ -188,36 +284,54 @@ async function handleFeedDetour(
       detour.detourDurationMs = jitterDetourMs(spec.detourDwellSeconds);
       if (detour.visitedUrls.size >= 64) detour.visitedUrls.clear();
       detour.visitedUrls.add(picked.url);
-      await navigateBrowseUrl(lease, picked.url);
+      await openDetourUrl(picked.url);
       return true;
     }
   }
   return false;
 }
+
 export async function executeBrowseStep(
   store: WorkspaceStorePort,
   plan: Plan,
   step: StepInstance,
   lease: BrowserSessionLease,
+  sessionCtxInput?: SessionNavContext,
 ): Promise<
-  { kind: 'COMPLETED'; progress: Progress } | { kind: 'SKIPPED'; reason: 'MARKETPLACE_UNAVAILABLE' }
+  | { kind: 'COMPLETED'; progress: Progress }
+  | {
+      kind: 'SKIPPED';
+      reason: 'MARKETPLACE_UNAVAILABLE' | 'FRIENDS_UNAVAILABLE' | 'GROUPS_UNAVAILABLE';
+    }
 > {
   const spec = step.spec;
   if (spec.type === 'post') throw Error('BROWSE_STEP_REQUIRED');
+  const sessionCtx = sessionCtxInput ?? createSessionNavContext();
+  const humanization: 'standard' | 'light' | 'off' =
+    spec.type === 'feed' || spec.type === 'video' || spec.type === 'groups'
+      ? (spec.humanization ?? 'standard')
+      : 'standard';
+
   const targetDurationMs = spec.durationMinutes * 60_000;
   let effectiveMs = step.progress.effectiveMilliseconds;
   let likes = step.progress.likes;
   let accepted = step.progress.accepted ?? 0;
+  let joinedGroups = step.progress.joinedGroups ?? 0;
+  let storyShares = step.progress.storyShares ?? 0;
   let cursor = step.progress.cursor;
   let baseUrl = defaultBrowseUrl(spec);
+
   const buildProgress = (): Progress => ({
     revision: step.progress.revision,
     effectiveMilliseconds: effectiveMs,
     likes,
     published: 0,
     ...(spec.type === 'friends' ? { accepted } : {}),
+    ...(spec.type === 'groups' ? { joinedGroups } : {}),
+    ...(storyShares > 0 ? { storyShares } : {}),
     cursor,
   });
+
   const diag = (
     event: string,
     extra?: { level?: 'INFO' | 'WARN'; reason?: string; data?: Record<string, unknown> },
@@ -233,12 +347,14 @@ export async function executeBrowseStep(
       ...(extra?.reason ? { reason: extra.reason } : {}),
       ...(extra?.data ? { data: extra.data } : {}),
     });
-  const checkRisk = async (kind: 'active-like' | 'active-friend') =>
+
+  const checkRisk = async (kind: 'active-like' | 'active-friend' | 'story-share' | 'group-join') =>
     store.activityStats
       ? await Promise.resolve(
           store.activityStats.checkBrowserRiskLimit(lease.profileId, kind),
         ).catch(() => ({ allowed: true, reason: null }))
       : { allowed: true, reason: null };
+
   const safeNav = async (url: string) => {
     try {
       await navigateBrowseUrl(lease, url);
@@ -251,7 +367,57 @@ export async function executeBrowseStep(
     await safeNav(url);
     await sleepAbortable(ms, lease.signal);
   };
-  await navAndSleep(baseUrl);
+
+  const probeNavCapsSafely = async () => {
+    try {
+      const probed = await probeFacebookNavCapabilities(lease.page);
+      sessionCtx.capabilities = probed;
+      sessionCtx.isPageIdentity = probed.isPageIdentity;
+    } catch (err) {
+      if (!isTransientContextError(err)) return;
+      diag('BROWSE_CONTEXT_RETRY', { level: 'INFO', reason: 'TRANSIENT_NAV_CONTEXT_LOST' });
+    }
+  };
+
+  if (!sessionCtx.capabilities || !sessionCtx.capabilities.onFacebook) {
+    await probeNavCapsSafely();
+  }
+
+  if (spec.type === 'feed' && spec.feedMode === 'search_pages' && spec.targetPages?.[0]) {
+    await navAndSleep(baseUrl);
+  } else {
+    const initialNav = await navigateSpaOrFallback(
+      lease,
+      plan,
+      step.id,
+      sessionCtx,
+      defaultSpaDestination(spec),
+      baseUrl,
+    );
+    if (initialNav.status === 'unavailable') {
+      diag('BROWSE_STEP_SKIPPED', { reason: initialNav.reason });
+      return { kind: 'SKIPPED', reason: initialNav.reason };
+    }
+    await sleepAbortable(950, lease.signal);
+    if (!sessionCtx.capabilities || !sessionCtx.capabilities.onFacebook) {
+      await probeNavCapsSafely();
+    }
+    if (spec.type === 'marketplace' && spec.keyword.trim()) {
+      const searched = await performNaturalSearch(
+        lease.execOp,
+        lease.page,
+        lease.guard,
+        lease.signal,
+        'marketplace',
+        spec.keyword.trim(),
+      ).catch(() => false);
+      if (searched) {
+        baseUrl = lease.page.url();
+        await sleepAbortable(900, lease.signal);
+      }
+    }
+  }
+
   let contextRetryCount = 0;
   let lastLoopAt = Date.now();
   let lastCheckpointAt = lastLoopAt;
@@ -259,6 +425,7 @@ export async function executeBrowseStep(
   let lastActivityFlushedMs = effectiveMs;
   let lastActivityFlushedLikes = likes;
   let lastActivityFlushedFriends = accepted;
+  let lastActivityFlushedGroupJoins = joinedGroups;
   let browserLikeLimited = false;
   let stuckStartedAt = lastLoopAt;
   let totalStuckStartedAt = lastLoopAt;
@@ -276,8 +443,11 @@ export async function executeBrowseStep(
   let gateLogsEmitted = 0;
   let lastReelScrollCheckKey = '';
   let lastReelScrollY = -1;
+  let toggledReelFollowing = false;
   const evaluatedLikeIds = new Set<string>();
+  const evaluatedMicroIds = new Set<string>();
   const viewedMarketplaceItems = new Set<string>();
+
   const feedDetour: FeedDetourState | null =
     spec.type === 'feed' && facebookFeedDetourEnabled(spec)
       ? {
@@ -291,6 +461,29 @@ export async function executeBrowseStep(
           evaluatedHomeContentIds: new Set<string>(),
         }
       : null;
+
+  const groupsMode = spec.type === 'groups' ? (spec.groupBrowseMode ?? 'mixed') : 'mixed';
+  const groupsState: GroupsStepState | null =
+    spec.type === 'groups'
+      ? {
+          mode: groupsMode,
+          phase:
+            groupsMode === 'discover'
+              ? 'discover'
+              : groupsMode === 'my_groups'
+                ? 'my_groups'
+                : 'feed',
+          visitTarget: spec.visitMyGroupsCount ?? 2,
+          maxJoins: spec.maxJoins ?? 0,
+          knownJoinedGroups: new Map<string, { url: string; id: string; name: string }>(),
+          visitedGroupIds: new Set<string>(),
+          checkedJoinsPage: false,
+          phaseStartedAt: lastLoopAt,
+          phaseDwellMs: 18_000 + Math.floor(Math.random() * 10_000),
+          discoverAttempts: 0,
+        }
+      : null;
+
   const flushProgress = async (force = false) => {
     const now = Date.now();
     if (!force && now - lastCheckpointAt < 5_000 && effectiveMs === lastProgressWrite) return;
@@ -299,7 +492,8 @@ export async function executeBrowseStep(
     const durDelta = Math.max(0, effectiveMs - lastActivityFlushedMs);
     const likesDelta = Math.max(0, likes - lastActivityFlushedLikes);
     const friendsDelta = Math.max(0, accepted - lastActivityFlushedFriends);
-    if (durDelta > 0 || likesDelta > 0 || friendsDelta > 0) {
+    const groupJoinsDelta = Math.max(0, joinedGroups - lastActivityFlushedGroupJoins);
+    if (durDelta > 0 || likesDelta > 0 || friendsDelta > 0 || groupJoinsDelta > 0) {
       try {
         await store.activityStats?.recordDailyActivity({
           carrier: 'browser',
@@ -308,17 +502,20 @@ export async function executeBrowseStep(
           durationMsDelta: durDelta,
           likesDelta,
           friendsDelta,
+          ...(groupJoinsDelta > 0 ? { groupJoinsDelta } : {}),
           at: now,
         });
         lastActivityFlushedMs = effectiveMs;
         lastActivityFlushedLikes = likes;
         lastActivityFlushedFriends = accepted;
+        lastActivityFlushedGroupJoins = joinedGroups;
       } catch {}
     }
     try {
       await store.tasks.updateStepProgress(plan.id, step.id, buildProgress());
     } catch {}
   };
+
   try {
     while (!lease.signal.aborted && effectiveMs < targetDurationMs) {
       lease.guard();
@@ -340,6 +537,7 @@ export async function executeBrowseStep(
       contextRetryCount = 0;
       const abnormal = classifyFacebookAbnormalUrl(page.url);
       if (abnormal) throw Error(abnormal);
+
       if (
         spec.type === 'marketplace' &&
         (facebookMarketplaceUnavailableURL(page.url) || page.marketplaceUnavailable === true)
@@ -348,9 +546,18 @@ export async function executeBrowseStep(
         return { kind: 'SKIPPED', reason: 'MARKETPLACE_UNAVAILABLE' };
       }
       if (facebookPostStoryLandingURL(page.url) && !page.blocked) {
-        await navAndSleep(baseUrl);
+        await navigateSpaOrFallback(
+          lease,
+          plan,
+          step.id,
+          sessionCtx,
+          defaultSpaDestination(spec),
+          baseUrl,
+        );
+        await sleepAbortable(900, lease.signal);
         continue;
       }
+
       const onSurface = facebookBrowseSurfaceForStep(page.url, spec) === spec.type;
       const friendsMismatch =
         spec.type === 'friends' &&
@@ -360,13 +567,25 @@ export async function executeBrowseStep(
         if (now - totalStuckStartedAt > 75_000) throw Error('FACEBOOK_BROWSE_ROUTE_TIMEOUT');
         const backoffMs = Math.min(30_000, 5_000 * Math.pow(2, recoverNavCount));
         if (now - stuckStartedAt >= backoffMs) {
-          await safeNav(baseUrl);
+          const rec = await navigateSpaOrFallback(
+            lease,
+            plan,
+            step.id,
+            sessionCtx,
+            defaultSpaDestination(spec),
+            baseUrl,
+          );
+          if (rec.status === 'unavailable') {
+            diag('BROWSE_STEP_SKIPPED', { reason: rec.reason });
+            return { kind: 'SKIPPED', reason: rec.reason };
+          }
           stuckStartedAt = Date.now();
           recoverNavCount = Math.min(4, recoverNavCount + 1);
         }
         await sleepAbortable(1000, lease.signal);
         continue;
       }
+
       if (page.blocked || !page.ready) {
         if (
           page.ready &&
@@ -382,18 +601,27 @@ export async function executeBrowseStep(
         if (now - totalStuckStartedAt > 90_000) throw Error('FACEBOOK_BROWSE_BLOCKED_TIMEOUT');
         const blockedBackoffMs = Math.min(30_000, 15_000 + recoverNavCount * 10_000);
         if (now - stuckStartedAt >= blockedBackoffMs) {
-          await safeNav(baseUrl);
+          await navigateSpaOrFallback(
+            lease,
+            plan,
+            step.id,
+            sessionCtx,
+            defaultSpaDestination(spec),
+            baseUrl,
+          );
           stuckStartedAt = Date.now();
           recoverNavCount = Math.min(4, recoverNavCount + 1);
         }
         await sleepAbortable(1000, lease.signal);
         continue;
       }
+
       if (!page.visible) {
         await lease.execOp('bring-to-front', async () => {
           await lease.page.bringToFront().catch(() => {});
         });
       }
+
       if (spec.type === 'video' && page.video?.paused && !page.video.ended && page.video.css) {
         const videoCss = page.video.css;
         await lease.execOp('video-play', async () => {
@@ -406,18 +634,26 @@ export async function executeBrowseStep(
             .catch(() => {});
         });
       }
+
       stuckStartedAt = now;
       totalStuckStartedAt = now;
       recoverNavCount = 0;
+
       const surfaceHealthy =
         spec.type === 'video'
           ? Boolean(page.video && !page.video.failed && !page.video.buffering && !page.video.paused)
-          : Boolean(page.contentKey || spec.type === 'feed' || spec.type === 'friends');
+          : Boolean(
+              page.contentKey ||
+              spec.type === 'feed' ||
+              spec.type === 'friends' ||
+              spec.type === 'groups',
+            );
       if (surfaceHealthy) {
         effectiveMs = Math.min(targetDurationMs, effectiveMs + rawDelta);
         await flushProgress(false);
         if (effectiveMs >= targetDurationMs) break;
       }
+
       const contentId = hashKey(
         spec.type === 'video'
           ? page.contentKey || page.video?.source || page.url
@@ -434,6 +670,7 @@ export async function executeBrowseStep(
             : 4_500 + Math.floor(Math.random() * 4_500));
       } else dwellObservations = Math.min(10, dwellObservations + 1);
       const dwell = now - dwellSince;
+
       if (spec.type === 'friends') {
         const isAdd = spec.friendAction === 'add_suggested';
         const btnCss = isAdd ? page.friendAddCSS : page.friendConfirmCSS;
@@ -457,11 +694,13 @@ export async function executeBrowseStep(
             return { kind: 'COMPLETED', progress: buildProgress() };
           }
           let friendClickOk = true;
-          await clickSelector(lease, isAdd ? 'friend-add' : 'friend-confirm', expectedCss).catch(
-            () => {
-              friendClickOk = false;
-            },
-          );
+          const friendClick =
+            humanization === 'off'
+              ? clickSelector(lease, isAdd ? 'friend-add' : 'friend-confirm', expectedCss)
+              : humanHoverAndClick(lease, isAdd ? 'friend-add' : 'friend-confirm', expectedCss);
+          await friendClick.catch(() => {
+            friendClickOk = false;
+          });
           let friendVerified = false;
           if (friendClickOk) {
             for (const waitMs of [900, 900]) {
@@ -505,10 +744,8 @@ export async function executeBrowseStep(
               await flushProgress(true);
               return { kind: 'COMPLETED', progress: buildProgress() };
             }
-            await lease.execOp('friend-scroll-recover', async () => {
-              await lease.page.mouse
-                .wheel(0, 260 + Math.floor(Math.random() * 140))
-                .catch(() => {});
+            await humanSmoothScroll(lease, 260 + Math.floor(Math.random() * 140), {
+              allowBacktrack: false,
             });
           }
           dwellContentId = '';
@@ -528,14 +765,247 @@ export async function executeBrowseStep(
         await sleepAbortable(1200, lease.signal);
         continue;
       }
+
+      if (spec.type === 'groups' && groupsState) {
+        for (const g of page.joinedGroups ?? []) {
+          const k = g.id.toLowerCase();
+          if (!groupsState.knownJoinedGroups.has(k)) {
+            groupsState.knownJoinedGroups.set(k, g);
+          }
+        }
+        const curPath = (() => {
+          try {
+            return new URL(page.url).pathname;
+          } catch {
+            return '';
+          }
+        })();
+        const onDiscover = /^\/groups\/discover\/?$/i.test(curPath);
+        const onJoins = /^\/groups\/joins\/?$/i.test(curPath);
+        const phaseElapsed = now - groupsState.phaseStartedAt;
+
+        if (
+          groupsState.phase === 'feed' &&
+          groupsState.mode === 'mixed' &&
+          phaseElapsed >= groupsState.phaseDwellMs
+        ) {
+          if (groupsState.visitTarget > 0) {
+            groupsState.phase = 'my_groups';
+            groupsState.phaseStartedAt = now;
+            groupsState.phaseDwellMs = 16_000 + Math.floor(Math.random() * 14_000);
+          } else if (groupsState.maxJoins > 0 && joinedGroups < groupsState.maxJoins) {
+            groupsState.phase = 'discover';
+            groupsState.phaseStartedAt = now;
+            groupsState.phaseDwellMs = 30_000;
+            await navigateSpaOrFallback(
+              lease,
+              plan,
+              step.id,
+              sessionCtx,
+              'groups_discover',
+              'https://www.facebook.com/groups/discover/',
+            );
+            await sleepAbortable(1000, lease.signal);
+            continue;
+          }
+        }
+
+        if (groupsState.phase === 'my_groups') {
+          const needMoreGroups = groupsState.visitedGroupIds.size < groupsState.visitTarget;
+          const nextGroup = [...groupsState.knownJoinedGroups.values()].find(
+            (g) => !groupsState.visitedGroupIds.has(g.id.toLowerCase()),
+          );
+          const onSpecificGroup = /^\/groups\/(?!feed|discover|joins)[^/]+\/?$/i.test(curPath);
+          if (
+            needMoreGroups &&
+            nextGroup &&
+            (!onSpecificGroup || phaseElapsed >= groupsState.phaseDwellMs)
+          ) {
+            groupsState.visitedGroupIds.add(nextGroup.id.toLowerCase());
+            groupsState.phaseStartedAt = now;
+            groupsState.phaseDwellMs = 18_000 + Math.floor(Math.random() * 14_000);
+            await navigateSpaOrFallback(
+              lease,
+              plan,
+              step.id,
+              sessionCtx,
+              {
+                kind: 'group_target',
+                groupId: nextGroup.id,
+                groupName: nextGroup.name,
+                directUrl: nextGroup.url,
+              },
+              nextGroup.url,
+            );
+            dwellContentId = '';
+            await sleepAbortable(1100, lease.signal);
+            continue;
+          }
+          if (needMoreGroups && !nextGroup && !groupsState.checkedJoinsPage && !onJoins) {
+            groupsState.checkedJoinsPage = true;
+            await navigateSpaOrFallback(
+              lease,
+              plan,
+              step.id,
+              sessionCtx,
+              'groups_joins',
+              'https://www.facebook.com/groups/joins/',
+            );
+            await sleepAbortable(1100, lease.signal);
+            continue;
+          }
+          if (!needMoreGroups || !nextGroup) {
+            if (phaseElapsed >= groupsState.phaseDwellMs || !onSpecificGroup) {
+              if (
+                groupsState.mode === 'mixed' &&
+                groupsState.maxJoins > 0 &&
+                joinedGroups < groupsState.maxJoins
+              ) {
+                groupsState.phase = 'discover';
+                groupsState.phaseStartedAt = now;
+                groupsState.phaseDwellMs = 35_000;
+                await navigateSpaOrFallback(
+                  lease,
+                  plan,
+                  step.id,
+                  sessionCtx,
+                  'groups_discover',
+                  'https://www.facebook.com/groups/discover/',
+                );
+                await sleepAbortable(1000, lease.signal);
+                continue;
+              }
+              groupsState.phase = 'feed';
+              groupsState.phaseStartedAt = now;
+              groupsState.phaseDwellMs = 24_000;
+              await navigateSpaOrFallback(
+                lease,
+                plan,
+                step.id,
+                sessionCtx,
+                'groups',
+                'https://www.facebook.com/groups/feed/',
+              );
+              await sleepAbortable(1000, lease.signal);
+              continue;
+            }
+          }
+        }
+
+        if (groupsState.phase === 'discover') {
+          if (!onDiscover) {
+            await navigateSpaOrFallback(
+              lease,
+              plan,
+              step.id,
+              sessionCtx,
+              'groups_discover',
+              'https://www.facebook.com/groups/discover/',
+            );
+            await sleepAbortable(1000, lease.signal);
+            continue;
+          }
+          if (page.hasMembershipQuestionsDialog) {
+            await lease
+              .execOp('dismiss-group-questions', () => lease.page.keyboard.press('Escape'))
+              .catch(() => {});
+            await sleepAbortable(500, lease.signal);
+            continue;
+          }
+          if (
+            groupsState.maxJoins > 0 &&
+            joinedGroups < groupsState.maxJoins &&
+            groupsState.discoverAttempts < groupsState.maxJoins + 3 &&
+            page.groupJoinCSS === FACEBOOK_GROUP_JOIN_CSS &&
+            dwell >= 1500
+          ) {
+            const joinRisk = await checkRisk('group-join');
+            if (!joinRisk.allowed) {
+              diag('BROWSE_GROUP_JOIN_DAILY_LIMIT_SKIP', {
+                reason: joinRisk.reason ?? 'DAILY_RISK_LIMIT',
+              });
+              groupsState.discoverAttempts = groupsState.maxJoins + 3;
+            } else {
+              groupsState.discoverAttempts += 1;
+              let joinClickOk = true;
+              const joinClick =
+                humanization === 'off'
+                  ? clickSelector(lease, 'group-join', FACEBOOK_GROUP_JOIN_CSS)
+                  : humanHoverAndClick(lease, 'group-join', FACEBOOK_GROUP_JOIN_CSS);
+              await joinClick.catch(() => {
+                joinClickOk = false;
+              });
+              await sleepAbortable(1400, lease.signal);
+              const afterJoin = await readBrowsePageSafely(lease);
+              if (afterJoin?.hasMembershipQuestionsDialog) {
+                if (afterJoin.dialogDismissCSS === FACEBOOK_BROWSE_DIALOG_DISMISS_CSS) {
+                  await clickSelector(
+                    lease,
+                    'dismiss-group-questions',
+                    FACEBOOK_BROWSE_DIALOG_DISMISS_CSS,
+                  ).catch(() => {});
+                } else {
+                  await lease
+                    .execOp('dismiss-group-questions', () => lease.page.keyboard.press('Escape'))
+                    .catch(() => {});
+                }
+                diag('BROWSE_GROUP_JOIN_QUESTIONS_SKIPPED');
+                await sleepAbortable(600, lease.signal);
+              } else if (
+                joinClickOk &&
+                afterJoin &&
+                ((afterJoin.groupJoinCandidateCount ?? 0) < (page.groupJoinCandidateCount ?? 0) ||
+                  afterJoin.groupJoinCSS !== FACEBOOK_GROUP_JOIN_CSS ||
+                  afterJoin.contentKey !== page.contentKey)
+              ) {
+                joinedGroups += 1;
+                await flushProgress(true);
+                diag('BROWSE_GROUP_JOIN_CONFIRMED', {
+                  data: { joinedGroups, maxJoins: groupsState.maxJoins },
+                });
+              }
+              await humanSmoothScroll(lease, 340 + Math.floor(Math.random() * 220), {
+                allowBacktrack: false,
+              });
+              dwellContentId = '';
+              await sleepAbortable(1800 + Math.floor(Math.random() * 1200), lease.signal);
+              continue;
+            }
+          }
+          if (
+            groupsState.mode === 'mixed' &&
+            (joinedGroups >= groupsState.maxJoins ||
+              groupsState.discoverAttempts >= groupsState.maxJoins + 3 ||
+              phaseElapsed >= groupsState.phaseDwellMs)
+          ) {
+            groupsState.phase = 'feed';
+            groupsState.phaseStartedAt = now;
+            groupsState.phaseDwellMs = 30_000;
+            await navigateSpaOrFallback(
+              lease,
+              plan,
+              step.id,
+              sessionCtx,
+              'groups',
+              'https://www.facebook.com/groups/feed/',
+            );
+            await sleepAbortable(1000, lease.signal);
+            continue;
+          }
+        }
+      }
+
       if (spec.type === 'feed' && feedDetour) {
         if (
           await handleFeedDetour(
             plan,
+            step.id,
             spec,
             lease,
             page,
             feedDetour,
+            sessionCtx,
+            humanization,
             contentId,
             dwell,
             dwellTargetMs,
@@ -546,17 +1016,50 @@ export async function executeBrowseStep(
           continue;
         }
       }
+
       if (spec.type === 'marketplace') {
         const detail = facebookMarketplaceItemURL(page.url);
         if (detail) {
           viewedMarketplaceItems.add(detail);
+          if (humanization !== 'off' && !evaluatedMicroIds.has(contentId)) {
+            evaluatedMicroIds.add(contentId);
+            if (Math.random() < (humanization === 'standard' ? 0.22 : 0.08)) {
+              await peekMarketplaceCategoryOrGallery(lease, 'gallery');
+            }
+          }
           const itemDwellTarget =
             page.recommendedDwellMs ?? 4_500 + Math.floor(Math.random() * 5_500);
           if (dwell >= itemDwellTarget) {
-            await navAndSleep(baseUrl, 850 + Math.floor(Math.random() * 700));
+            await navigateSpaOrFallback(
+              lease,
+              plan,
+              step.id,
+              sessionCtx,
+              { kind: 'back' },
+              baseUrl,
+            );
+            if (
+              typeof lease.page.url === 'function' &&
+              facebookMarketplaceItemURL(lease.page.url())
+            ) {
+              await navigateSpaOrFallback(lease, plan, step.id, sessionCtx, 'marketplace', baseUrl);
+            }
+            await sleepAbortable(850 + Math.floor(Math.random() * 700), lease.signal);
             continue;
           }
         } else {
+          if (
+            humanization !== 'off' &&
+            !evaluatedMicroIds.has(contentId) &&
+            (page.marketplaceCategories?.length ?? 0) > 0
+          ) {
+            evaluatedMicroIds.add(contentId);
+            if (Math.random() < (humanization === 'standard' ? 0.14 : 0.05)) {
+              await peekMarketplaceCategoryOrGallery(lease, 'category');
+              await sleepAbortable(900, lease.signal);
+              continue;
+            }
+          }
           const candidates = (page.marketplaceItems ?? []).filter(
             (item) =>
               facebookMarketplaceItemURL(item) === item && !viewedMarketplaceItems.has(item),
@@ -566,15 +1069,110 @@ export async function executeBrowseStep(
           if (candidates.length > 0 && dwell >= listDwellTarget) {
             const nextItem = candidates[Math.floor(Math.random() * candidates.length)];
             if (nextItem) {
-              await navAndSleep(nextItem, 900 + Math.floor(Math.random() * 700));
+              const itemPath = (() => {
+                try {
+                  return new URL(nextItem).pathname;
+                } catch {
+                  return '';
+                }
+              })();
+              await navigateSpaOrFallback(
+                lease,
+                plan,
+                step.id,
+                sessionCtx,
+                itemPath
+                  ? {
+                      kind: 'selector',
+                      selector: `a[href*="${itemPath}"]`,
+                      fallbackUrl: nextItem,
+                      expectedUrlMatch: /\/marketplace\/item\/\d+/,
+                    }
+                  : 'marketplace',
+                nextItem,
+              );
+              await sleepAbortable(900 + Math.floor(Math.random() * 700), lease.signal);
               continue;
             }
           }
         }
       }
+
+      if (
+        humanization !== 'off' &&
+        (spec.type === 'feed' || spec.type === 'video' || spec.type === 'groups') &&
+        page.contentKey &&
+        !evaluatedMicroIds.has(contentId) &&
+        dwell >= 1200
+      ) {
+        if (evaluatedMicroIds.size >= 256) evaluatedMicroIds.clear();
+        evaluatedMicroIds.add(contentId);
+        const isStd = humanization === 'standard';
+        const micro = page.microTargets;
+
+        if (micro?.seeMoreCSS && Math.random() < (isStd ? 0.28 : 0.1)) {
+          await expandSeeMore(lease, micro.seeMoreCSS);
+        }
+        if (spec.type !== 'video' && micro?.photoCSS && Math.random() < (isStd ? 0.12 : 0.04)) {
+          await peekPostPhotoLightbox(lease, micro.photoCSS);
+        }
+        if (
+          (spec.browseComments ?? true) &&
+          micro?.commentBtnCSS &&
+          Math.random() < (isStd ? (spec.type === 'video' ? 0.14 : 0.18) : 0.06)
+        ) {
+          await browseCommentsReadOnly(lease, page, spec.type === 'video', (info) =>
+            diag('BROWSE_COMMENTS_READ', {
+              data: { isReel: spec.type === 'video', expandedReplies: info.expandedReplies },
+            }),
+          );
+        }
+        if (
+          spec.type === 'feed' &&
+          !sessionCtx.peekedStory &&
+          (micro?.storyItemCount ?? 0) > 0 &&
+          Math.random() < (isStd ? 0.22 : 0.08)
+        ) {
+          sessionCtx.peekedStory = true;
+          await peekFriendStory(lease);
+        }
+        if (
+          !sessionCtx.glancedNotifications &&
+          sessionCtx.capabilities?.hasNotificationsButton &&
+          Math.random() < (isStd ? 0.18 : 0.05)
+        ) {
+          sessionCtx.glancedNotifications = true;
+          await glanceNotifications(lease);
+        }
+        if (spec.type === 'video' && isStd) {
+          if (!toggledReelFollowing && Math.random() < 0.08) {
+            toggledReelFollowing = true;
+            await toggleReelFollowingTab(lease);
+          } else if (Math.random() < 0.06) {
+            await backtrackOneReel(lease);
+          }
+        }
+        if (spec.shareToStoryEnabled === true) {
+          const shared = await trySharePostToStory({
+            lease,
+            page,
+            store,
+            spec,
+            sessionCtx,
+            contentId,
+            checkRisk: (k) => checkRisk(k),
+            diag,
+          });
+          if (shared) {
+            storyShares += 1;
+            await flushProgress(true);
+          }
+        }
+      }
+
       if (
         !browserLikeLimited &&
-        (spec.type === 'feed' || spec.type === 'video') &&
+        (spec.type === 'feed' || spec.type === 'video' || spec.type === 'groups') &&
         spec.maxLikes > 0 &&
         likes < spec.maxLikes &&
         dwell >=
@@ -646,11 +1244,26 @@ export async function executeBrowseStep(
                 lastLikeAt = now;
                 nextLikeGapMs = 6_500 + Math.floor(Math.random() * 5_500);
                 let clickErr: string | null = null;
-                await clickSelector(lease, 'browse-like', FACEBOOK_BROWSE_LIKE_CSS, {
-                  skipScrollIntoView: spec.type === 'video',
-                }).catch((err) => {
-                  clickErr = err instanceof Error ? err.message : String(err ?? '');
-                });
+                let reactionUsed = 'like';
+                if (humanization === 'off') {
+                  await clickSelector(lease, 'browse-like', FACEBOOK_BROWSE_LIKE_CSS, {
+                    skipScrollIntoView: spec.type === 'video',
+                  }).catch((err) => {
+                    clickErr = err instanceof Error ? err.message : String(err ?? '');
+                  });
+                } else {
+                  const res = await performMixedReactionLike(
+                    lease,
+                    FACEBOOK_BROWSE_LIKE_CSS,
+                    spec.mixedReactions ?? true,
+                    { skipScrollIntoView: spec.type === 'video' },
+                  ).catch((err) => {
+                    clickErr = err instanceof Error ? err.message : String(err ?? '');
+                    return { clicked: false, usedReaction: 'like' };
+                  });
+                  reactionUsed = res.usedReaction;
+                }
+
                 let after: BrowsePage | null = null;
                 let verified = false;
                 if (!clickErr) {
@@ -674,7 +1287,12 @@ export async function executeBrowseStep(
                   likes += 1;
                   consecutiveFailedLikes = 0;
                   diag('BROWSE_LIKE_CONFIRMED', {
-                    data: { likes, maxLikes: spec.maxLikes, observedLikeCount: target.likeCount },
+                    data: {
+                      likes,
+                      maxLikes: spec.maxLikes,
+                      observedLikeCount: target.likeCount,
+                      reaction: reactionUsed,
+                    },
                   });
                   await flushProgress(true);
                 } else {
@@ -713,11 +1331,23 @@ export async function executeBrowseStep(
           }
         }
       }
+
       if (spec.type === 'video' && page.video && (page.video.ended || dwell >= dwellTargetMs)) {
         if (page.scrollY >= 28_000) {
-          await safeNav('https://www.facebook.com/reels/');
+          await navigateSpaOrFallback(
+            lease,
+            plan,
+            step.id,
+            sessionCtx,
+            'reels',
+            'https://www.facebook.com/reels/',
+          );
         } else if (page.nextReelCSS === FACEBOOK_REEL_NEXT_CSS) {
-          await clickSelector(lease, 'next-reel', FACEBOOK_REEL_NEXT_CSS).catch(() => {});
+          const clickNext =
+            humanization === 'off'
+              ? clickSelector(lease, 'next-reel', FACEBOOK_REEL_NEXT_CSS)
+              : humanHoverAndClick(lease, 'next-reel', FACEBOOK_REEL_NEXT_CSS);
+          await clickNext.catch(() => {});
         } else {
           const stuckAtSameReel =
             lastReelScrollCheckKey === contentId && Math.abs(lastReelScrollY - page.scrollY) < 20;
@@ -725,61 +1355,89 @@ export async function executeBrowseStep(
           lastReelScrollY = page.scrollY;
           const reelDelta =
             (page.nextScrollDeltaY ?? 600) + Math.round((Math.random() - 0.5) * 140);
-          await lease.execOp('reel-scroll', async () => {
-            const vp = lease.page.viewportSize();
-            await lease.page.mouse
-              .move(
-                Math.round((vp?.width ?? 1280) / 2),
-                Math.round((vp?.height ?? page.viewportHeight) / 2),
-              )
-              .catch(() => {});
-            await lease.page.mouse.wheel(0, reelDelta).catch((err) => {
-              if (!isTransientContextError(err)) throw err;
+          if (humanization === 'off') {
+            await lease.execOp('reel-scroll', async () => {
+              const vp = lease.page.viewportSize();
+              await lease.page.mouse
+                .move(
+                  Math.round((vp?.width ?? 1280) / 2),
+                  Math.round((vp?.height ?? page.viewportHeight) / 2),
+                )
+                .catch(() => {});
+              await lease.page.mouse.wheel(0, reelDelta).catch((err) => {
+                if (!isTransientContextError(err)) throw err;
+              });
+              if (stuckAtSameReel) await lease.page.keyboard.press('ArrowDown').catch(() => {});
             });
-            if (stuckAtSameReel) await lease.page.keyboard.press('ArrowDown').catch(() => {});
-          });
+          } else {
+            await humanSmoothScroll(lease, reelDelta, { allowBacktrack: false });
+            if (stuckAtSameReel) {
+              await lease
+                .execOp('reel-arrow-next', () => lease.page.keyboard.press('ArrowDown'))
+                .catch(() => {});
+            }
+          }
         }
         dwellContentId = '';
         await sleepAbortable(900 + Math.floor(Math.random() * 600), lease.signal);
         continue;
       }
+
       if (spec.type !== 'video' && dwell >= dwellTargetMs) {
         const baseDelta =
           page.nextScrollDeltaY ??
           Math.max(180, Math.min(1080, Math.floor(page.viewportHeight * 0.78)));
         const delta = Math.max(140, Math.round(baseDelta * (0.82 + Math.random() * 0.36)));
-        await lease.execOp('browse-scroll', async () => {
-          const beforeY = await lease.page.evaluate(() => window.scrollY).catch(() => 0);
-          await lease.page.mouse.wheel(0, delta).catch((err) => {
-            if (!isTransientContextError(err)) throw err;
+        if (humanization === 'off') {
+          await lease.execOp('browse-scroll', async () => {
+            const beforeY = await lease.page.evaluate(() => window.scrollY).catch(() => 0);
+            await lease.page.mouse.wheel(0, delta).catch((err) => {
+              if (!isTransientContextError(err)) throw err;
+            });
+            const afterY = await lease.page.evaluate(() => window.scrollY).catch(() => 0);
+            if (Math.abs(afterY - beforeY) < 40) {
+              await lease.page
+                .evaluate((dy) => {
+                  const beforeWin = window.scrollY;
+                  window.scrollBy(0, dy);
+                  if (Math.abs(window.scrollY - beforeWin) >= 40) return;
+                  const main = document.querySelector<HTMLElement>('main, [role="main"]');
+                  const candidates = main
+                    ? [main, ...Array.from(main.querySelectorAll<HTMLElement>('div')).slice(0, 120)]
+                    : [];
+                  const scroller = candidates.find(
+                    (el) =>
+                      el.scrollHeight > el.clientHeight + 20 &&
+                      /auto|scroll/.test(getComputedStyle(el).overflowY),
+                  );
+                  if (scroller) scroller.scrollTop += dy;
+                }, delta)
+                .catch(() => {});
+            }
           });
-          const afterY = await lease.page.evaluate(() => window.scrollY).catch(() => 0);
-          if (Math.abs(afterY - beforeY) < 40) {
-            await lease.page
-              .evaluate((dy) => {
-                const beforeWin = window.scrollY;
-                window.scrollBy(0, dy);
-                if (Math.abs(window.scrollY - beforeWin) >= 40) return;
-                const main = document.querySelector<HTMLElement>('main, [role="main"]');
-                const candidates = main
-                  ? [main, ...Array.from(main.querySelectorAll<HTMLElement>('div')).slice(0, 120)]
-                  : [];
-                const scroller = candidates.find(
-                  (el) =>
-                    el.scrollHeight > el.clientHeight + 20 &&
-                    /auto|scroll/.test(getComputedStyle(el).overflowY),
-                );
-                if (scroller) scroller.scrollTop += dy;
-              }, delta)
-              .catch(() => {});
-          }
-        });
+        } else {
+          await humanSmoothScroll(lease, delta, { allowBacktrack: true });
+        }
         dwellContentId = '';
         await sleepAbortable(800 + Math.floor(Math.random() * 600), lease.signal);
         continue;
       }
-      if (spec.type === 'video' && !page.video && page.videoEntry && page.videoEntry !== page.url)
-        await safeNav(page.videoEntry);
+
+      if (spec.type === 'video' && !page.video && page.videoEntry && page.videoEntry !== page.url) {
+        await navigateSpaOrFallback(
+          lease,
+          plan,
+          step.id,
+          sessionCtx,
+          {
+            kind: 'selector',
+            selector: `a[href*="/reel/"]`,
+            fallbackUrl: page.videoEntry,
+            expectedUrlMatch: /\/reel\/\d+/,
+          },
+          page.videoEntry,
+        );
+      }
       await sleepAbortable(900 + Math.floor(Math.random() * 650), lease.signal);
     }
     return { kind: 'COMPLETED', progress: buildProgress() };

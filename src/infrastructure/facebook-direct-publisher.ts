@@ -18,12 +18,21 @@ import {
   type AILabelPurpose,
   type AILabelSetting,
 } from '../shared/facebook-post-options.js';
-import { classifyFacebookAbnormalUrl } from '../shared/facebook-browse-route.js';
+import {
+  classifyFacebookAbnormalUrl,
+  FACEBOOK_SPA_NAV_ATTR,
+} from '../shared/facebook-browse-route.js';
 import { nativeStoryMediaTextLimit, storyMediaTextFinish } from '../shared/facebook-story.js';
 import { ResourceMaterialOrigin, type ResourceMaterial } from '../shared/resource-materials.js';
 import type { ResourceRowValue } from '../shared/resource-table.js';
 import type { Plan, Progress, StepInstance } from '../shared/task-contracts.js';
 import type { BrowserSessionLease } from './browser-session-lease.js';
+import {
+  navigateViaFacebookUI,
+  probeFacebookNavCapabilities,
+  returnToHomeSmoothly,
+  type SessionNavContext,
+} from './active-account-runtime/facebook-spa-navigator.js';
 import { readFacebookAILabel } from './facebook-ai-label-reader.js';
 import { readFacebookBackground } from './facebook-background-reader.js';
 import { readFacebookComposerAudience } from './facebook-composer-audience.js';
@@ -56,6 +65,7 @@ interface ExecuteDirectPostStepOptions {
   readonly dataDirectory: string;
   readonly uploadCacheRoot: string;
   readonly claimedSourceKeys: Set<string>;
+  readonly sessionCtx?: SessionNavContext;
   readonly onProgress?: (progress: Progress) => Promise<void> | void;
 }
 const selectorOf = (t: { scope?: string | undefined; css: string }): string =>
@@ -169,13 +179,6 @@ const selectorOf = (t: { scope?: string | undefined; css: string }): string =>
     await lease.execOp('upload-post-media', () =>
       inputs.nth(picked).setInputFiles([...mediaPaths], { timeout: 20_000 }),
     );
-  },
-  navigateToUrl = async (lease: BrowserSessionLease, label: string, url: string) => {
-    lease.guard();
-    await lease.execOp(label, () =>
-      lease.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
-    );
-    assertSafeUrl(lease.page.url());
   };
 async function applyAILabelSetting(
   lease: BrowserSessionLease,
@@ -219,6 +222,57 @@ async function pollUntilReady<T>(
   }
   throw Error(errorCode);
 }
+async function findProfileTimelineComposerOpener(page: Page): Promise<string | null> {
+  const found = await page
+    .evaluate((attr) => {
+      for (const old of Array.from(document.querySelectorAll(`[${attr}]`))) {
+        old.removeAttribute(attr);
+      }
+      const mains = Array.from(
+        document.querySelectorAll<HTMLElement>('main, [role="main"]'),
+      ).filter((m) => {
+        const r = m.getBoundingClientRect();
+        const st = getComputedStyle(m);
+        return (
+          r.width > 0 &&
+          r.height > 0 &&
+          !m.hasAttribute('hidden') &&
+          m.getAttribute('aria-hidden') !== 'true' &&
+          st.display !== 'none' &&
+          st.visibility !== 'hidden'
+        );
+      });
+      const main = mains.sort(
+        (a, b) =>
+          b.getBoundingClientRect().width * b.getBoundingClientRect().height -
+          a.getBoundingClientRect().width * a.getBoundingClientRect().height,
+      )[0];
+      if (!main) return false;
+      const promptRx =
+        /(?:What['’]s on your mind|Write something|在想些什么|在想什麼|分享新鲜事|分享新鮮事|有什麼新鮮事|有什么新鲜事|Bạn đang nghĩ gì|คุณกำลังคิดอะไรอยู่|ဘာတွေတွေးနေလဲ)/i;
+      const btn = Array.from(main.querySelectorAll<HTMLElement>('[role="button"], button'))
+        .slice(0, 120)
+        .find((el) => {
+          if (el.closest('[role="article"]')) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width < 80 || r.height < 24 || r.top < 50 || r.bottom > window.innerHeight) {
+            return false;
+          }
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden') return false;
+          const txt = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`
+            .replace(/\s+/g, ' ')
+            .trim();
+          return promptRx.test(txt);
+        });
+      if (!btn) return false;
+      btn.setAttribute(attr, 'composer-opener');
+      return true;
+    }, FACEBOOK_SPA_NAV_ATTR)
+    .catch(() => false);
+  return found ? `[${FACEBOOK_SPA_NAV_ATTR}="composer-opener"]` : null;
+}
+
 async function publishTimelinePost(
   lease: BrowserSessionLease,
   step: StepInstance,
@@ -226,23 +280,93 @@ async function publishTimelinePost(
   material: ResourceMaterial,
   effective: ResourceRowValue,
   aiLabel: AILabelSetting,
+  planId: string,
+  sessionCtx?: SessionNavContext,
 ): Promise<string> {
   if (step.spec.type !== 'post') throw Error('FACEBOOK_POST_STEP_REQUIRED');
   const mediaPaths = effective.media.map((item) => item.source);
   if (mediaPaths.length > 0) await lease.reconnectWithFiles(mediaPaths);
-  await navigateToUrl(lease, 'timeline-home', 'https://www.facebook.com/');
-  const openerTarget = await pollUntilReady(
-    lease,
-    20,
-    1000,
-    async () => {
-      const reading = await readFacebookPostPage(lease.page, undefined, lease.guard);
-      assertSafeUrl(reading.projection.url);
-      return reading.opener ? { scope: reading.opener.scope, css: reading.opener.css } : null;
-    },
-    'FACEBOOK_POST_OPENER_NOT_FOUND',
-  );
-  await clickSelector(lease, 'open-composer', selectorOf(openerTarget));
+
+  const caps =
+    sessionCtx?.capabilities ?? (await probeFacebookNavCapabilities(lease.page).catch(() => null));
+  if (sessionCtx && caps) {
+    sessionCtx.capabilities = caps;
+    sessionCtx.isPageIdentity = caps.isPageIdentity;
+  }
+  const entryMode = step.spec.entryMode ?? 'auto';
+  const targetDest =
+    entryMode === 'profile'
+      ? 'own_profile'
+      : entryMode === 'home'
+        ? 'home'
+        : Math.random() < 0.35 && !caps?.isPageIdentity
+          ? 'own_profile'
+          : 'home';
+
+  await navigateViaFacebookUI(lease.execOp, lease.page, lease.guard, lease.signal, targetDest, {
+    fallbackUrl:
+      targetDest === 'own_profile'
+        ? (caps?.ownProfileHref ?? 'https://www.facebook.com/')
+        : 'https://www.facebook.com/',
+    capabilities: caps ?? undefined,
+    profileId: lease.profileId,
+    planId,
+    stepId: step.id,
+  });
+  assertSafeUrl(lease.page.url());
+
+  const onHomeUrl = () => {
+    try {
+      return new URL(lease.page.url()).pathname === '/';
+    } catch {
+      return false;
+    }
+  };
+  let openerSel: string | null = null;
+  if (!onHomeUrl()) {
+    for (let i = 0; i < 10; i++) {
+      lease.guard();
+      assertSafeUrl(lease.page.url());
+      const reading = await readFacebookPostPage(lease.page, undefined, lease.guard).catch(
+        () => null,
+      );
+      if (reading?.opener) {
+        openerSel = selectorOf(reading.opener);
+        break;
+      }
+      const profileOpener = await findProfileTimelineComposerOpener(lease.page);
+      if (profileOpener) {
+        openerSel = profileOpener;
+        break;
+      }
+      await sleepAbortable(800, lease.signal);
+    }
+    if (!openerSel) {
+      await navigateViaFacebookUI(lease.execOp, lease.page, lease.guard, lease.signal, 'home', {
+        fallbackUrl: 'https://www.facebook.com/',
+        capabilities: caps ?? undefined,
+        profileId: lease.profileId,
+        planId,
+        stepId: step.id,
+      });
+      assertSafeUrl(lease.page.url());
+    }
+  }
+  if (!openerSel) {
+    const openerTarget = await pollUntilReady(
+      lease,
+      20,
+      1000,
+      async () => {
+        const reading = await readFacebookPostPage(lease.page, undefined, lease.guard);
+        assertSafeUrl(reading.projection.url);
+        return reading.opener ? { scope: reading.opener.scope, css: reading.opener.css } : null;
+      },
+      'FACEBOOK_POST_OPENER_NOT_FOUND',
+    );
+    openerSel = selectorOf(openerTarget);
+  }
+  await clickSelector(lease, 'open-composer', openerSel);
   await sleepAbortable(800, lease.signal);
   if (step.spec.audience === 'self') {
     for (let i = 0; i < 16; i++) {
@@ -373,12 +497,21 @@ async function publishTimelinePost(
   }
   if (!submitSelector) throw Error('FACEBOOK_POST_SUBMIT_NOT_READY');
   const sel = submitSelector;
-  return await waitForSubmitGraphqlConfirmation(
+  const postId = await waitForSubmitGraphqlConfirmation(
     lease,
     () => clickSelector(lease, 'submit-publish', sel),
     'ComposerStoryCreateMutation',
     (body) => extractTimelinePostId(body),
   );
+  if (!onHomeUrl()) {
+    await returnToHomeSmoothly(lease.execOp, lease.page, lease.guard, lease.signal, {
+      capabilities: sessionCtx?.capabilities ?? undefined,
+      profileId: lease.profileId,
+      planId,
+      stepId: step.id,
+    }).catch(() => {});
+  }
+  return postId;
 }
 async function publishStoryPost(
   lease: BrowserSessionLease,
@@ -388,6 +521,8 @@ async function publishStoryPost(
   aiLabel: AILabelSetting,
   dataDirectory: string,
   uploadCacheRoot: string,
+  planId: string,
+  sessionCtx?: SessionNavContext,
 ): Promise<string> {
   if (step.spec.type !== 'post') throw Error('FACEBOOK_POST_STEP_REQUIRED');
   if (material.format === 'multi-image') throw Error('STORY_SINGLE_MEDIA_FORMAT_REQUIRED');
@@ -417,7 +552,21 @@ async function publishStoryPost(
       usedDerivedCaption = true;
     }
     if (uploadPath) await lease.reconnectWithFiles([uploadPath]);
-    await navigateToUrl(lease, 'story-create-nav', 'https://www.facebook.com/stories/create/');
+    await navigateViaFacebookUI(
+      lease.execOp,
+      lease.page,
+      lease.guard,
+      lease.signal,
+      'story_create',
+      {
+        fallbackUrl: 'https://www.facebook.com/stories/create/',
+        capabilities: sessionCtx?.capabilities ?? undefined,
+        profileId: lease.profileId,
+        planId,
+        stepId: step.id,
+      },
+    );
+    assertSafeUrl(lease.page.url());
     let story = await pollUntilReady(
       lease,
       21,
@@ -654,8 +803,19 @@ export async function executeDirectPostStep(
                 aiLabel,
                 dataDirectory,
                 uploadCacheRoot,
+                plan.id,
+                options.sessionCtx,
               )
-            : await publishTimelinePost(lease, step, row, material, effective, aiLabel);
+            : await publishTimelinePost(
+                lease,
+                step,
+                row,
+                material,
+                effective,
+                aiLabel,
+                plan.id,
+                options.sessionCtx,
+              );
         await store.tasks.recordDirectPublication({
           jobId: plan.id,
           stepId: step.id,

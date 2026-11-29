@@ -13,7 +13,7 @@ import type {
   BluestacksRuntimeConfig,
   BluestacksWorkerKind,
 } from '../../shared/bluestacks.js';
-import type { SavedCombination } from '../../shared/contracts.js';
+import type { HumanizationLevel, SavedCombination } from '../../shared/contracts.js';
 import type {
   BumperProfileStat,
   BumperScope,
@@ -32,6 +32,14 @@ export interface BluestacksActiveStepParam {
   maxLikes?: number;
   likeProbability?: number;
   maxAccepts?: number;
+  groupBrowseMode?: 'mixed' | 'feed_only' | 'my_groups' | 'discover';
+  visitMyGroupsCount?: number;
+  maxJoins?: number;
+  humanization?: HumanizationLevel;
+  mixedReactions?: boolean;
+  browseComments?: boolean;
+  shareToStoryEnabled?: boolean;
+  shareToStoryProbability?: number;
   caption?: string;
   mediaPath?: string;
   background?: string;
@@ -63,15 +71,17 @@ export interface BluestacksActiveRunnerPort {
     signal: AbortSignal,
     callbacks: {
       status(text: string): void;
-      action(kind?: 'like' | 'post' | 'action'): void;
+      action(kind?: 'like' | 'post' | 'action' | 'story-share' | 'group-join'): void;
       onStepChange?: (stepIndex: number) => void;
       onProgressDelta?: (delta: {
         durationMsDelta?: number;
         friendsDelta?: number;
+        storySharesDelta?: number;
+        groupJoinsDelta?: number;
         accountId?: string;
       }) => void;
       checkRiskLimit?: (
-        kind: 'like' | 'post' | 'action',
+        kind: 'like' | 'post' | 'action' | 'story-share' | 'group-join',
       ) =>
         | Promise<{ allowed: boolean; reason: string | null }>
         | { allowed: boolean; reason: string | null };
@@ -91,6 +101,8 @@ export interface BluestacksActiveRunnerPort {
     likes: number;
     acceptedFriends: number;
     published: number;
+    storyShares?: number;
+    groupJoins?: number;
     notes: string[];
   }>;
 }
@@ -162,6 +174,8 @@ export interface BluestacksExtraRunners {
     accountId?: string;
     durationMsDelta?: number;
     friendsDelta?: number;
+    storySharesDelta?: number;
+    groupJoinsDelta?: number;
     at?: number;
   }) => Promise<void> | void;
 }
@@ -180,7 +194,7 @@ export interface BluestacksServiceRepository {
   saveRiskLimitSettings?(input: unknown): BluestacksRiskLimitSettings;
   recordDailyActiveAction?(
     id: string,
-    kind?: 'like' | 'action',
+    kind?: 'like' | 'action' | 'story-share' | 'group-join',
     delta?: number,
     now?: number,
   ): void;

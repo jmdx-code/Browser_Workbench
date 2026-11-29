@@ -42,6 +42,7 @@ const STEP_DOT_COLOR: Record<Step['type'], string> = {
   feed: 'bg-emerald-500',
   video: 'bg-violet-500',
   marketplace: 'bg-amber-500',
+  groups: 'bg-teal-500',
   friends: 'bg-sky-500',
   post: 'bg-pink-500',
 };
@@ -131,6 +132,12 @@ const FEED_NAMES: Record<string, string> = {
   search_pages: '搜专页逛时间线',
   home: '浏览首页',
 };
+const GROUP_MODE_NAMES: Record<string, string> = {
+  mixed: '综合巡游',
+  feed_only: '仅小组动态',
+  my_groups: '逛已加小组',
+  discover: '发现并加群',
+};
 export function stepSummary(step: Step) {
   if (step.type === 'marketplace') return `浏览商城 ${step.durationMinutes} 分钟`;
   if (step.type === 'friends') {
@@ -143,14 +150,27 @@ export function stepSummary(step: Step) {
   const likeTag = step.maxLikes
     ? `最多${step.maxLikes}赞（概率${step.likeProbability ?? 35}% · ≥${step.minLikeCount}赞${step.includeKeywords ? ` · 含「${step.includeKeywords}」` : ''}）`
     : '不点赞';
+  const storyTag = step.shareToStoryEnabled
+    ? ` · 分享快拍 ${step.shareToStoryProbability ?? 5}%`
+    : '';
+  if (step.type === 'groups') {
+    const mode = step.groupBrowseMode ?? 'mixed';
+    const modeName = GROUP_MODE_NAMES[mode] ?? '综合巡游';
+    const visitTag =
+      mode === 'mixed' || mode === 'my_groups'
+        ? ` · 逛 ${step.visitMyGroupsCount ?? 2} 已加群`
+        : '';
+    const joinTag = (step.maxJoins ?? 0) > 0 ? ` · 最多加 ${step.maxJoins} 群` : '';
+    return `浏览小组 ${step.durationMinutes} 分钟 · ${modeName}${visitTag}${joinTag} · ${likeTag}${storyTag}`;
+  }
   if (step.type === 'feed') {
     const mode = step.feedMode ?? 'home';
     if (mode === 'random_profile')
-      return `逛他人时间线 ${step.durationMinutes} 分钟 · 单次约 ${step.detourDwellSeconds ?? 25}s · ${likeTag}`;
+      return `逛他人时间线 ${step.durationMinutes} 分钟 · 单次约 ${step.detourDwellSeconds ?? 25}s · ${likeTag}${storyTag}`;
     if (mode === 'random_page')
-      return `逛公共专页 ${step.durationMinutes} 分钟 · 单次约 ${step.detourDwellSeconds ?? 25}s · ${likeTag}`;
+      return `逛公共专页 ${step.durationMinutes} 分钟 · 单次约 ${step.detourDwellSeconds ?? 25}s · ${likeTag}${storyTag}`;
     if (mode === 'search_pages')
-      return `搜专页逛时间线 ${step.durationMinutes} 分钟 · ${step.targetPages?.length ?? 0} 个专页 · ${likeTag}`;
+      return `搜专页逛时间线 ${step.durationMinutes} 分钟 · ${step.targetPages?.length ?? 0} 个专页 · ${likeTag}${storyTag}`;
     const detours = [
       (step.randomProfileVisitChance ?? 0) > 0
         ? `串门时间线 ${step.randomProfileVisitChance}%`
@@ -159,9 +179,9 @@ export function stepSummary(step: Step) {
     ]
       .filter(Boolean)
       .join('/');
-    return `首页 ${step.durationMinutes} 分钟 · ${likeTag}${detours ? ` · ${detours}` : ''}`;
+    return `首页 ${step.durationMinutes} 分钟 · ${likeTag}${detours ? ` · ${detours}` : ''}${storyTag}`;
   }
-  return `Reels ${step.durationMinutes} 分钟 · ${likeTag}`;
+  return `Reels ${step.durationMinutes} 分钟 · ${likeTag}${storyTag}`;
 }
 function stepShort(step: Step) {
   if (step.type === 'post')
@@ -170,6 +190,12 @@ function stepShort(step: Step) {
     return step.friendAction === 'add_suggested'
       ? ['加推荐好友', step.maxAccepts + ' 人']
       : ['接受好友', step.acceptMode === 'all' ? '全部' : step.maxAccepts + ' 个'];
+  if (step.type === 'groups') {
+    const parts = [`${step.durationMinutes} 分钟`];
+    if ((step.maxJoins ?? 0) > 0) parts.push(`加≤${step.maxJoins}群`);
+    else if (step.maxLikes > 0) parts.push(`≤${step.maxLikes}赞`);
+    return ['浏览小组', parts.join(' · ')];
+  }
   const name =
     step.type === 'video'
       ? '浏览 Reels'

@@ -32,6 +32,8 @@ STORY_TEXT_LIMIT_EXCEEDED|快拍叠字超过 200 个字符\t缩短叠字或先�
 BROWSE_EFFECT_TIMEOUT|未确认页面操作效果\t查看任务记录，停止并结束本次任务后再启动新的浏览任务。
 FACEBOOK_NATIVE_ACCOUNT_CHANGED|浏览器中的账号已变化\t确认当前登录账号后重新检查资料，原任务不能沿用之前的账号身份。
 MARKETPLACE_UNAVAILABLE|当前身份无法使用商城，已正常跳过\t其他步骤照常执行，不计为任务失败。
+FRIENDS_UNAVAILABLE|当前身份无法使用好友页面，已正常跳过\t其他步骤照常执行，不计为任务失败。
+GROUPS_UNAVAILABLE|当前身份无法使用小组页面，已正常跳过\t其他步骤照常执行，不计为任务失败。
 FACEBOOK_BROWSE_LOADING_OR_DIALOG_TIMEOUT|页面加载或弹窗等待超时\t处理浏览器中的页面提示，再根据任务当前状态继续或重新启动。
 FACEBOOK_VIDEO_PLAYER_REQUIRED_TIMEOUT|没有找到可播放的 Reels\t检查视频页面是否可用，处理页面提示后再运行。
 FACEBOOK_BROWSE_ROUTE_REQUIRED|正在切回可浏览的 Facebook 页面\t软件将自动导航回 Facebook 首页后继续执行。

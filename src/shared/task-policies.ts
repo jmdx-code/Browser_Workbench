@@ -27,6 +27,10 @@ export const TaskStepV2 = TaskStep.superRefine((value, issue) => {
     if (value.outcome.dependencyStepId === value.id) addIssue(issue, 'STEP_SKIP_SELF_DEPENDENCY');
     if (value.outcome.reason === 'MARKETPLACE_UNAVAILABLE' && value.spec.type !== 'marketplace')
       addIssue(issue, 'MARKETPLACE_SKIP_STEP_REQUIRED');
+    if (value.outcome.reason === 'FRIENDS_UNAVAILABLE' && value.spec.type !== 'friends')
+      addIssue(issue, 'FRIENDS_SKIP_STEP_REQUIRED');
+    if (value.outcome.reason === 'GROUPS_UNAVAILABLE' && value.spec.type !== 'groups')
+      addIssue(issue, 'GROUPS_SKIP_STEP_REQUIRED');
   }
 });
 const MARKETPLACE_MIN_BRIDGE = '0.3.19';
@@ -45,7 +49,7 @@ export function marketplaceBridgeSupported(
   }
   return true;
 }
-export type TaskFeatureId = 'feed' | 'video' | 'post' | 'marketplace' | 'story';
+export type TaskFeatureId = 'feed' | 'video' | 'post' | 'marketplace' | 'story' | 'groups';
 export const TaskResourceBinding = strictObj({
   jobId: Id,
   combinationId: Id,

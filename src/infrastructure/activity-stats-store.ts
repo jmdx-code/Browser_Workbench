@@ -38,6 +38,8 @@ const STAT_NUM_KEYS = [
 ] as const;
 function addStatsCounts(dst: ActivitySummaryTotals, src: ActivitySummaryTotals) {
   for (const k of STAT_NUM_KEYS) dst[k] += src[k];
+  dst.storyShares = (dst.storyShares ?? 0) + (src.storyShares ?? 0);
+  dst.groupJoins = (dst.groupJoins ?? 0) + (src.groupJoins ?? 0);
 }
 const emptyRawCounts = (): RawDailyActionCounts => ({
   groupBumpsToday: 0,
@@ -47,14 +49,20 @@ const emptyRawCounts = (): RawDailyActionCounts => ({
   activeLikesToday: 0,
   activeActionsToday: 0,
   activeFriendsToday: 0,
+  storySharesToday: 0,
+  groupJoinsToday: 0,
 });
 export function ensureActivityStatsSchema(db: DatabaseSync): void {
   db.exec(`
-    CREATE TABLE IF NOT EXISTS account_daily_activity_stats(ymd TEXT NOT NULL, carrier TEXT NOT NULL CHECK(carrier IN ('browser','bluestacks')), profile_id TEXT NOT NULL, account_id TEXT NOT NULL DEFAULT '', active_duration_ms INTEGER NOT NULL DEFAULT 0, active_likes INTEGER NOT NULL DEFAULT 0, active_friends INTEGER NOT NULL DEFAULT 0, active_actions INTEGER NOT NULL DEFAULT 0, last_active_at INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY(ymd, carrier, profile_id));
+    CREATE TABLE IF NOT EXISTS account_daily_activity_stats(ymd TEXT NOT NULL, carrier TEXT NOT NULL CHECK(carrier IN ('browser','bluestacks')), profile_id TEXT NOT NULL, account_id TEXT NOT NULL DEFAULT '', active_duration_ms INTEGER NOT NULL DEFAULT 0, active_likes INTEGER NOT NULL DEFAULT 0, active_friends INTEGER NOT NULL DEFAULT 0, story_shares INTEGER NOT NULL DEFAULT 0, group_joins INTEGER NOT NULL DEFAULT 0, active_actions INTEGER NOT NULL DEFAULT 0, last_active_at INTEGER, updated_at INTEGER NOT NULL, PRIMARY KEY(ymd, carrier, profile_id));
     CREATE INDEX IF NOT EXISTS idx_account_daily_activity_ymd ON account_daily_activity_stats(ymd, carrier, profile_id);
     CREATE TABLE IF NOT EXISTS browser_risk_limit_settings(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL DEFAULT 0);
     INSERT OR IGNORE INTO browser_risk_limit_settings(id, body, updated_at) VALUES(1, '{}', 0);
   `);
+  Q.ensureColumns(db, 'account_daily_activity_stats', [
+    ['story_shares', 'INTEGER NOT NULL DEFAULT 0'],
+    ['group_joins', 'INTEGER NOT NULL DEFAULT 0'],
+  ]);
 }
 export function backfillActivityStatsV63(db: DatabaseSync): void {
   ensureActivityStatsSchema(db);
@@ -260,9 +268,12 @@ function collectCarrierDailyCounts(
   }
   const useBsDaily =
     carrier === 'bluestacks' && Q.sqliteTableExists(db, 'bluestacks_daily_actions');
+  const bsCols = useBsDaily ? Q.tableColumns(db, 'bluestacks_daily_actions') : null;
+  const bsStoryCol = bsCols?.has('story_shares') ? 'story_shares' : '0 AS story_shares';
+  const bsJoinCol = bsCols?.has('group_joins') ? 'group_joins' : '0 AS group_joins';
   const actSql = useBsDaily
-    ? 'SELECT instance_id AS id, active_likes, 0 AS active_friends, active_actions FROM bluestacks_daily_actions WHERE ymd=?'
-    : 'SELECT profile_id AS id, active_likes, active_friends, active_actions FROM account_daily_activity_stats WHERE ymd=? AND carrier=?';
+    ? `SELECT instance_id AS id, active_likes, 0 AS active_friends, active_actions, ${bsStoryCol}, ${bsJoinCol} FROM bluestacks_daily_actions WHERE ymd=?`
+    : 'SELECT profile_id AS id, active_likes, active_friends, active_actions, story_shares, group_joins FROM account_daily_activity_stats WHERE ymd=? AND carrier=?';
   const rows = useBsDaily
     ? Q.allRows(db, actSql, dateYmd)
     : Q.allRows(db, actSql, dateYmd, carrier);
@@ -272,6 +283,8 @@ function collectCarrierDailyCounts(
     if (!c) continue;
     c.activeLikesToday += Q.n(r.active_likes);
     c.activeFriendsToday = (c.activeFriendsToday ?? 0) + Q.n(r.active_friends);
+    c.storySharesToday = (c.storySharesToday ?? 0) + Q.n(r.story_shares);
+    c.groupJoinsToday = (c.groupJoinsToday ?? 0) + Q.n(r.group_joins);
     c.activeActionsToday += Q.n(r.active_actions);
   }
   return counts;
@@ -286,14 +299,21 @@ export class SqliteActivityStatsRepository {
       dur = Math.max(0, Math.round(input.durationMsDelta ?? 0)),
       likes = Math.max(0, Math.round(input.likesDelta ?? 0)),
       friends = Math.max(0, Math.round(input.friendsDelta ?? 0)),
-      acts = Math.max(0, Math.round(input.actionsDelta ?? likes + friends));
-    if (!input.profileId || (!dur && !likes && !friends && !acts)) return;
-    const sql = `INSERT INTO account_daily_activity_stats(ymd, carrier, profile_id, account_id, active_duration_ms, active_likes, active_friends, active_actions, last_active_at, updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?)
+      storyShares = Math.max(0, Math.round(input.storySharesDelta ?? 0)),
+      groupJoins = Math.max(0, Math.round(input.groupJoinsDelta ?? 0)),
+      acts = Math.max(
+        0,
+        Math.round(input.actionsDelta ?? likes + friends + storyShares + groupJoins),
+      );
+    if (!input.profileId || (!dur && !likes && !friends && !storyShares && !groupJoins && !acts))
+      return;
+    const sql = `INSERT INTO account_daily_activity_stats(ymd, carrier, profile_id, account_id, active_duration_ms, active_likes, active_friends, story_shares, group_joins, active_actions, last_active_at, updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(ymd, carrier, profile_id) DO UPDATE SET
         account_id=CASE WHEN excluded.account_id<>'' THEN excluded.account_id ELSE account_daily_activity_stats.account_id END,
         active_duration_ms=active_duration_ms+excluded.active_duration_ms,
         active_likes=active_likes+excluded.active_likes, active_friends=active_friends+excluded.active_friends,
+        story_shares=story_shares+excluded.story_shares, group_joins=group_joins+excluded.group_joins,
         active_actions=active_actions+excluded.active_actions,
         last_active_at=MAX(COALESCE(last_active_at, 0), excluded.last_active_at), updated_at=excluded.updated_at`;
     Q.run(
@@ -306,6 +326,8 @@ export class SqliteActivityStatsRepository {
       dur,
       likes,
       friends,
+      storyShares,
+      groupJoins,
       acts,
       at,
       at,
@@ -467,6 +489,7 @@ export class SqliteActivityStatsRepository {
     }
     const actSql = `SELECT carrier, profile_id, MAX(NULLIF(account_id,'')) AS account_id,
       SUM(active_duration_ms) AS dur, SUM(active_likes) AS likes, SUM(active_friends) AS friends,
+      SUM(story_shares) AS story_shares, SUM(group_joins) AS group_joins,
       MAX(COALESCE(last_active_at, updated_at)) AS last_at
       FROM account_daily_activity_stats WHERE ${actClauses.join(' AND ')} GROUP BY carrier, profile_id`;
     for (const r of Q.allRows(this.db, actSql, ...actParams)) {
@@ -480,6 +503,8 @@ export class SqliteActivityStatsRepository {
       row.activeDurationMs += Math.max(0, Q.n(r.dur));
       row.activeLikes += Math.max(0, Q.n(r.likes));
       row.activeFriends += Math.max(0, Q.n(r.friends));
+      row.storyShares = (row.storyShares ?? 0) + Math.max(0, Q.n(r.story_shares));
+      row.groupJoins = (row.groupJoins ?? 0) + Math.max(0, Q.n(r.group_joins));
       bumpLast(row, r.last_at);
     }
     const browserUsage = this.browserDailyUsage().perTarget;
@@ -530,6 +555,8 @@ export class SqliteActivityStatsRepository {
         invitesToday: row.invites,
         activeLikesToday: row.activeLikes,
         activeFriendsToday: row.activeFriends,
+        storySharesToday: row.storyShares ?? 0,
+        groupJoinsToday: row.groupJoins ?? 0,
       });
       if (row.accountId && avatars.accounts.has(row.accountId))
         row.accountAvatarUrl = recordAvatarURL('account', row.accountId);

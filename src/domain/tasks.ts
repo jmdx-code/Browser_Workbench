@@ -89,6 +89,8 @@ export interface TaskRepository {
       | 'RESOURCE_EXHAUSTED'
       | 'FEATURE_UNAVAILABLE'
       | 'MARKETPLACE_UNAVAILABLE'
+      | 'FRIENDS_UNAVAILABLE'
+      | 'GROUPS_UNAVAILABLE'
       | 'USER_STOP',
     dependencyStepId?: string,
   ): Awaitable<Plan>;
@@ -141,11 +143,15 @@ export function validateProgress(spec: Step, previous: Progress, next: Progress)
   if (next.revision !== previous.revision + 1)
     throw new ProductError('CHECKPOINT_CONFLICT', '执行进度已变化', 409);
   const acc = next.accepted ?? 0;
+  const joined = next.joinedGroups ?? 0;
+  const shares = next.storyShares ?? 0;
   if (
     next.effectiveMilliseconds < previous.effectiveMilliseconds ||
     next.likes < previous.likes ||
     next.published < previous.published ||
-    acc < (previous.accepted ?? 0)
+    acc < (previous.accepted ?? 0) ||
+    joined < (previous.joinedGroups ?? 0) ||
+    shares < (previous.storyShares ?? 0)
   )
     throw new ProductError('CHECKPOINT_REGRESSED', '执行进度不能回退', 409);
   const bad =
@@ -153,11 +159,26 @@ export function validateProgress(spec: Step, previous: Progress, next: Progress)
       ? next.likes !== 0 ||
         next.effectiveMilliseconds !== 0 ||
         acc !== 0 ||
+        joined !== 0 ||
+        shares !== 0 ||
         next.published > spec.count
       : spec.type === 'friends'
         ? next.likes !== 0 ||
           next.published !== 0 ||
+          joined !== 0 ||
+          shares !== 0 ||
           (spec.acceptMode === 'count' && acc > spec.maxAccepts)
-        : next.likes > spec.maxLikes || next.published !== 0 || acc !== 0;
+        : spec.type === 'marketplace'
+          ? next.likes > spec.maxLikes ||
+            next.published !== 0 ||
+            acc !== 0 ||
+            joined !== 0 ||
+            shares !== 0
+          : spec.type === 'groups'
+            ? next.likes > spec.maxLikes ||
+              next.published !== 0 ||
+              acc !== 0 ||
+              (spec.maxJoins !== undefined && joined > spec.maxJoins)
+            : next.likes > spec.maxLikes || next.published !== 0 || acc !== 0 || joined !== 0;
   if (bad) throw new ProductError('CHECKPOINT_OUT_OF_BOUNDS', '执行进度超出子任务约束', 409);
 }

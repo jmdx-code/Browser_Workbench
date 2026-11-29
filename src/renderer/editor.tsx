@@ -45,13 +45,16 @@ const stepHeadingLabel = (step: Step) =>
         : '接受好友请求'
       : step.type === 'marketplace'
         ? '浏览商城'
-        : step.type === 'video'
-          ? '浏览 Reels'
-          : (FEED_LABELS[step.feedMode ?? 'home'] ?? '浏览首页');
+        : step.type === 'groups'
+          ? '浏览小组'
+          : step.type === 'video'
+            ? '浏览 Reels'
+            : (FEED_LABELS[step.feedMode ?? 'home'] ?? '浏览首页');
 const STEP_BORDER_TONE: Record<Step['type'], string> = {
   feed: 'border-l-emerald-500',
   video: 'border-l-violet-500',
   marketplace: 'border-l-amber-500',
+  groups: 'border-l-teal-500',
   friends: 'border-l-sky-500',
   post: 'border-l-pink-500',
 };
@@ -85,6 +88,21 @@ const STEP_PRESETS: ReadonlyArray<[string, (id: string) => Step]> = [
     }),
   ],
   [
+    '浏览小组',
+    (id) => ({
+      id,
+      type: 'groups',
+      durationMinutes: 5,
+      groupBrowseMode: 'mixed',
+      visitMyGroupsCount: 2,
+      maxJoins: 0,
+      maxLikes: 2,
+      minLikeCount: 0,
+      likeProbability: 35,
+      skipSponsored: true,
+    }),
+  ],
+  [
     '接受好友',
     (id) => ({
       id,
@@ -112,7 +130,13 @@ const STEP_PRESETS: ReadonlyArray<[string, (id: string) => Step]> = [
   ['发布快拍', (id) => newPostStep(id, 'story')],
   ['随机发帖', (id) => newPostStep(id, 'post')],
 ];
-const BS_SUPPORTED_PRESETS = new Set(['浏览 Reels', '浏览首页', '浏览商城', '接受好友']);
+const BS_SUPPORTED_PRESETS = new Set([
+  '浏览 Reels',
+  '浏览首页',
+  '浏览商城',
+  '浏览小组',
+  '接受好友',
+]);
 export function Editor(p: {
   carrier?: 'browser' | 'bluestacks' | undefined;
   initial: SavedCombination | null;
@@ -270,7 +294,7 @@ export function Editor(p: {
           </strong>
           {isBs && (
             <span className={UI_HINT}>
-              与浏览器端共用组合库 · 蓝蝶支持首页 / Reels / 商城 / 接受好友
+              与浏览器端共用组合库 · 蓝蝶支持首页 / Reels / 商城 / 小组 / 接受好友
             </span>
           )}
         </div>

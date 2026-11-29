@@ -7,10 +7,19 @@ import {
 import { PosterAccountRestrictedError } from '../../application/group-poster-service.js';
 import type { Core } from '../../bridge/core.js';
 import type { Awaitable, CompatibleRepository } from '../../domain/persistence.js';
-import { classifyFacebookAbnormalUrl } from '../../shared/facebook-browse-route.js';
-import { isLocalAvatar } from '../../shared/group-bumper.js';
+import {
+  classifyFacebookAbnormalUrl,
+  FACEBOOK_SPA_NAV_ATTR,
+} from '../../shared/facebook-browse-route.js';
+import { isLocalAvatar, isPlaceholderTargetName } from '../../shared/group-bumper.js';
 import type { PosterActionKind } from '../../shared/group-poster.js';
 import { relativePostAge } from '../../shared/relative-post-age.js';
+import {
+  performNaturalSearch,
+  probeFacebookNavCapabilities,
+  returnToHomeSmoothly,
+  type SpaNavExecOp,
+} from '../active-account-runtime/facebook-spa-navigator.js';
 import {
   recoverKernelModuleOperations,
   stopOwnedConnectionWithReconnect,
@@ -259,6 +268,207 @@ export async function readCheckedPosterSurface(
   }
   return surface;
 }
+export function createPosterSpaContext(
+  execOp: PosterExecOp,
+  guard: () => void,
+  options?: { allowDirectThrows?: boolean },
+) {
+  const ac = new AbortController();
+  const spaGuard = () => {
+    try {
+      guard();
+    } catch (err) {
+      ac.abort();
+      throw err;
+    }
+  };
+  const spaExecOp: SpaNavExecOp = (label, work) => {
+    const mappedLabel = label.includes('search') ? '打开搜索结果' : '打开小组页面';
+    if (
+      options?.allowDirectThrows &&
+      (label === 'spa-nav-fallback-goto' || label === 'spa-nav-back')
+    ) {
+      return execOp(mappedLabel, work);
+    }
+    return execOp(mappedLabel, async () => {
+      try {
+        return await work();
+      } catch {
+        spaGuard();
+        return undefined as never;
+      }
+    });
+  };
+  return { signal: ac.signal, spaGuard, spaExecOp };
+}
+export async function returnPosterToHomeSmoothly(input: {
+  getPage: () => Page;
+  guard: () => void;
+  execOp: PosterExecOp;
+}): Promise<void> {
+  try {
+    input.guard();
+    const { signal, spaGuard, spaExecOp } = createPosterSpaContext(input.execOp, input.guard);
+    await returnToHomeSmoothly(spaExecOp, input.getPage(), spaGuard, signal, {
+      fallbackUrl: 'https://www.facebook.com/',
+    });
+  } catch {
+    // Best-effort non-fatal Home return
+  }
+}
+export const isFacebookGroupRootUrl = (u: URL): boolean =>
+  u.origin === 'https://www.facebook.com' &&
+  /^\/groups\/(?!search(?:\/|$)|feed(?:\/|$)|discover(?:\/|$)|joins(?:\/|$))[^/]+\/?$/i.test(
+    u.pathname,
+  );
+export async function markGroupRootLinkInScope(
+  page: Page,
+  groupIds: readonly string[],
+  groupName: string,
+  scope: 'left_nav' | 'main' = 'left_nav',
+): Promise<'id' | 'name' | null> {
+  const wantedIds = groupIds.map((id) => id.trim().toLowerCase()).filter(Boolean);
+  const wantedName = groupName.trim().toLowerCase();
+  return page
+    .evaluate(
+      ({ attr, ids, gname, targetScope }) => {
+        for (const old of Array.from(document.querySelectorAll(`[${attr}]`))) {
+          old.removeAttribute(attr);
+        }
+        const isHidden = (el: Element): boolean => {
+          for (
+            let cur: Element | null = el;
+            cur && cur !== document.documentElement;
+            cur = cur.parentElement
+          ) {
+            if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true')
+              return true;
+            const st = getComputedStyle(cur);
+            if (
+              st.display === 'none' ||
+              st.visibility === 'hidden' ||
+              Number.parseFloat(st.opacity || '1') === 0
+            )
+              return true;
+          }
+          const r = el.getBoundingClientRect();
+          return r.width <= 0 || r.height <= 0;
+        };
+        const roots =
+          targetScope === 'left_nav'
+            ? Array.from(document.querySelectorAll('[role="navigation"]')).filter(
+                (el) => !isHidden(el) && el.getBoundingClientRect().left < window.innerWidth * 0.5,
+              )
+            : Array.from(document.querySelectorAll('main, [role="main"]')).filter(
+                (el) => !isHidden(el),
+              );
+        const reserved = new Set([
+          'feed',
+          'discover',
+          'joins',
+          'create',
+          'search',
+          'notifications',
+          'settings',
+        ]);
+        const links = roots.flatMap((root) =>
+          Array.from(root.querySelectorAll<HTMLAnchorElement>('a[href]')).filter(
+            (link) => !isHidden(link),
+          ),
+        );
+        for (const link of links) {
+          let parsed: URL;
+          try {
+            parsed = new URL(link.href, 'https://www.facebook.com');
+          } catch {
+            continue;
+          }
+          if (parsed.origin !== 'https://www.facebook.com') continue;
+          const seg = /^\/groups\/([^/]+)\/?$/i.exec(parsed.pathname)?.[1]?.toLowerCase();
+          if (!seg || reserved.has(seg)) continue;
+          if (ids.includes(seg)) {
+            link.setAttribute(attr, '1');
+            return 'id' as const;
+          }
+        }
+        if (gname) {
+          for (const link of links) {
+            let parsed: URL;
+            try {
+              parsed = new URL(link.href, 'https://www.facebook.com');
+            } catch {
+              continue;
+            }
+            if (parsed.origin !== 'https://www.facebook.com') continue;
+            const seg = /^\/groups\/([^/]+)\/?$/i.exec(parsed.pathname)?.[1]?.toLowerCase();
+            if (!seg || reserved.has(seg)) continue;
+            const label = `${link.getAttribute('aria-label') ?? ''} ${link.textContent ?? ''}`
+              .replace(/\s+/g, ' ')
+              .trim()
+              .toLowerCase();
+            if (label === gname || (targetScope === 'main' && label.includes(gname))) {
+              link.setAttribute(attr, '1');
+              return 'name' as const;
+            }
+          }
+        }
+        return null;
+      },
+      { attr: FACEBOOK_SPA_NAV_ATTR, ids: wantedIds, gname: wantedName, targetScope: scope },
+    )
+    .catch(() => null);
+}
+export async function tryEnterPosterLeftRailGroup(input: {
+  getPage: () => Page;
+  rawGroupId: string;
+  effectiveGroupName: string;
+  guard: () => void;
+  execOp: PosterExecOp;
+}): Promise<{ enteredGroup: boolean; enteredViaDirectOrId: boolean }> {
+  const { getPage, rawGroupId, effectiveGroupName, guard, execOp } = input;
+  const activePage = getPage();
+  const caps = await probeFacebookNavCapabilities(activePage).catch(() => null);
+  if (!caps?.onFacebook) return { enteredGroup: false, enteredViaDirectOrId: false };
+  const targetName = isPlaceholderTargetName(effectiveGroupName, rawGroupId)
+    ? ''
+    : effectiveGroupName;
+  const matchedBy = await markGroupRootLinkInScope(
+    activePage,
+    [rawGroupId],
+    targetName,
+    'left_nav',
+  );
+  if (!matchedBy) return { enteredGroup: false, enteredViaDirectOrId: false };
+  const clickedUrl = await execOp('打开小组页面', async () => {
+    const p = getPage();
+    const loc = p.locator(`[${FACEBOOK_SPA_NAV_ATTR}="1"]`).first();
+    try {
+      await loc.scrollIntoViewIfNeeded({ timeout: 2500 }).catch(() => {});
+      await loc.click({ timeout: 4000 });
+    } catch {
+      guard();
+      return '';
+    }
+    return p.url();
+  }).catch(() => '');
+  if (clickedUrl && isFacebookGroupRootUrl(new URL(clickedUrl))) {
+    return { enteredGroup: true, enteredViaDirectOrId: matchedBy === 'id' };
+  }
+  const landed = await getPage()
+    .waitForURL(isFacebookGroupRootUrl, { timeout: 4500 })
+    .then(() => true)
+    .catch(() => {
+      try {
+        return isFacebookGroupRootUrl(new URL(getPage().url()));
+      } catch {
+        return false;
+      }
+    });
+  return {
+    enteredGroup: landed,
+    enteredViaDirectOrId: landed && matchedBy === 'id',
+  };
+}
 export async function searchAndEnterPosterGroup(input: {
   getPage: () => Page;
   rawGroupId: string;
@@ -273,8 +483,54 @@ export async function searchAndEnterPosterGroup(input: {
   let enteredViaDirectOrId = false;
   const searchUrl = `https://www.facebook.com/groups/search/groups/?q=${encodeURIComponent(effectiveGroupName)}`;
   const groupUrlOk = (u: URL) => /^\/groups\/(?!search(?:\/|$))[^/]+/i.test(u.pathname);
+  const isSearchUrl = (raw: string) => {
+    try {
+      const u = new URL(raw);
+      return (
+        u.origin === 'https://www.facebook.com' && /^\/(?:groups\/)?search\//i.test(u.pathname)
+      );
+    } catch {
+      return false;
+    }
+  };
   await execOp('打开搜索结果', async () => {
     const activePage = getPage();
+    const onFb = (() => {
+      try {
+        return new URL(activePage.url()).origin === 'https://www.facebook.com';
+      } catch {
+        return false;
+      }
+    })();
+    if (onFb) {
+      const ac = new AbortController();
+      const spaGuard = () => {
+        try {
+          guard();
+        } catch (err) {
+          ac.abort();
+          throw err;
+        }
+      };
+      const innerExecOp: SpaNavExecOp = async (_label, work) => work();
+      const scope = /^\/groups(?:\/|$)/i.test(new URL(activePage.url()).pathname)
+        ? 'groups'
+        : 'global';
+      try {
+        const searched = await performNaturalSearch(
+          innerExecOp,
+          activePage,
+          spaGuard,
+          ac.signal,
+          scope,
+          effectiveGroupName,
+        );
+        if (searched && isSearchUrl(activePage.url())) return activePage.url();
+      } catch (err) {
+        guard();
+        void err;
+      }
+    }
     const markBannerSearch = () =>
       activePage
         .evaluate(() => {
@@ -308,13 +564,22 @@ export async function searchAndEnterPosterGroup(input: {
       try {
         const box = activePage.locator('[data-wb-poster-search="1"]').first();
         await box.click({ timeout: 3000 });
-        await box.fill(effectiveGroupName, { timeout: 3000 });
+        await box.press('ControlOrMeta+A').catch(() => {});
+        await box.press('Backspace').catch(() => {});
+        for (const ch of Array.from(effectiveGroupName)) {
+          guard();
+          await activePage.keyboard.type(ch);
+          const delayMs = Math.round((55 + Math.floor(Math.random() * 81)) * paceScale);
+          if (delayMs > 0) await wait(delayMs);
+        }
         await box.press('Enter', { timeout: 3000 });
         await activePage.waitForURL((u) => /^\/(?:groups\/)?search\//i.test(u.pathname), {
           timeout: 6000,
         });
         return activePage.url();
-      } catch {}
+      } catch {
+        guard();
+      }
     }
     await activePage.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
     return activePage.url();

@@ -1,11 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { devDiag } from '../../shared/dev-diagnostics.js';
+import { FACEBOOK_SPA_NAV_ATTR } from '../../shared/facebook-browse-route.js';
 import {
   isCompleteNumericId,
   isPlaceholderTargetName,
   type BumperSettings,
 } from '../../shared/group-bumper.js';
+import { probeFacebookNavCapabilities } from '../active-account-runtime/facebook-spa-navigator.js';
 import { readGroupBumper } from '../group-bumper-effects.js';
+import {
+  isFacebookGroupRootUrl,
+  markGroupRootLinkInScope,
+} from '../group-poster-runner/poster-support.js';
 import {
   bumperDialogClosed,
   BumperFatalError,
@@ -14,6 +20,7 @@ import {
   type BumperRunCallbacks,
   type BumperRunStats,
   type BumperSurface,
+  isBumperFatal,
   wait,
 } from './bumper-core.js';
 import {
@@ -358,6 +365,50 @@ export function createGroupSurfaceHelpers(input: {
     waitForFeed,
   };
 }
+async function tryEnterBumperLeftRailGroup(
+  session: BumperSessionRuntime,
+  groupIds: readonly string[],
+  groupName: string,
+): Promise<boolean> {
+  try {
+    const activePage = session.getPage();
+    const caps = await probeFacebookNavCapabilities(activePage).catch(() => null);
+    if (!caps?.onFacebook) return false;
+    const matched = await markGroupRootLinkInScope(activePage, groupIds, groupName, 'left_nav');
+    if (!matched) return false;
+    session.clearNavigationChain();
+    await session.op(
+      '打开小组页面',
+      async () => {
+        const p = session.getPage();
+        const loc = p.locator(`[${FACEBOOK_SPA_NAV_ATTR}="1"]`).first();
+        try {
+          await loc.scrollIntoViewIfNeeded({ timeout: 2500 }).catch(() => {});
+          await loc.click({ timeout: 4000 });
+        } catch (err) {
+          if (isBumperFatal(err)) throw err;
+          session.guard();
+          return '';
+        }
+        return p.url();
+      },
+      async () => new URL(session.getPage().url()).origin === 'https://www.facebook.com',
+    );
+    return await activePage
+      .waitForURL(isFacebookGroupRootUrl, { timeout: 4500 })
+      .then(() => true)
+      .catch(() => {
+        try {
+          return isFacebookGroupRootUrl(new URL(session.getPage().url()));
+        } catch {
+          return false;
+        }
+      });
+  } catch (err) {
+    if (isBumperFatal(err)) throw err;
+    return false;
+  }
+}
 export async function enterBumperGroupSurface(input: {
   paceScale: number;
   callbacks: BumperRunCallbacks;
@@ -372,25 +423,32 @@ export async function enterBumperGroupSurface(input: {
       `https://www.facebook.com/groups/${encodeURIComponent(groupCtx.effectiveGroupId)}/${chrono ? '?sorting_setting=CHRONOLOGICAL' : ''}`,
     fallbackGroupUrl = `https://www.facebook.com/groups/${encodeURIComponent(group.id)}/${groupCtx.effectiveSearchMode === 'time_sort' ? '?sorting_setting=CHRONOLOGICAL' : ''}`;
   let navigatedChronological = false;
-  if (!isPlaceholderTargetName(group.name, group.id)) {
-    const nav = await navigateViaSearchEntry({
-      session,
-      paceScale,
-      query: group.name,
-      searchUrl:
-        'https://www.facebook.com/groups/search/groups/?q=' + encodeURIComponent(group.name),
-      fallbackUrl: fallbackGroupUrl,
-      readSurface: () =>
-        readGroupBumper(session.getPage(), { groupId: group.id, groupName: group.name }),
-      missingMsg: '搜索入口未找到',
-      urlOk: (u) =>
-        u.origin === 'https://www.facebook.com' &&
-        /^\/groups\/(?!search(?:\/|$))[^/]+/.test(u.pathname),
-    });
-    navigatedChronological = nav.usedFallback && groupCtx.effectiveSearchMode === 'time_sort';
-  } else {
-    await session.navigate(fallbackGroupUrl);
-    navigatedChronological = groupCtx.effectiveSearchMode === 'time_sort';
+  const enteredViaLeftRail = await tryEnterBumperLeftRailGroup(
+    session,
+    [groupCtx.effectiveGroupId, group.id],
+    isPlaceholderTargetName(group.name, group.id) ? '' : group.name,
+  );
+  if (!enteredViaLeftRail) {
+    if (!isPlaceholderTargetName(group.name, group.id)) {
+      const nav = await navigateViaSearchEntry({
+        session,
+        paceScale,
+        query: group.name,
+        searchUrl:
+          'https://www.facebook.com/groups/search/groups/?q=' + encodeURIComponent(group.name),
+        fallbackUrl: fallbackGroupUrl,
+        readSurface: () =>
+          readGroupBumper(session.getPage(), { groupId: group.id, groupName: group.name }),
+        missingMsg: '搜索入口未找到',
+        urlOk: (u) =>
+          u.origin === 'https://www.facebook.com' &&
+          /^\/groups\/(?!search(?:\/|$))[^/]+/.test(u.pathname),
+      });
+      navigatedChronological = nav.usedFallback && groupCtx.effectiveSearchMode === 'time_sort';
+    } else {
+      await session.navigate(fallbackGroupUrl);
+      navigatedChronological = groupCtx.effectiveSearchMode === 'time_sort';
+    }
   }
   let surface = await readGroupBumper(session.getPage(), { groupId: group.id });
   const applyRedirect = () => {

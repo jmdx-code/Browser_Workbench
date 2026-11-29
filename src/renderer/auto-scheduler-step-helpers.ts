@@ -134,6 +134,7 @@ const isBsSupportedStep = (s: Step) =>
   s.type === 'feed' ||
   s.type === 'video' ||
   s.type === 'marketplace' ||
+  s.type === 'groups' ||
   (s.type === 'friends' && s.friendAction !== 'add_suggested');
 export const isUnsupportedOnBluestacks = (combo: SavedCombination) => {
   const steps = combo.saved?.steps ?? [];

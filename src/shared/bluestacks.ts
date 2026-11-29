@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  HumanizationLevel,
   Id,
   boolF,
   boolT,
@@ -20,6 +21,7 @@ import {
   DailyRiskLimitSettingsSchema,
   evaluateDailyRiskQuota,
   type DailyRiskLimitOverride,
+  type DailyRiskQuotaSettingsInput,
 } from './daily-risk-limits.js';
 import { GroupIdString } from './group-inviter.js';
 export const normalizeTotpSecret = (raw: string): string =>
@@ -357,6 +359,8 @@ export interface BluestacksRawDailyCounts {
   invitesToday: number;
   activeLikesToday: number;
   activeActionsToday: number;
+  storySharesToday?: number;
+  groupJoinsToday?: number;
 }
 export interface BluestacksDailyInstanceStats extends BluestacksRawDailyCounts {
   instanceId: string;
@@ -373,12 +377,16 @@ export interface BluestacksDailyUsageOverview {
   totalPosts: number;
   totalInvites: number;
   totalActiveLikes: number;
+  totalStoryShares?: number;
+  totalGroupJoins?: number;
   totalActions: number;
   reachedLimitInstances: number;
   perInstance: Record<string, BluestacksDailyInstanceStats>;
 }
 export const evaluateBluestacksRiskQuota = (
-  settings: BluestacksRiskLimitSettings,
+  settings: DailyRiskQuotaSettingsInput & {
+    perInstanceOverrides: Record<string, BluestacksRiskLimitOverride>;
+  },
   instanceId: string,
   counts: BluestacksRawDailyCounts,
   actionKind?: BluestacksRiskActionKind,
@@ -496,6 +504,7 @@ export const BluestacksQuickActiveStepType = z.enum([
   'video',
   'marketplace',
   'friends',
+  'groups',
   'post',
   'story',
 ]);
@@ -509,7 +518,16 @@ export const StartBluestacksActiveInput = strictObj({
     friendAction: z.enum(['accept', 'add_suggested']).optional(),
     durationMinutes: z.number().min(0.2).max(120).optional(),
     maxLikes: intRange(0, 50).optional(),
+    likeProbability: intRange(1, 100).optional(),
     maxAccepts: intRange(0, 50).optional(),
+    groupBrowseMode: z.enum(['mixed', 'feed_only', 'my_groups', 'discover']).optional(),
+    visitMyGroupsCount: intRange(0, 10).optional(),
+    maxJoins: intRange(0, 5).optional(),
+    humanization: HumanizationLevel.optional(),
+    mixedReactions: optBool,
+    browseComments: optBool,
+    shareToStoryEnabled: optBool,
+    shareToStoryProbability: intRange(1, 100).optional(),
     caption: z.string().max(4000).optional(),
     mediaPath: z.string().max(600).optional(),
     background: z.string().max(40).optional(),

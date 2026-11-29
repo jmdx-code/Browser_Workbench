@@ -175,7 +175,9 @@ export function ActiveAccountsPage(p: {
                 ? 'bg-violet-500'
                 : item.type === 'marketplace'
                   ? 'bg-amber-500'
-                  : 'bg-sky-500',
+                  : item.type === 'groups'
+                    ? 'bg-teal-500'
+                    : 'bg-sky-500',
           ready,
           title: ready ? item.detail : `${item.name}尚未就绪`,
           onClick: () => {

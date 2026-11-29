@@ -39,6 +39,8 @@ export const TaskTimeZone = sReq(100).refine((v) => {
 }, '时区无效');
 export const PostAILabelSetting = z.enum(['preserve-current', 'on', 'off']);
 export type AILabelSetting = z.infer<typeof PostAILabelSetting>;
+export const HumanizationLevel = z.enum(['standard', 'light', 'off']);
+export type HumanizationLevel = z.infer<typeof HumanizationLevel>;
 const optNonNegF = NonNegFinite.nullable();
 export const ProfilePresentationStatus = strictObj({
   active: z.boolean(),
@@ -75,6 +77,17 @@ export const browseFields = {
   includeKeywords: trimMax(300).optional(),
   excludeKeywords: trimMax(300).optional(),
   skipSponsored: optBool,
+  humanization: HumanizationLevel.optional(),
+  mixedReactions: optBool,
+  browseComments: optBool,
+  shareToStoryEnabled: optBool,
+  shareToStoryProbability: intRange(1, 100).optional(),
+};
+export const groupsFields = {
+  groupBrowseMode: z.enum(['mixed', 'feed_only', 'my_groups', 'discover']).optional(),
+  visitMyGroupsCount: intRange(0, 10).optional(),
+  maxJoins: intRange(0, 5).optional(),
+  ...browseFields,
 };
 const FeedTargetPageSchema = strictObj({ id: trimMax(120).optional(), name: trimReq(200) });
 export type FeedTargetPage = z.infer<typeof FeedTargetPageSchema>;
@@ -122,10 +135,12 @@ export const StepSchema = z.discriminatedUnion('type', [
       if (s.maxAccepts > 100) addIssue(ctx, '单次加推荐好友人数上限不能超过 100', ['maxAccepts']);
     }
   }),
+  strictObj({ id: Id, type: z.literal('groups'), ...groupsFields }),
   strictObj({
     id: Id,
     type: z.literal('post'),
     destination: z.enum(['post', 'story']).optional(),
+    entryMode: z.enum(['auto', 'home', 'profile']).optional(),
     audience: z.enum(['preserve-current', 'self', 'friends']).optional(),
     aiLabel: PostAILabelSetting.optional(),
     resourceDirectory: trimMax(2048),

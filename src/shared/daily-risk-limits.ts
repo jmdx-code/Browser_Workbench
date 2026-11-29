@@ -6,6 +6,8 @@ export const DailyRiskActionKind = z.enum([
   'invite',
   'active-like',
   'active-friend',
+  'story-share',
+  'group-join',
 ]);
 export type DailyRiskActionKind = z.infer<typeof DailyRiskActionKind>;
 export type CheckDailyRiskLimitFn = (
@@ -20,6 +22,7 @@ export const DailyRiskLimitRuleSchema = strictObj({
   dailyMaxPosts: intRange(0, 200).default(10),
   dailyMaxInvites: intRange(0, 300).default(20),
   dailyMaxActiveLikes: intRange(0, 300).default(25),
+  dailyMaxStoryShares: intRange(0, 50).default(2),
 });
 export type DailyRiskLimitRule = z.infer<typeof DailyRiskLimitRuleSchema>;
 export const DailyRiskLimitOverrideSchema = DailyRiskLimitRuleSchema.partial().strict();
@@ -39,6 +42,8 @@ export interface DailyActionCountInput {
   activeLikesToday: number;
   activeActionsToday?: number;
   activeFriendsToday?: number;
+  storySharesToday?: number;
+  groupJoinsToday?: number;
 }
 export type RawDailyActionCounts = Omit<DailyActionCountInput, 'activeActionsToday'> & {
   activeActionsToday: number;
@@ -55,7 +60,10 @@ export const ZERO_DAILY_ACTION_COUNTS: RawDailyActionCounts = {
 export function computeTotalDailyActions(counts: DailyActionCountInput): number {
   const activeTotal = Math.max(
     counts.activeActionsToday ?? 0,
-    counts.activeLikesToday + (counts.activeFriendsToday ?? 0),
+    counts.activeLikesToday +
+      (counts.activeFriendsToday ?? 0) +
+      (counts.storySharesToday ?? 0) +
+      (counts.groupJoinsToday ?? 0),
   );
   return (
     counts.groupBumpsToday +
@@ -75,6 +83,8 @@ export const TargetDailyUsageSchema = strictObj({
   activeLikesToday: nonNegInt,
   activeActionsToday: nonNegInt,
   activeFriendsToday: nonNegInt.optional(),
+  storySharesToday: nonNegInt.optional(),
+  groupJoinsToday: nonNegInt.optional(),
   totalActionsToday: nonNegInt,
   effectiveLimits: DailyRiskLimitRuleSchema,
   hasOverride: z.boolean(),
@@ -89,6 +99,8 @@ export const DailyUsageOverviewSchema = strictObj({
   totalPosts: nonNegInt,
   totalInvites: nonNegInt,
   totalActiveLikes: nonNegInt,
+  totalStoryShares: nonNegInt.optional(),
+  totalGroupJoins: nonNegInt.optional(),
   totalActions: nonNegInt,
   reachedLimitTargets: nonNegInt,
   perTarget: z.record(z.string(), TargetDailyUsageSchema),
@@ -112,9 +124,20 @@ export const DAILY_RISK_RULE_KEYS = [
   'dailyMaxPosts',
   'dailyMaxInvites',
   'dailyMaxActiveLikes',
+  'dailyMaxStoryShares',
 ] as const;
+export type DailyRiskQuotaSettingsInput = Pick<
+  DailyRiskLimitSettings,
+  | 'enabled'
+  | 'dailyMaxTotalActions'
+  | 'dailyMaxBumps'
+  | 'dailyMaxPosts'
+  | 'dailyMaxInvites'
+  | 'dailyMaxActiveLikes'
+> &
+  Partial<Pick<DailyRiskLimitSettings, 'dailyMaxStoryShares'>>;
 export function evaluateDailyRiskQuota(
-  settings: Pick<DailyRiskLimitSettings, 'enabled' | (typeof DAILY_RISK_RULE_KEYS)[number]>,
+  settings: DailyRiskQuotaSettingsInput,
   overrides: Readonly<Record<string, DailyRiskLimitOverride>>,
   targetId: string,
   counts: RawDailyActionCounts,
@@ -124,7 +147,10 @@ export function evaluateDailyRiskQuota(
   const ov = overrides[targetId],
     hasOverride = Boolean(ov && DAILY_RISK_RULE_KEYS.some((k) => ov[k] !== undefined)),
     effectiveLimits = Object.fromEntries(
-      DAILY_RISK_RULE_KEYS.map((k) => [k, ov?.[k] ?? settings[k]]),
+      DAILY_RISK_RULE_KEYS.map((k) => [
+        k,
+        ov?.[k] ?? settings[k] ?? DEFAULT_DAILY_RISK_LIMIT_SETTINGS[k],
+      ]),
     ) as DailyRiskLimitRule,
     bumpsToday = counts.groupBumpsToday + counts.pageBumpsToday,
     totalActions = computeTotalDailyActions(counts),
@@ -147,6 +173,7 @@ export function evaluateDailyRiskQuota(
     ['post', '发帖', counts.postsToday, effectiveLimits.dailyMaxPosts],
     ['invite', '邀人', counts.invitesToday, effectiveLimits.dailyMaxInvites],
     ['active-like', '活跃赞', counts.activeLikesToday, effectiveLimits.dailyMaxActiveLikes],
+    ['story-share', '分享快拍', counts.storySharesToday ?? 0, effectiveLimits.dailyMaxStoryShares],
   ];
   for (const [kind, label, count, limit] of caps)
     if (actionKind === kind && limit > 0 && count >= limit)
@@ -165,22 +192,26 @@ export function evaluateDailyRiskQuota(
 export function aggregateDailyUsageOverview(
   dateYmd: string,
   counts: ReadonlyMap<string, RawDailyActionCounts>,
-  settings: Pick<DailyRiskLimitSettings, 'enabled' | (typeof DAILY_RISK_RULE_KEYS)[number]>,
+  settings: DailyRiskQuotaSettingsInput,
   overrides: Readonly<Record<string, DailyRiskLimitOverride>>,
   carrierLabel = '浏览器',
 ): DailyUsageOverview {
-  const perTarget: Record<string, TargetDailyUsage> = {},
-    out: DailyUsageOverview = {
-      dateYmd,
-      totalGroupBumps: 0,
-      totalPageBumps: 0,
-      totalPosts: 0,
-      totalInvites: 0,
-      totalActiveLikes: 0,
-      totalActions: 0,
-      reachedLimitTargets: 0,
-      perTarget,
-    };
+  const perTarget: Record<string, TargetDailyUsage> = {};
+  let totalStoryShares = 0,
+    totalGroupJoins = 0;
+  const out: DailyUsageOverview = {
+    dateYmd,
+    totalGroupBumps: 0,
+    totalPageBumps: 0,
+    totalPosts: 0,
+    totalInvites: 0,
+    totalActiveLikes: 0,
+    totalStoryShares: 0,
+    totalGroupJoins: 0,
+    totalActions: 0,
+    reachedLimitTargets: 0,
+    perTarget,
+  };
   for (const [id, raw] of counts) {
     const ev = evaluateDailyRiskQuota(settings, overrides, id, raw, undefined, carrierLabel);
     perTarget[id] = {
@@ -197,8 +228,12 @@ export function aggregateDailyUsageOverview(
     out.totalPosts += raw.postsToday;
     out.totalInvites += raw.invitesToday;
     out.totalActiveLikes += raw.activeLikesToday;
+    totalStoryShares += raw.storySharesToday ?? 0;
+    totalGroupJoins += raw.groupJoinsToday ?? 0;
     out.totalActions += ev.totalActions;
     if (!ev.allowed) out.reachedLimitTargets++;
   }
+  out.totalStoryShares = totalStoryShares;
+  out.totalGroupJoins = totalGroupJoins;
   return out;
 }

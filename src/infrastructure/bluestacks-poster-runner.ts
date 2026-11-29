@@ -17,6 +17,8 @@ import { switchGroupSortToNewest } from './bluestacks-bumper-runner.js';
 import {
   createScreenOps,
   filterClickableNodes,
+  navigateInFbLite,
+  returnToFbLiteHome,
   type BluestacksDeviceManager,
   type ScreenOps,
 } from './bluestacks-device-manager.js';
@@ -71,9 +73,10 @@ export class BluestacksGroupPosterRunner {
     onStatus: (text: string) => void,
   ): Promise<boolean> {
     onStatus(`正在进入小组 · ${group.name}`);
-    let { xml, png } = await ops.openInspect(
-      `https://www.facebook.com/groups/${encodeURIComponent(group.id)}/`,
-      2600,
+    let { xml, png } = await navigateInFbLite(
+      ops,
+      { kind: 'group', groupId: group.id, groupName: group.name },
+      { waitMs: 2600, inspectHealthy: true },
     );
     const joinBtn = findJoinGroupButtonNode(xml);
     if (joinBtn && (await isLikeButtonBlue(png, joinBtn.bounds))) {
@@ -132,7 +135,7 @@ export class BluestacksGroupPosterRunner {
     onStatus: (text: string) => void,
   ): Promise<boolean> {
     onStatus('正在打开个人/专页时间线发帖框…');
-    await ops.openInspect('https://www.facebook.com/', 2200).catch((e) => {
+    await navigateInFbLite(ops, 'home', { waitMs: 2200, inspectHealthy: true }).catch((e) => {
       if (e instanceof Error && e.message.startsWith('FB Lite 账号'))
         throw new Error(`账号异常 (${e.message})，已停止本机发帖`);
       throw e;
@@ -649,6 +652,7 @@ export class BluestacksGroupPosterRunner {
         }
         executed++;
       }
+      if (!signal.aborted) await returnToFbLiteHome(ops);
       return outcome;
     }
     const targets: Array<{ kind: 'timeline' } | { kind: 'group'; group: BumperTarget }> = [
@@ -675,6 +679,7 @@ export class BluestacksGroupPosterRunner {
       if (job) await executeOneTarget(job.target, job.material);
       if (idx + 1 < jobs.length) await gapWait();
     }
+    if (!signal.aborted) await returnToFbLiteHome(ops);
     return outcome;
   };
 }

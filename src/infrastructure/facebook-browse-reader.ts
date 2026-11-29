@@ -13,6 +13,11 @@ import {
   FACEBOOK_FRIEND_ADD_CSS,
   FACEBOOK_BROWSE_LIKE_CSS,
   FACEBOOK_BROWSE_DIALOG_DISMISS_CSS,
+  FACEBOOK_GROUP_JOIN_CSS,
+  FACEBOOK_MICRO_SEE_MORE_CSS,
+  FACEBOOK_MICRO_PHOTO_CSS,
+  FACEBOOK_MICRO_COMMENT_BTN_CSS,
+  FACEBOOK_MICRO_SHARE_BTN_CSS,
 } from '../shared/facebook-browse-route.js';
 import { serializeDomEval } from './shared-dom-eval-runtime.js';
 import {
@@ -20,10 +25,12 @@ import {
   projectFacebookFeedInputFence,
   readBrowseDetoursAndSearch,
   readBrowseFriendsAndMarket,
+  readBrowseGroupsSurface,
 } from './facebook-browse-reader/browse-surfaces.js';
 import {
   readBrowseFeedPosts,
   readBrowseLikeTarget,
+  readBrowseMicroTargets,
 } from './facebook-browse-reader/browse-feed-and-like.js';
 export {
   FACEBOOK_REEL_NEXT_CSS,
@@ -31,6 +38,11 @@ export {
   FACEBOOK_FRIEND_ADD_CSS,
   FACEBOOK_BROWSE_LIKE_CSS,
   FACEBOOK_BROWSE_DIALOG_DISMISS_CSS,
+  FACEBOOK_GROUP_JOIN_CSS,
+  FACEBOOK_MICRO_SEE_MORE_CSS,
+  FACEBOOK_MICRO_PHOTO_CSS,
+  FACEBOOK_MICRO_COMMENT_BTN_CSS,
+  FACEBOOK_MICRO_SHARE_BTN_CSS,
 } from '../shared/facebook-browse-route.js';
 export { projectFacebookFeedInputFence };
 function projectBrowsePageEntry(
@@ -40,10 +52,13 @@ function projectBrowsePageEntry(
   readFriendsMarket: typeof readBrowseFriendsAndMarket,
   readLike: typeof readBrowseLikeTarget,
   readDetours: typeof readBrowseDetoursAndSearch,
+  readGroups: typeof readBrowseGroupsSurface,
+  readMicroTargets: typeof readBrowseMicroTargets,
 ) {
   const rt = initRuntime(createDomRt),
     feed = readFeed(rt),
-    fm = readFriendsMarket(rt);
+    fm = readFriendsMarket(rt),
+    groups = readGroups(rt);
   const { searchPagesRoute, timelineDetourSurface, feedLikeSurface, main, video } = rt;
   const { article, structuralPost, source } = feed;
   const { friendsRoute, friendRequestsRoute, friendSuggestionsRoute, marketplace, itemRoute } = fm;
@@ -172,6 +187,7 @@ function projectBrowsePageEntry(
     nextScrollDeltaY = clamp(140, 1080, computedDelta);
   }
   const likeTarget = readLike(rt, feed),
+    microTargets = readMicroTargets(rt, feed, likeTarget),
     { feedDetourTargets, searchPageMatches } = readDetours(rt, feed),
     searchPagesKey =
       searchPagesRoute && main
@@ -182,11 +198,21 @@ function projectBrowsePageEntry(
       main &&
       (main.textContent?.replace(/\s+/g, ' ').trim().length ?? 0) >= 12
         ? `timeline:${location.pathname}${location.search.slice(0, 80)}|y:${Math.floor(currentScrollY / 300)}`
+        : null,
+    groupsFeedFallbackKey =
+      groups.groupsRoute &&
+      !groups.groupsDiscoverRoute &&
+      !groups.groupsJoinsRoute &&
+      main &&
+      (main.textContent?.replace(/\s+/g, ' ').trim().length ?? 0) >= 20
+        ? `groups:${location.pathname}|y:${Math.floor(currentScrollY / 300)}`
         : null;
   return {
     url: location.href,
     timeOrigin: performance.timeOrigin,
-    ready: document.readyState !== 'loading' && (friendsRoute ? !!main || !!fm.friendNav : !!main),
+    ready:
+      document.readyState !== 'loading' &&
+      (friendsRoute ? !!main || !!fm.friendNav : itemRoute ? !!main || fm.detailLoaded : !!main),
     visible: document.visibilityState === 'visible',
     blocked: rt.dialogs,
     scrollY: currentScrollY,
@@ -202,19 +228,33 @@ function projectBrowsePageEntry(
     contentKey:
       friendRequestsRoute || friendSuggestionsRoute
         ? fm.friendKey
-        : searchPagesRoute
-          ? searchPagesKey
-          : marketplace
-            ? fm.marketplaceKey
-            : itemRoute
-              ? fm.detailLoaded
-                ? 'item:' + location.pathname.replace(/\/$/, '')
-                : null
-              : source
-                ? source.slice(0, 2000)
-                : (structuralPost?.key ?? article?.key ?? timelineFallbackKey),
+        : groups.groupsDiscoverRoute || groups.groupsJoinsRoute
+          ? groups.groupsKey
+          : searchPagesRoute
+            ? searchPagesKey
+            : marketplace
+              ? fm.marketplaceKey
+              : itemRoute
+                ? fm.detailLoaded
+                  ? 'item:' + location.pathname.replace(/\/$/, '')
+                  : null
+                : source
+                  ? source.slice(0, 2000)
+                  : (structuralPost?.key ??
+                    article?.key ??
+                    groupsFeedFallbackKey ??
+                    timelineFallbackKey),
     videoEntry: feed.videoEntry,
     nextReelCSS: feed.nextReelCSS,
+    ...(groups.joinedGroups.length > 0 ? { joinedGroups: groups.joinedGroups } : {}),
+    ...(groups.groupsRoute
+      ? {
+          groupJoinCSS: groups.groupJoinCSS,
+          groupJoinCandidateCount: groups.groupJoinCandidateCount,
+          hasMembershipQuestionsDialog: groups.hasMembershipQuestionsDialog,
+        }
+      : {}),
+    microTargets,
     ...(friendRequestsRoute
       ? { friendConfirmCSS: fm.friendConfirmCSS, friendPendingCount: fm.friendPendingCount }
       : {}),
@@ -348,6 +388,33 @@ export const FacebookBrowsePage = z
     marketplaceItems: z.array(z.string().max(2048)).max(8).optional(),
     marketplaceUnavailable: z.boolean().optional(),
     marketplaceCategories: z.array(z.string().max(2048)).max(32).optional(),
+    joinedGroups: z
+      .array(
+        z
+          .object({
+            url: z.string().max(2048),
+            id: z.string().max(160),
+            name: z.string().max(160),
+          })
+          .strict(),
+      )
+      .max(24)
+      .optional(),
+    groupJoinCSS: z.literal(FACEBOOK_GROUP_JOIN_CSS).nullable().optional(),
+    groupJoinCandidateCount: z.number().int().nonnegative().optional(),
+    hasMembershipQuestionsDialog: z.boolean().optional(),
+    microTargets: z
+      .object({
+        seeMoreCSS: z.literal(FACEBOOK_MICRO_SEE_MORE_CSS).nullable(),
+        photoCSS: z.literal(FACEBOOK_MICRO_PHOTO_CSS).nullable(),
+        commentBtnCSS: z.literal(FACEBOOK_MICRO_COMMENT_BTN_CSS).nullable(),
+        shareBtnCSS: z.literal(FACEBOOK_MICRO_SHARE_BTN_CSS).nullable(),
+        storyItemCount: z.number().int().nonnegative(),
+        postId: z.string().max(120).nullable().optional(),
+        feedbackId: z.string().max(200).nullable().optional(),
+      })
+      .strict()
+      .optional(),
     structure: z
       .object({
         mainCount: z.number().int().nonnegative(),
@@ -388,6 +455,8 @@ export const projectFacebookBrowsePage = serializeDomEval<() => z.input<typeof F
     readBrowseFriendsAndMarket,
     readBrowseLikeTarget,
     readBrowseDetoursAndSearch,
+    readBrowseGroupsSurface,
+    readBrowseMicroTargets,
   },
 );
 export async function readFacebookBrowsePage(

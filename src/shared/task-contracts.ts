@@ -27,6 +27,8 @@ export const TaskProgress = strictObj({
   likes: NonNegInt,
   published: NonNegInt,
   accepted: NonNegInt.optional(),
+  joinedGroups: NonNegInt.optional(),
+  storyShares: NonNegInt.optional(),
   cursor: sMax(4096).nullable(),
 });
 export const TaskStepLegacy = strictObj({
@@ -113,10 +115,11 @@ export const TaskStepBudget = z.discriminatedUnion('kind', [
   }),
 ]);
 const stepDescriptor = {
-  type: z.enum(['feed', 'video', 'post', 'marketplace', 'friends']),
+  type: z.enum(['feed', 'video', 'post', 'marketplace', 'friends', 'groups']),
   destination: z.enum(['post', 'story']).optional(),
   friendAction: z.enum(['accept', 'add_suggested']).optional(),
   feedMode: z.enum(['home', 'random_profile', 'random_page', 'search_pages']).optional(),
+  groupBrowseMode: z.enum(['mixed', 'feed_only', 'my_groups', 'discover']).optional(),
   maxLikes: NonNegInt.optional(),
   budget: TaskStepBudget.optional(),
 };
@@ -136,7 +139,7 @@ export type Assignment = z.infer<typeof AssignTasks>;
 export type Settings = z.infer<typeof SchedulerSettings>;
 export type Event = z.infer<typeof TaskEvent>;
 export const TaskCapabilities = strictObj({
-  types: z.array(stepDescriptor.type).max(5),
+  types: z.array(stepDescriptor.type).max(6),
   combinations: z.array(
     strictObj({ id: Id, version: NonNegInt, enabled: z.boolean(), reason: errStr }),
   ),
@@ -287,7 +290,10 @@ export function buildTaskRecord(
     ...(s.type === 'post' && s.destination ? { destination: s.destination } : {}),
     ...(s.type === 'friends' && s.friendAction ? { friendAction: s.friendAction } : {}),
     ...(s.type === 'feed' && s.feedMode && s.feedMode !== 'home' ? { feedMode: s.feedMode } : {}),
-    ...(s.type === 'feed' || s.type === 'video' ? { maxLikes: s.maxLikes } : {}),
+    ...(s.type === 'groups' && s.groupBrowseMode ? { groupBrowseMode: s.groupBrowseMode } : {}),
+    ...(s.type === 'feed' || s.type === 'video' || s.type === 'groups'
+      ? { maxLikes: s.maxLikes }
+      : {}),
     status: step.status,
     planState,
     planReason,

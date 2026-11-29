@@ -1,12 +1,21 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { Socket } from 'node:net';
-import type { BluestacksInstance } from '../../shared/bluestacks.js';
+import {
+  hasUnsupportedOcrScript,
+  nameSimilarity,
+  type BluestacksInstance,
+} from '../../shared/bluestacks.js';
 import type { BluestacksDeviceManager } from '../bluestacks-device-manager.js';
 import {
   detectHomeTabBar,
+  extractActionBars,
+  extractPostCards,
+  findGroupSortButtonNode,
+  findJoinGroupButtonNode,
   findTextInputNode,
   flattenLiteNodes,
+  isDarkScreenOrReelMode,
   isGalleryCameraTile,
   isReactionButtonActive,
   isSolidBlueButton,
@@ -778,7 +787,13 @@ export function createScreenOps(
       ),
     back: (waitMs = 0) =>
       waitAfter(
-        devices.keyevent(serial, 4, signal).catch(() => null),
+        devices.keyevent?.(serial, 4, signal).catch(() => null) ?? Promise.resolve(),
+        waitMs,
+        signal,
+      ),
+    keyevent: (code: number, waitMs = 0) =>
+      waitAfter(
+        devices.keyevent?.(serial, code, signal).catch(() => null) ?? Promise.resolve(),
         waitMs,
         signal,
       ),
@@ -835,3 +850,344 @@ export function createScreenOps(
   };
 }
 export type ScreenOps = ReturnType<typeof createScreenOps>;
+export type FbLiteNavTarget =
+  | 'home'
+  | 'friends'
+  | 'reels'
+  | 'groups'
+  | 'menu'
+  | { kind: 'group'; groupId: string; groupName?: string }
+  | { kind: 'page'; pageId: string; pageName?: string };
+export interface FbLiteNavOptions {
+  fallbackUrl?: string;
+  waitMs?: number;
+  inspectHealthy?: boolean;
+}
+export interface FbLiteNavResult {
+  via: 'tab' | 'in-app-list' | 'in-app-search' | 'deep-link';
+  xml: LiteXmlNode | null;
+  png: Buffer;
+}
+const findTopLeftBackButton = (root: LiteXmlNode | null): LiteXmlNode | null =>
+  flattenLiteNodes(root).find(
+    (n) =>
+      n.clickable &&
+      n.bounds.x1 <= 16 &&
+      n.bounds.x2 <= 96 &&
+      n.bounds.y1 >= 24 &&
+      n.bounds.y2 <= 112,
+  ) ?? null;
+const findTabNodeForRect = (root: LiteXmlNode | null, rect: RectBounds): LiteXmlNode | null =>
+  flattenLiteNodes(root).find(
+    (n) =>
+      n.clickable &&
+      Math.abs(n.bounds.x1 - rect.x1) <= 8 &&
+      Math.abs(n.bounds.y1 - rect.y1) <= 8 &&
+      Math.abs(n.bounds.w - rect.w) <= 12,
+  ) ?? null;
+const isUsableNavName = (raw: string | undefined): string => {
+  const t = raw?.trim() ?? '';
+  if (t.length < 2 || t === '-' || /^\d+$/.test(t) || /^(?:unknown|未知|小组|专页)$/i.test(t))
+    return '';
+  return hasUnsupportedOcrScript(t) ? '' : t;
+};
+const navFallbackUrl = (target: FbLiteNavTarget, explicit?: string): string => {
+  if (explicit) return explicit;
+  if (typeof target !== 'string') {
+    return target.kind === 'group'
+      ? `https://www.facebook.com/groups/${encodeURIComponent(target.groupId)}/`
+      : `https://www.facebook.com/${encodeURIComponent(target.pageId)}`;
+  }
+  if (target === 'home') return 'https://www.facebook.com/';
+  if (target === 'friends') return 'https://www.facebook.com/friends/requests/';
+  if (target === 'reels') return 'https://www.facebook.com/reel/';
+  if (target === 'groups') return 'https://www.facebook.com/groups/feed/';
+  return 'https://www.facebook.com/bookmarks/';
+};
+const verifyTargetEntered = async (
+  ops: ScreenOps,
+  target: FbLiteNavTarget,
+  xml: LiteXmlNode | null,
+  png: Buffer,
+): Promise<boolean> => {
+  if (!xml || xml.packageName !== 'com.facebook.lite') return false;
+  if (target === 'home') {
+    if (detectHomeTabBar(xml) === null) return false;
+    if (extractPostCards(xml).length > 0 || extractActionBars(xml).length > 0) return true;
+    const txt = await ops.ocr(png, makeCanonicalRect(0, 80, 900, 900)).catch(() => '');
+    return /分享新鲜事|分享新鮮事|what'?sonyourmind|创建快拍|createstory|你的快拍|yourstory/i.test(
+      txt,
+    );
+  }
+  if (target === 'menu') {
+    const txt = await ops.ocr(png, makeCanonicalRect(0, 60, 900, 820)).catch(() => '');
+    return /菜单|菜單|menu|设置|settings|专业面板|professionaldashboard|好友|小组|groups/i.test(
+      txt,
+    );
+  }
+  if (target === 'friends') {
+    const txt = await ops.ocr(png, makeCanonicalRect(0, 60, 900, 700)).catch(() => '');
+    return /好友|朋友|friends|请求|requests|可能认识|peopleyoumayknow|加为好友|addfriend/i.test(
+      txt,
+    );
+  }
+  if (target === 'reels') {
+    if (await isDarkScreenOrReelMode(png).catch(() => false)) return true;
+    const txt = await ops.ocr(png, makeCanonicalRect(0, 40, 900, 1450)).catch(() => '');
+    return /reels?|短视频|關注|关注|follow/i.test(txt);
+  }
+  if (target === 'groups') {
+    const txt = await ops.ocr(png, makeCanonicalRect(0, 40, 900, 640)).catch(() => '');
+    return /小组|社团|社團|groups|为你推荐|发现|發現|discover|你的小组|yourgroups|动态/i.test(txt);
+  }
+  if (findTextInputNode(xml) !== null && detectHomeTabBar(xml) === null) return false;
+  if (
+    target.kind === 'group' &&
+    (findJoinGroupButtonNode(xml) ||
+      findGroupSortButtonNode(xml) ||
+      extractPostCards(xml).length > 0)
+  ) {
+    const headerTxt = await ops.ocr(png, makeCanonicalRect(0, 40, 900, 560)).catch(() => '');
+    const cleanName = target.groupName?.trim() ?? '';
+    if (!cleanName || nameSimilarity(headerTxt, cleanName) >= 0.48) return true;
+  }
+  const headerTxt = await ops.ocr(png, makeCanonicalRect(0, 40, 900, 560)).catch(() => '');
+  const needle = (target.kind === 'group' ? target.groupName : target.pageName)?.trim() ?? '';
+  if (needle && nameSimilarity(headerTxt, needle) >= 0.52) return true;
+  return (
+    target.kind === 'group' &&
+    /写点什么|寫點什麼|分享新鲜事|writesomething|createapublicpost/i.test(headerTxt)
+  );
+};
+async function openMenuGridShortcut(
+  ops: ScreenOps,
+  tabBar: NonNullable<ReturnType<typeof detectHomeTabBar>>,
+  pattern: RegExp,
+  excludeRe: RegExp | null,
+  target: 'groups' | 'reels',
+  waitMs: number,
+): Promise<FbLiteNavResult | null> {
+  const menuTab = tabBar.tabs.at(-1);
+  if (!menuTab) return null;
+  await ops.tap(menuTab.cx, menuTab.cy, 1500);
+  const { xml: menuXml, png: menuPng } = await ops.capture();
+  const tiles = filterClickableNodes(
+    menuXml,
+    (n) =>
+      n.bounds.y1 >= 180 &&
+      n.bounds.y2 <= 1360 &&
+      n.bounds.w >= 140 &&
+      n.bounds.w <= 460 &&
+      n.bounds.h >= 56 &&
+      n.bounds.h <= 190,
+  ).slice(0, 14);
+  for (const tile of tiles) {
+    const xmlTxt = `${tile.text} ${tile.contentDesc}`.replace(/\s+/g, '');
+    const txt = xmlTxt || (await ops.ocr(menuPng, tile.bounds).catch(() => ''));
+    if (!txt || (excludeRe && excludeRe.test(txt)) || !pattern.test(txt)) continue;
+    await ops.tap(tile.bounds.cx, tile.bounds.cy, waitMs);
+    const { xml, png } = await ops.capture();
+    if (await verifyTargetEntered(ops, target, xml, png)) return { via: 'tab', xml, png };
+    break;
+  }
+  return null;
+}
+async function tryEnterNamedTargetInApp(
+  ops: ScreenOps,
+  target:
+    | { kind: 'group'; groupId: string; groupName?: string }
+    | { kind: 'page'; pageId: string; pageName?: string },
+  curXml: LiteXmlNode,
+  curPng: Buffer,
+  waitMs: number,
+): Promise<FbLiteNavResult | null> {
+  const targetName = isUsableNavName(target.kind === 'group' ? target.groupName : target.pageName);
+  if (!targetName) return null;
+  const tabBar = detectHomeTabBar(curXml);
+  const topText = !tabBar
+    ? await ops.ocr(curPng, makeCanonicalRect(0, 30, 900, 260)).catch(() => '')
+    : '';
+  const onGroupsListScreen =
+    target.kind === 'group' &&
+    !tabBar &&
+    /小组|社团|社團|groups|你的小组|yourgroups/i.test(topText);
+  if (onGroupsListScreen) {
+    const rows = filterClickableNodes(
+      curXml,
+      (n) =>
+        n.bounds.y1 >= 210 &&
+        n.bounds.y2 <= 1460 &&
+        n.bounds.w >= 260 &&
+        n.bounds.h >= 54 &&
+        n.bounds.h <= 185,
+    ).slice(0, 10);
+    for (const row of rows) {
+      const txt =
+        `${row.text} ${row.contentDesc}`.trim() ||
+        (await ops.ocr(curPng, row.bounds).catch(() => ''));
+      if (txt && nameSimilarity(txt, targetName) >= 0.72) {
+        await ops.tap(row.bounds.cx, row.bounds.cy, waitMs);
+        const { xml, png } = await ops.capture();
+        if (await verifyTargetEntered(ops, target, xml, png))
+          return { via: 'in-app-list', xml, png };
+        break;
+      }
+    }
+  }
+  if (!tabBar) return null;
+  const topBtns = filterClickableNodes(
+    curXml,
+    (n) =>
+      n.bounds.y1 >= 20 &&
+      n.bounds.y2 <= Math.max(125, (tabBar.tabs[0]?.y1 ?? 130) - 6) &&
+      n.bounds.w >= 34 &&
+      n.bounds.w <= 130 &&
+      n.bounds.h >= 34 &&
+      n.bounds.h <= 110,
+  );
+  const searchBtn =
+    topBtns.find((n) => /search|搜索|搜尋/i.test(`${n.text} ${n.contentDesc} ${n.resourceId}`)) ??
+    topBtns.find((n) => n.bounds.x1 >= 675 && n.bounds.x2 <= 835);
+  if (!searchBtn) return null;
+  await ops.tap(searchBtn.bounds.cx, searchBtn.bounds.cy, 1100);
+  const searchXml = await ops.xml();
+  const searchInput = findTextInputNode(searchXml);
+  if (!searchInput) {
+    if (detectHomeTabBar(searchXml) === null) await ops.back(600);
+    return null;
+  }
+  await ops.paste(searchInput.bounds.cx, searchInput.bounds.cy, targetName);
+  await ops.wait(350);
+  await ops.keyevent(66, 2000);
+  const { xml: resXml, png: resPng } = await ops.capture();
+  const resultRows = filterClickableNodes(
+    resXml,
+    (n) =>
+      n.bounds.y1 >= 180 &&
+      n.bounds.y2 <= 1380 &&
+      n.bounds.w >= 280 &&
+      n.bounds.h >= 54 &&
+      n.bounds.h <= 210,
+  ).slice(0, 7);
+  for (const row of resultRows) {
+    const txt =
+      `${row.text} ${row.contentDesc}`.trim() ||
+      (await ops.ocr(resPng, row.bounds).catch(() => ''));
+    if (!txt || nameSimilarity(txt, targetName) < 0.68) continue;
+    await ops.tap(row.bounds.cx, row.bounds.cy, waitMs);
+    const { xml, png } = await ops.capture();
+    if (await verifyTargetEntered(ops, target, xml, png)) return { via: 'in-app-search', xml, png };
+    break;
+  }
+  await ops.back(600);
+  return null;
+}
+export async function navigateInFbLite(
+  ops: ScreenOps,
+  target: FbLiteNavTarget,
+  options?: FbLiteNavOptions,
+): Promise<FbLiteNavResult> {
+  const waitMs = options?.waitMs ?? 2200;
+  const fallbackUrl = navFallbackUrl(target, options?.fallbackUrl);
+  const finishFallback = async (): Promise<FbLiteNavResult> => {
+    if (options?.inspectHealthy) {
+      const { xml, png } = await ops.openInspect(fallbackUrl, waitMs);
+      return { via: 'deep-link', xml, png };
+    }
+    await ops.open(fallbackUrl, waitMs);
+    const { xml, png } = await ops.capture();
+    return { via: 'deep-link', xml, png };
+  };
+  let { xml: curXml, png: curPng } = await ops.capture();
+  if (!curXml || curXml.packageName !== 'com.facebook.lite') return finishFallback();
+  let tabBar = detectHomeTabBar(curXml);
+  if (typeof target === 'string') {
+    if (
+      target === 'groups' &&
+      !tabBar &&
+      (await verifyTargetEntered(ops, 'groups', curXml, curPng))
+    ) {
+      return { via: 'in-app-list', xml: curXml, png: curPng };
+    }
+    if (!tabBar) {
+      const backBtn = findTopLeftBackButton(curXml);
+      if (backBtn) {
+        await ops.tap(backBtn.bounds.cx, backBtn.bounds.cy, 1000);
+        ({ xml: curXml, png: curPng } = await ops.capture());
+        tabBar = detectHomeTabBar(curXml);
+      }
+    }
+    if (!tabBar) return finishFallback();
+    const tabPattern =
+      target === 'home'
+        ? /home|首页|首頁/i
+        : target === 'friends'
+          ? /friends?|好友|朋友/i
+          : target === 'reels'
+            ? /reels?|video|watch|短视频|视频|影片/i
+            : target === 'groups'
+              ? /groups?|小组|社团|社團/i
+              : /menu|菜单|菜單/i;
+    const labeledRect = tabBar.tabs.find((rect) => {
+      const n = findTabNodeForRect(curXml, rect);
+      return n ? tabPattern.test(`${n.text} ${n.contentDesc} ${n.resourceId}`) : false;
+    });
+    const directRect =
+      labeledRect ??
+      (target === 'home'
+        ? tabBar.tabs[0]
+        : target === 'menu'
+          ? tabBar.tabs.at(-1)
+          : target === 'friends' && tabBar.identityHint === 'personal'
+            ? tabBar.tabs[1]
+            : undefined);
+    if (directRect) {
+      await ops.tap(directRect.cx, directRect.cy, Math.min(waitMs, 1800));
+      const { xml, png } = await ops.capture();
+      if (await verifyTargetEntered(ops, target, xml, png)) {
+        if (options?.inspectHealthy) await ops.healthy(xml, png);
+        return { via: 'tab', xml, png };
+      }
+    }
+    if (target === 'groups' || target === 'reels') {
+      const res = await openMenuGridShortcut(
+        ops,
+        tabBar,
+        target === 'groups' ? /小组|社团|社團|groups?/i : /reels?|短视频|视频|video/i,
+        target === 'groups' ? /专页|公共主页|pages?/i : null,
+        target,
+        waitMs,
+      );
+      if (res) {
+        if (options?.inspectHealthy) await ops.healthy(res.xml, res.png);
+        return res;
+      }
+    }
+    return finishFallback();
+  }
+  const entered = await tryEnterNamedTargetInApp(ops, target, curXml, curPng, waitMs);
+  if (entered) {
+    if (options?.inspectHealthy) await ops.healthy(entered.xml, entered.png);
+    return entered;
+  }
+  return finishFallback();
+}
+export async function returnToFbLiteHome(ops: ScreenOps, waitMs = 1300): Promise<boolean> {
+  try {
+    let xml = await ops.xml().catch(() => null);
+    if (!xml || xml.packageName !== 'com.facebook.lite') return false;
+    for (let step = 0; step < 2 && detectHomeTabBar(xml) === null; step++) {
+      const backBtn = findTopLeftBackButton(xml);
+      if (!backBtn) break;
+      await ops.tap(backBtn.bounds.cx, backBtn.bounds.cy, 950);
+      xml = await ops.xml().catch(() => null);
+    }
+    const tabBar = detectHomeTabBar(xml);
+    if (!tabBar?.tabs[0]) return false;
+    await ops.tap(tabBar.tabs[0].cx, tabBar.tabs[0].cy, waitMs);
+    return true;
+  } catch (err) {
+    if (isTaskStoppedError(err)) throw err;
+    return false;
+  }
+}

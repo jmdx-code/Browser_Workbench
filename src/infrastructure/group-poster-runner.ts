@@ -23,6 +23,7 @@ import type { SqliteGroupBumperRepository } from './group-bumper-store.js';
 import {
   openAndFillPosterComposer,
   preparePosterTargetSurface,
+  returnPosterToHomeSmoothly,
 } from './group-poster-runner/poster-flow.js';
 import { FilesystemPosterMediaPreparer } from './group-poster-runner/poster-media-preparer.js';
 import { waitMediaAndSubmitPost } from './group-poster-runner/poster-publish.js';
@@ -442,6 +443,9 @@ export class GroupPosterBrowserAdapter implements GroupPosterBrowserPort {
           );
           await paceWait(1000);
         }
+      }
+      if (!callbacks.cancelled()) {
+        await returnPosterToHomeSmoothly({ getPage, guard, execOp });
       }
     } catch (outerErr) {
       const currentPage = currentConn?.browser.contexts()[0]?.pages()[0];

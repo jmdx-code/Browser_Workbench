@@ -4,6 +4,8 @@ import type { BluestacksInviterRunnerPort } from '../application/bluestacks/bs-t
 import {
   createScreenOps,
   filterClickableNodes,
+  navigateInFbLite,
+  returnToFbLiteHome,
   type BluestacksDeviceManager,
 } from './bluestacks-device-manager.js';
 import { isSolidBlueButton, makeCanonicalRect, type OcrRecognizer } from './bluestacks-vision.js';
@@ -57,9 +59,10 @@ export class BluestacksGroupInviterRunner {
     for (const group of groups) {
       ops.guard();
       callbacks.status(`正在进入小组 · ${group.name}`);
-      const { xml: groupXml, png: groupPng } = await ops.openInspect(
-        `https://www.facebook.com/groups/${encodeURIComponent(group.id)}/`,
-        2600,
+      const { xml: groupXml, png: groupPng } = await navigateInFbLite(
+        ops,
+        { kind: 'group', groupId: group.id, groupName: group.name },
+        { waitMs: 2600, inspectHealthy: true },
       );
       const headerBtns = filterClickableNodes(
         groupXml,
@@ -186,6 +189,7 @@ export class BluestacksGroupInviterRunner {
       }
       await ops.back(900);
     }
+    if (!signal.aborted) await returnToFbLiteHome(ops);
     return outcome;
   };
 }

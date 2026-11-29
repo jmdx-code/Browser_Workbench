@@ -37,6 +37,11 @@ export const TaskStepFailure = strictObj({
   if (!allowedResults[v.submissionPhase].includes(v.businessResult))
     addIssue(ctx, 'STEP_SUBMISSION_RESULT_MISMATCH');
 });
+const SURFACE_UNAVAILABLE_REASONS = new Set([
+  'MARKETPLACE_UNAVAILABLE',
+  'FRIENDS_UNAVAILABLE',
+  'GROUPS_UNAVAILABLE',
+]);
 export const TaskStepSkip = strictObj({
   version: z.literal(1),
   kind: z.literal('SKIPPED'),
@@ -45,6 +50,8 @@ export const TaskStepSkip = strictObj({
     'RESOURCE_EXHAUSTED',
     'FEATURE_UNAVAILABLE',
     'MARKETPLACE_UNAVAILABLE',
+    'FRIENDS_UNAVAILABLE',
+    'GROUPS_UNAVAILABLE',
     'USER_STOP',
   ]),
   dependencyStepId: Id.optional(),
@@ -52,7 +59,7 @@ export const TaskStepSkip = strictObj({
 }).superRefine((v, ctx) => {
   if ((v.reason === 'DEPENDENCY_FAILED') !== (v.dependencyStepId !== undefined))
     addIssue(ctx, 'STEP_SKIP_DEPENDENCY_MISMATCH');
-  if (v.reason === 'MARKETPLACE_UNAVAILABLE') {
+  if (SURFACE_UNAVAILABLE_REASONS.has(v.reason)) {
     if (v.endingId && v.currentStop && v.currentStop.requestId !== v.endingId)
       addIssue(ctx, 'STEP_ENDING_STOP_MISMATCH');
   } else if (v.endingId || v.currentStop) addIssue(ctx, 'STEP_SKIP_UNEXPECTED_STOP');
@@ -68,8 +75,18 @@ export const isMarketplaceUnavailableSkip = (
   status === 'SKIPPED' &&
   outcome?.kind === 'SKIPPED' &&
   outcome.reason === 'MARKETPLACE_UNAVAILABLE';
+export const isSurfaceUnavailableSkip = (
+  type: string,
+  status: string,
+  outcome?: Pick<StepOutcome, 'kind' | 'reason'>,
+): boolean =>
+  status === 'SKIPPED' &&
+  outcome?.kind === 'SKIPPED' &&
+  ((type === 'marketplace' && outcome.reason === 'MARKETPLACE_UNAVAILABLE') ||
+    (type === 'friends' && outcome.reason === 'FRIENDS_UNAVAILABLE') ||
+    (type === 'groups' && outcome.reason === 'GROUPS_UNAVAILABLE'));
 export const isSuccessfulTaskStep = (
   type: string,
   status: string,
   outcome?: Pick<StepOutcome, 'kind' | 'reason'>,
-): boolean => status === 'COMPLETED' || isMarketplaceUnavailableSkip(type, status, outcome);
+): boolean => status === 'COMPLETED' || isSurfaceUnavailableSkip(type, status, outcome);

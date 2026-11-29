@@ -2,6 +2,7 @@ import type {
   FACEBOOK_BROWSE_DIALOG_DISMISS_CSS,
   FACEBOOK_FRIEND_ADD_CSS,
   FACEBOOK_FRIEND_CONFIRM_CSS,
+  FACEBOOK_GROUP_JOIN_CSS,
 } from '../../shared/facebook-browse-route.js';
 import {
   serializeDomEval,
@@ -10,9 +11,45 @@ import {
 } from '../shared-dom-eval-runtime.js';
 import type { BrowseFeedSnapshot } from './browse-feed-and-like.js';
 export type { DOMRecord };
+export function isElementHiddenByAncestor(el: Element): boolean {
+  for (
+    let cur: Element | null = el;
+    cur && cur !== document.documentElement;
+    cur = cur.parentElement ?? null
+  ) {
+    if (
+      (typeof cur.hasAttribute === 'function' && cur.hasAttribute('hidden')) ||
+      (typeof cur.getAttribute === 'function' && cur.getAttribute('aria-hidden') === 'true')
+    ) {
+      return true;
+    }
+    const st = getComputedStyle(cur);
+    if (
+      st.display === 'none' ||
+      st.visibility === 'hidden' ||
+      Number.parseFloat(st.opacity || '1') === 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+export function selectActiveMain(visibleAreaFn: (el: Element) => number): {
+  mains: Element[];
+  main: Element | null;
+} {
+  const activeMains = Array.from(document.querySelectorAll('main,[role="main"]')).filter(
+    (el) => !isElementHiddenByAncestor(el) && visibleAreaFn(el) > 0,
+  );
+  const sorted = [...activeMains].sort((a, b) => visibleAreaFn(b) - visibleAreaFn(a));
+  return { mains: activeMains, main: sorted[0] ?? null };
+}
 export interface BrowseRuntime {
   homeSurface: boolean;
   reelSurface: boolean;
+  groupsSurface?: boolean;
+  groupsDiscoverRoute?: boolean;
+  groupsJoinsRoute?: boolean;
   searchPagesRoute: boolean;
   reservedDetourRx: RegExp;
   timelineDetourSurface: boolean;
@@ -31,6 +68,9 @@ export interface BrowseRuntime {
   canHitCenter: (el: Element, rect?: DOMRect) => boolean;
   canonicalDetourHref: (rawHref: string) => { url: string; id: string | null } | null;
   lookupRelayActor: (el: Element, actorId: string) => DOMRecord | null;
+  enabled?: (el: Element) => boolean;
+  clearDataAttrs?: (attrs: readonly string[], root?: ParentNode) => void;
+  isElementHiddenByAncestor?: (el: Element) => boolean;
 }
 export function createBrowseRuntime(createRt: typeof createDomEvalRuntime): BrowseRuntime {
   const {
@@ -43,17 +83,48 @@ export function createBrowseRuntime(createRt: typeof createDomEvalRuntime): Brow
     isBlockingBrowseDialog,
     clearDataAttrs,
   } = createRt();
+  const isHiddenByAncestor = (el: Element): boolean => {
+    for (
+      let cur: Element | null = el;
+      cur && cur !== document.documentElement;
+      cur = cur.parentElement ?? null
+    ) {
+      if (
+        (typeof cur.hasAttribute === 'function' && cur.hasAttribute('hidden')) ||
+        (typeof cur.getAttribute === 'function' && cur.getAttribute('aria-hidden') === 'true')
+      ) {
+        return true;
+      }
+      const st = getComputedStyle(cur);
+      if (
+        st.display === 'none' ||
+        st.visibility === 'hidden' ||
+        Number.parseFloat(st.opacity || '1') === 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
   const homeSurface = location.pathname === '/',
     reelSurface =
       /^\/(?:watch|reels)\/?$/.test(location.pathname) ||
       /^\/reel\/\d{1,30}\/?$/.test(location.pathname) ||
       (location.pathname === '/reel/' && location.search === '?s=tab' && !location.hash),
+    groupsSurface = /^\/groups(?:\/|$)/i.test(location.pathname),
+    groupsDiscoverRoute = /^\/groups\/discover\/?$/i.test(location.pathname),
+    groupsJoinsRoute = /^\/groups\/joins\/?$/i.test(location.pathname),
+    groupsFeedSurface =
+      /^\/groups(?:\/(?:feed|(?!discover(?:\/|$)|joins(?:\/|$)|create(?:\/|$)|search(?:\/|$)|notifications(?:\/|$)|settings(?:\/|$)|requests(?:\/|$)|invites(?:\/|$))(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2}){1,160}))?\/?$/i.test(
+        location.pathname,
+      ),
     searchPagesRoute = /^\/search\/pages\/?$/i.test(location.pathname),
     reservedDetourRx =
       /^\/(?:login(?:\.php)?|recover|checkpoint|disabled|suspended|account_status|restriction|groups|messages|settings|help|privacy|policies|ads|business|marketplace|watch|reels|reel|stories|friends|events|pages|search|photo(?:\.php)?|photos|videos|video\.php|permalink\.php|posts|bookmarks|notifications|memories|saved|gaming|hashtag|share|sharer(?:\.php)?|l\.php|ajax|api|dialog|profile\.php|post|composer|feed|home\.php|index\.php|logout\.php|reg|r\.php|fundraisers|live|offers|jobs|weather|crisisresponse|professional_dashboard|latest|me|menu|directory|legal|about|careers|developers|communitystandards|support|p)(?:\/|$)/i,
     timelineDetourSurface =
       !homeSurface &&
       !reelSurface &&
+      !groupsSurface &&
       !searchPagesRoute &&
       ((location.pathname === '/profile.php' &&
         /^\d{5,25}$/.test(new URLSearchParams(location.search).get('id') ?? '')) ||
@@ -61,22 +132,37 @@ export function createBrowseRuntime(createRt: typeof createDomEvalRuntime): Brow
         /^\/p\/[^/]{2,180}\/?$/i.test(location.pathname) ||
         (/^\/(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2}){2,160}\/?$/.test(location.pathname) &&
           !reservedDetourRx.test(location.pathname))),
-    feedLikeSurface = homeSurface || timelineDetourSurface,
+    feedLikeSurface = homeSurface || timelineDetourSurface || groupsFeedSurface,
     mains = Array.from(document.querySelectorAll('main,[role="main"]')).filter(
-      (el) => visibleArea(el) > 0,
+      (el) => !isHiddenByAncestor(el) && visibleArea(el) > 0,
     ),
-    marketplaceSurface =
-      /^\/marketplace(?:\/category\/[a-z0-9_-]{1,80}(?:\/search)?|\/(?:(?!(?:inbox|you|create|item|selling|buying|notifications|ineligible|search)(?:\/|$))[a-z0-9_-]{1,80})(?:\/search)?|\/search|\/item\/\d{1,30})?\/?$/i.test(
-        location.pathname ?? '',
-      ),
-    main =
-      mains.length === 1
-        ? mains[0]
-        : (marketplaceSurface || timelineDetourSurface || searchPagesRoute) && mains.length > 1
-          ? [...mains].sort((a, b) => visibleArea(b) - visibleArea(a))[0]
-          : null,
+    main = [...mains].sort((a, b) => visibleArea(b) - visibleArea(a))[0] ?? null,
+    itemDetailRoute = /^\/marketplace\/item\/\d{1,30}\/?$/.test(location.pathname),
+    isMarketplaceItemModal = (dlg: Element): boolean => {
+      if (!itemDetailRoute) return false;
+      if (dlg.querySelector('[data-testid="feature-intervention-ok-button"]')) return false;
+      if (
+        [dlg, ...Array.from(dlg.querySelectorAll('[role="button"],button')).slice(0, 8)].some((n) =>
+          frames(n, 28).some((f) =>
+            /Checkpoint|CometErrorDialog|SentryBlockDialog|GroupsCometFeatureInterventionDialog/.test(
+              f.name,
+            ),
+          ),
+        )
+      ) {
+        return false;
+      }
+      const area = visibleArea(dlg);
+      return (
+        area >= innerWidth * innerHeight * 0.25 ||
+        Boolean(
+          dlg.querySelector('img[src], a[href*="/marketplace/"]') &&
+          (dlg.textContent?.trim().length ?? 0) >= 20,
+        )
+      );
+    },
     blockingDialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(
-      isBlockingBrowseDialog,
+      (dlg) => isBlockingBrowseDialog(dlg) && !isMarketplaceItemModal(dlg),
     ),
     dialogs = blockingDialogs.length > 0;
   clearDataAttrs(['data-wb-browse-dialog-dismiss']);
@@ -196,6 +282,9 @@ export function createBrowseRuntime(createRt: typeof createDomEvalRuntime): Brow
   return {
     homeSurface,
     reelSurface,
+    groupsSurface,
+    groupsDiscoverRoute,
+    groupsJoinsRoute,
     searchPagesRoute,
     reservedDetourRx,
     timelineDetourSurface,
@@ -214,36 +303,43 @@ export function createBrowseRuntime(createRt: typeof createDomEvalRuntime): Brow
     canHitCenter: (el: Element, rect?: DOMRect) => canHitCenter(el, { rect }),
     canonicalDetourHref,
     lookupRelayActor,
+    enabled,
+    clearDataAttrs,
+    isElementHiddenByAncestor: isHiddenByAncestor,
   };
 }
 function projectFeedInputFenceEntry(createRt: typeof createDomEvalRuntime) {
   const { visible, isBlockingBrowseDialog } = createRt();
-  const reservedDetourRx = new RegExp(
-    '^\\/(?:login(?:\\.php)?|recover|checkpoint|disabled|suspended|account_status|restriction|groups|messages|settings|help|privacy|policies|ads|business|marketplace|watch|reels|reel|stories|friends|events|pages|search|photo(?:\\.php)?|photos|videos|video\\.php|permalink\\.php|posts|bookmarks|notifications|memories|saved|gaming|hashtag|share|sharer(?:\\.php)?|l\\.php|ajax|api|dialog|profile\\.php|post|composer|feed|home\\.php|index\\.php|logout\\.php|reg|r\\.php|fundraisers|live|offers|jobs|weather|crisisresponse|professional_dashboard|latest|me|menu|directory|legal|about|careers|developers|communitystandards|support|p)(?:\\/|$)',
-    'i',
+  const isHiddenByAncestor = (el: Element): boolean => {
+    for (
+      let cur: Element | null = el;
+      cur && cur !== document.documentElement;
+      cur = cur.parentElement ?? null
+    ) {
+      if (
+        (typeof cur.hasAttribute === 'function' && cur.hasAttribute('hidden')) ||
+        (typeof cur.getAttribute === 'function' && cur.getAttribute('aria-hidden') === 'true')
+      ) {
+        return true;
+      }
+      const st = getComputedStyle(cur);
+      if (
+        st.display === 'none' ||
+        st.visibility === 'hidden' ||
+        Number.parseFloat(st.opacity || '1') === 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const mains = Array.from(document.querySelectorAll('main,[role="main"]')).filter(
+    (el) => !isHiddenByAncestor(el) && visible(el, { viewport: true, opacity: true }),
   );
-  const marketplaceSurfaceRx = new RegExp(
-    '^\\/marketplace(?:\\/category\\/[a-z0-9_-]{1,80}(?:\\/search)?|\\/(?:(?!(?:inbox|you|create|item|selling|buying|notifications|ineligible|search)(?:\\/|$))[a-z0-9_-]{1,80})(?:\\/search)?|\\/search|\\/item\\/\\d{1,30})?\\/?$',
-    'i',
-  );
-  const mains = Array.from(document.querySelectorAll('main,[role="main"]')).filter((el) =>
-    visible(el, { viewport: true, opacity: true }),
-  );
-  const path = location.pathname ?? '';
-  const detourLikeSurface =
-    /^\/search\/pages\/?$/i.test(path) ||
-    (path === '/profile.php' &&
-      /^\d{5,25}$/.test(new URLSearchParams(location.search).get('id') ?? '')) ||
-    /^\/(?:people|pages)\/[^/]+\/\d{5,25}\/?$/i.test(path) ||
-    /^\/p\/[^/]{2,180}\/?$/i.test(path) ||
-    (/^\/(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2}){2,160}\/?$/.test(path) && !reservedDetourRx.test(path));
   return {
     url: location.href,
     timeOrigin: performance.timeOrigin,
-    ready:
-      document.readyState !== 'loading' &&
-      (mains.length === 1 ||
-        ((marketplaceSurfaceRx.test(path) || detourLikeSurface) && mains.length > 1)),
+    ready: document.readyState !== 'loading' && mains.length >= 1,
     visible: document.visibilityState === 'visible',
     blocked: Array.from(document.querySelectorAll('[role="dialog"]')).some(isBlockingBrowseDialog),
     scrollY: Math.max(0, scrollY),
@@ -486,7 +582,31 @@ export function readBrowseFriendsAndMarket(rt: BrowseRuntime): BrowseFriendsAndM
     /^\/marketplace(?:\/category\/[a-z0-9_-]{1,80}(?:\/search)?|\/(?:(?!(?:inbox|you|create|item|selling|buying|notifications|ineligible|search)(?:\/|$))[a-z0-9_-]{1,80})(?:\/search)?|\/search)?\/?$/i.test(
       location.pathname,
     );
-  const marketplaceCategories: string[] = [];
+  const marketplaceCategories = marketplace
+    ? [
+        ...new Set(
+          Array.from(
+            document.querySelectorAll<HTMLAnchorElement>(
+              '[role="navigation"] a[href*="/marketplace/category/"], main a[href*="/marketplace/category/"], [role="main"] a[href*="/marketplace/category/"]',
+            ),
+          )
+            .slice(0, 80)
+            .filter((el) => visibleArea(el) > 0)
+            .map((el) => {
+              try {
+                const u = new URL(el.href, 'https://www.facebook.com');
+                return u.origin === 'https://www.facebook.com' &&
+                  /^\/marketplace\/category\/[a-z0-9_-]{1,80}\/?$/i.test(u.pathname)
+                  ? 'https://www.facebook.com' + u.pathname.replace(/\/?$/, '/')
+                  : '';
+              } catch {
+                return '';
+              }
+            })
+            .filter(Boolean),
+        ),
+      ].slice(0, 32)
+    : [];
   const items = marketplace
     ? Array.from(main?.querySelectorAll('a[href]') ?? [])
         .slice(0, 1000)
@@ -506,17 +626,23 @@ export function readBrowseFriendsAndMarket(rt: BrowseRuntime): BrowseFriendsAndM
     : [];
   const marketplaceKey = [...new Set(items)].slice(0, 8).join('|') || null;
   const itemRoute = /^\/marketplace\/item\/\d{1,30}\/?$/.test(location.pathname);
-  const detailRoot = main ?? document.body;
+  const detailDialog = itemRoute
+    ? (Array.from(document.querySelectorAll('[role="dialog"]'))
+        .filter((d) => visibleArea(d) >= innerWidth * innerHeight * 0.25)
+        .sort((a, b) => visibleArea(b) - visibleArea(a))[0] ?? null)
+    : null;
+  const detailSurfaceRoot = detailDialog ?? main;
+  const detailRoot = detailSurfaceRoot ?? document.body;
   const hasDetailText =
     itemRoute &&
-    !!main &&
+    !!detailSurfaceRoot &&
     (Array.from(detailRoot.querySelectorAll('h1,h2,h3,[role="heading"],span[dir="auto"]'))
       .slice(0, 120)
       .some((el) => visibleArea(el) > 0 && (el.textContent?.trim().length ?? 0) >= 2) ||
-      (main.textContent?.replace(/\s+/g, ' ').trim().length ?? 0) >= 20);
+      (detailSurfaceRoot.textContent?.replace(/\s+/g, ' ').trim().length ?? 0) >= 20);
   const hasDetailMediaOrAction =
     itemRoute &&
-    !!main &&
+    !!detailSurfaceRoot &&
     (Array.from(detailRoot.querySelectorAll('img,video,svg image'))
       .slice(0, 120)
       .some((el) =>
@@ -527,7 +653,7 @@ export function readBrowseFriendsAndMarket(rt: BrowseRuntime): BrowseFriendsAndM
       Array.from(detailRoot.querySelectorAll('[role="button"],a[href*="/marketplace/"]'))
         .slice(0, 80)
         .some((el) => visibleArea(el) > 0));
-  const detailLoaded = itemRoute && !!main && hasDetailText && hasDetailMediaOrAction;
+  const detailLoaded = itemRoute && !!detailSurfaceRoot && hasDetailText && hasDetailMediaOrAction;
   const noAccessRoute = /^\/marketplace\/ineligible\/?$/.test(location.pathname);
   const marketRoot = main ?? (noAccessRoute ? document.body : null);
   const checkMarketUnavailable =
@@ -605,6 +731,9 @@ export function readBrowseDetoursAndSearch(rt: BrowseRuntime, feed: BrowseFeedSn
     lookupRelayActor,
   } = rt;
   const { orderedPosts } = feed;
+  for (const old of Array.from(document.querySelectorAll('[data-wb-detour-url]'))) {
+    old.removeAttribute('data-wb-detour-url');
+  }
   const feedDetourTargets: { url: string; kind: 'profile' | 'page'; name?: string }[] = [];
   if (homeSurface && main) {
     const seenDetourUrls = new Set<string>(),
@@ -672,6 +801,7 @@ export function readBrowseDetoursAndSearch(rt: BrowseRuntime, feed: BrowseFeedSn
         kind = hasFollowBtn ? 'page' : 'profile';
       }
       const authorName = (authorLink.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
+      authorLink.setAttribute('data-wb-detour-url', parsed.url);
       feedDetourTargets.push({
         url: parsed.url,
         kind,
@@ -720,4 +850,139 @@ export function readBrowseDetoursAndSearch(rt: BrowseRuntime, feed: BrowseFeedSn
     }
   }
   return { feedDetourTargets, searchPageMatches };
+}
+export interface BrowseGroupsSnapshot {
+  groupsRoute: boolean;
+  groupsDiscoverRoute: boolean;
+  groupsJoinsRoute: boolean;
+  joinedGroups: { url: string; id: string; name: string }[];
+  groupJoinCSS: typeof FACEBOOK_GROUP_JOIN_CSS | null;
+  groupJoinCandidateCount: number;
+  hasMembershipQuestionsDialog: boolean;
+  groupsKey: string | null;
+}
+export function readBrowseGroupsSurface(rt: BrowseRuntime): BrowseGroupsSnapshot {
+  const { visibleArea, main, canHitCenter } = rt;
+  const groupsRoute = /^\/groups(?:\/|$)/i.test(location.pathname);
+  const groupsDiscoverRoute = /^\/groups\/discover\/?$/i.test(location.pathname);
+  const groupsJoinsRoute = /^\/groups\/joins\/?$/i.test(location.pathname);
+  for (const old of Array.from(document.querySelectorAll('[data-wb-group-join]'))) {
+    old.removeAttribute('data-wb-group-join');
+  }
+  const reservedGroupSegs = new Set([
+    'feed',
+    'discover',
+    'joins',
+    'create',
+    'search',
+    'notifications',
+    'settings',
+    'requests',
+    'invites',
+  ]);
+  const joinedGroups: { url: string; id: string; name: string }[] = [];
+  const seenIds = new Set<string>();
+  const navRoots = [
+    ...Array.from(document.querySelectorAll('[role="navigation"]')).filter(
+      (el) => visibleArea(el) > 0,
+    ),
+    ...(groupsJoinsRoute && main ? [main] : []),
+  ];
+  for (const root of navRoots) {
+    if (joinedGroups.length >= 24) break;
+    for (const link of Array.from(root.querySelectorAll<HTMLAnchorElement>('a[href]')).slice(
+      0,
+      200,
+    )) {
+      if (joinedGroups.length >= 24) break;
+      if (visibleArea(link) <= 0) continue;
+      let seg = '';
+      try {
+        const u = new URL(link.href, 'https://www.facebook.com');
+        if (u.origin !== 'https://www.facebook.com') continue;
+        const m = /^\/groups\/([^/]+)\/?$/i.exec(u.pathname);
+        if (!m?.[1]) continue;
+        seg = decodeURIComponent(m[1]).trim();
+      } catch {
+        continue;
+      }
+      if (!seg || reservedGroupSegs.has(seg.toLowerCase())) continue;
+      const lower = seg.toLowerCase();
+      if (seenIds.has(lower)) continue;
+      const name = (link.textContent ?? link.getAttribute('aria-label') ?? '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 160);
+      if (!name) continue;
+      seenIds.add(lower);
+      joinedGroups.push({
+        url: 'https://www.facebook.com/groups/' + encodeURIComponent(seg) + '/',
+        id: seg,
+        name,
+      });
+    }
+  }
+  let groupJoinCSS: typeof FACEBOOK_GROUP_JOIN_CSS | null = null;
+  let groupJoinCandidateCount = 0;
+  if (groupsDiscoverRoute && main) {
+    const excludeRx =
+      /^(?:已加入|已申请|已申請|已发送|已發送|请求中|請求中|待审核|待審核|取消|隐藏|隱藏|移除|离开|離開|退出|Joined|Pending|Requested|Cancel|Hide|Dismiss|Remove|Leave|Following|已关注|已追蹤)/iu;
+    const joinRx =
+      /^(?:加入小组|加入社團|加入群組|加入该小组|加入該社團|Join\s+group|Join|Tham\s+gia\s+nhóm|เข้าร่วมกลุ่ม|အဖွဲ့ဝင်ရန်)$/iu;
+    const joinCandidates = Array.from(main.querySelectorAll<HTMLElement>('[role="button"], button'))
+      .slice(0, 240)
+      .filter((btn) => {
+        if (
+          visibleArea(btn) <= 0 ||
+          btn.getAttribute('aria-disabled') === 'true' ||
+          btn.hasAttribute('disabled')
+        )
+          return false;
+        const aria = (btn.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim();
+        const txt = (btn.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if ((aria && excludeRx.test(aria)) || (txt && excludeRx.test(txt))) return false;
+        return joinRx.test(aria) || joinRx.test(txt);
+      });
+    groupJoinCandidateCount = joinCandidates.length;
+    const hittable = joinCandidates.find((btn) => canHitCenter(btn)) ?? joinCandidates[0];
+    if (hittable) {
+      if (!canHitCenter(hittable)) hittable.scrollIntoView({ block: 'center', inline: 'nearest' });
+      if (canHitCenter(hittable)) {
+        hittable.setAttribute('data-wb-group-join', '1');
+        groupJoinCSS = '[data-wb-group-join="1"]';
+      }
+    }
+  }
+  const hasMembershipQuestionsDialog = Array.from(
+    document.querySelectorAll('[role="dialog"], [aria-modal="true"]'),
+  ).some((dlg) => {
+    if (visibleArea(dlg) <= 0) return false;
+    const text = (dlg.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const hasInputs = Boolean(
+      dlg.querySelector(
+        'textarea, input[type="text"], input[type="radio"], input[type="checkbox"]',
+      ),
+    );
+    return (
+      hasInputs &&
+      /(?:Answer\s+questions|Membership\s+questions|Pending\s+questions|回答问题|回答問題|入群问题|社團問題|管理员问题|管理員問題|提交答案|Submit\s+answers)/i.test(
+        text,
+      )
+    );
+  });
+  const groupsKey = groupsDiscoverRoute
+    ? `groups-discover:n:${groupJoinCandidateCount}|y:${Math.floor(scrollY / 250)}`
+    : groupsJoinsRoute
+      ? `groups-joins:n:${joinedGroups.length}|y:${Math.floor(scrollY / 250)}`
+      : null;
+  return {
+    groupsRoute,
+    groupsDiscoverRoute,
+    groupsJoinsRoute,
+    joinedGroups,
+    groupJoinCSS,
+    groupJoinCandidateCount,
+    hasMembershipQuestionsDialog,
+    groupsKey,
+  };
 }

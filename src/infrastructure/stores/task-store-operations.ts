@@ -475,6 +475,8 @@ export const skipTaskStepDirect = (
     | 'RESOURCE_EXHAUSTED'
     | 'FEATURE_UNAVAILABLE'
     | 'MARKETPLACE_UNAVAILABLE'
+    | 'FRIENDS_UNAVAILABLE'
+    | 'GROUPS_UNAVAILABLE'
     | 'USER_STOP',
   dependencyStepId?: string,
 ): TC.Plan =>
