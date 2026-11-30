@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Canvas, SKRSContext2D } from '@napi-rs/canvas';
-import { isFacebookShareUrl } from '../../shared/bluestacks.js';
+import { extractNumericFbIdFromUrl, isFacebookShareUrl } from '../../shared/bluestacks.js';
 export const CANONICAL_WIDTH = 900;
 export const CANONICAL_HEIGHT = 1600;
 export interface RectBounds {
@@ -464,29 +464,15 @@ export async function resolveSharePostUrl(
 export async function resolveProfileShareUrl(
   rawUrl: string,
 ): Promise<{ numericId: string | null; resolvedUrl: string }> {
-  const extractNumeric = (urlStr: string): string | null => {
-    try {
-      const u = new URL(urlStr),
-        qId = u.searchParams.get('id')?.trim() ?? '';
-      if (/^\d{5,}$/.test(qId)) return qId;
-      return (
-        /^\/people\/[^/]+\/(\d{5,})/i.exec(u.pathname)?.[1] ??
-        /^\/(\d{5,})(?:\/|$)/.exec(u.pathname)?.[1] ??
-        null
-      );
-    } catch {
-      return null;
-    }
-  };
   let current = rawUrl.trim();
-  const direct = extractNumeric(current);
+  const direct = extractNumericFbIdFromUrl(current);
   if (direct) return { numericId: direct, resolvedUrl: current };
   for (let hop = 0; hop < 3 && /^https?:\/\//i.test(current); hop++) {
     try {
       const loc = await fetchRedirectLocation(current);
       if (!loc) break;
       current = new URL(loc, current).href;
-      const found = extractNumeric(current);
+      const found = extractNumericFbIdFromUrl(current);
       if (found) return { numericId: found, resolvedUrl: current };
     } catch {
       break;

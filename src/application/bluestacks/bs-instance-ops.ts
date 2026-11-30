@@ -8,6 +8,9 @@ import {
   BluestacksSwitchIdentityInput,
   DEFAULT_BLUESTACKS_RISK_LIMIT_SETTINGS,
   bluestacksDisplayTitle,
+  isBluestacksPortraitResolution,
+  isValidNumericBsAccountId,
+  resolveDisplayBsNumericId,
   type BluestacksModuleProfileStat,
 } from '../../shared/bluestacks.js';
 import type { BumperProfileStat } from '../../shared/group-bumper.js';
@@ -94,8 +97,47 @@ export async function launchInstancesOp(
     `正在启动 ${candidates.length} 个蓝蝶窗口…`,
     '启动失败: ',
     async (id, _saveText, signal) => {
-      await ctx.devices.launchInstance(id, signal);
+      const launched = await ctx.devices.launchInstance(id, signal);
       await saveLastStatusSafe(ctx, id, '窗口已启动');
+      const needsAutoInspect =
+        !signal.aborted &&
+        launched.fbLiteInstalled !== false &&
+        isBluestacksPortraitResolution(launched.fbWidth, launched.fbHeight) &&
+        (launched.accountState === 'unknown' ||
+          !launched.accountName.trim() ||
+          !isValidNumericBsAccountId(resolveDisplayBsNumericId(launched)));
+      if (!needsAutoInspect) return;
+      try {
+        const inspected = await withTrackedDeviceOp(ctx, ctx.inspectingIds, id, () =>
+          ctx.devices.inspectAccount(id, signal),
+        );
+        if (inspected.accountState === 'verification') {
+          await saveLastStatusSafe(ctx, id, '窗口已启动 · 需安全验证');
+        } else if (inspected.accountState === 'restricted') {
+          await saveLastStatusSafe(ctx, id, '窗口已启动 · 账号受限');
+        } else if (inspected.accountState === 'logged-out') {
+          await saveLastStatusSafe(ctx, id, '窗口已启动 · 未登录');
+        } else if (inspected.accountState === 'logged-in') {
+          const name = inspected.accountName.trim() || bluestacksDisplayTitle(inspected);
+          const numId = resolveDisplayBsNumericId(inspected);
+          await saveLastStatusSafe(
+            ctx,
+            id,
+            numId ? `窗口已启动 · ${name} · ID ${numId}` : `窗口已启动 · ${name}`,
+          );
+        } else {
+          await saveLastStatusSafe(ctx, id, '窗口已启动 · 待识别');
+        }
+      } catch (err) {
+        if (signal.aborted || (err instanceof Error && err.message === 'TASK_STOPPED')) throw err;
+        const msg = errMsg(err);
+        const fallbackStatus = /未登录|logged-out/i.test(msg)
+          ? '窗口已启动 · 未登录'
+          : /安全验证|checkpoint|verification/i.test(msg)
+            ? '窗口已启动 · 需安全验证'
+            : '窗口已启动 · 待识别';
+        await saveLastStatusSafe(ctx, id, fallbackStatus);
+      }
     },
     (ok, errs) =>
       errs.length

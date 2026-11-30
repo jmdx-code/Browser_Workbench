@@ -56,7 +56,9 @@ async function requireSavedInstance(
 export async function discoverInstances(
   ctx: DeviceRuntimeContext,
 ): Promise<{ instances: BluestacksInstance[]; config: BluestacksRuntimeConfig }> {
-  const { config, adbPath, effectiveConfPath } = await resolveRuntimeConfig(ctx);
+  const { config, adbPath: resolvedAdbPath, effectiveConfPath } = await resolveRuntimeConfig(ctx);
+  const adbPath = ctx.adbPathOverride ?? resolvedAdbPath;
+  const execProc = ctx.runProcOverride ?? runProcess;
   let confEntries: ReturnType<typeof parseBluestacksConfContent> = [];
   if (effectiveConfPath) {
     try {
@@ -98,12 +100,12 @@ export async function discoverInstances(
   const openPorts = new Set(portChecks.filter((c) => c.open).map((c) => c.port));
   await Promise.all(
     [...openPorts].map((port) =>
-      runProcess(adbPath, ['connect', `127.0.0.1:${port}`], { timeoutMs: 6000 }).catch(() => null),
+      execProc(adbPath, ['connect', `127.0.0.1:${port}`], { timeoutMs: 6000 }).catch(() => null),
     ),
   );
   const onlineSerials = new Set<string>();
   try {
-    for (const line of (await runProcess(adbPath, ['devices'], { timeoutMs: 6000 }))
+    for (const line of (await execProc(adbPath, ['devices'], { timeoutMs: 6000 }))
       .toString('utf8')
       .split(/\r?\n/)) {
       const m = /^(\S+)\s+device$/.exec(line.trim());

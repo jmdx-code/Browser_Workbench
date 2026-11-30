@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { bluestacksDisplayTitle, type BluestacksState } from '../../../shared/bluestacks.js';
+import {
+  bluestacksDisplayTitle,
+  resolveDisplayBsNumericId,
+  type BluestacksState,
+} from '../../../shared/bluestacks.js';
 import { profileDisplayName, type Group, type Profile } from '../../../shared/contracts.js';
 import {
   includesUngroupedBucket,
@@ -138,15 +142,27 @@ function BsScopePicker(p: {
       ))}
       {showSingle && (
         <div className="flex max-h-40 flex-col gap-0.5 overflow-y-auto border-t border-slate-100 pt-1">
-          {p.instances.map((inst) => (
-            <Chk
-              key={inst.id}
-              className={optCls}
-              checked={p.selectedInstanceIds.includes(inst.id)}
-              onChange={() => p.onToggleInstance(inst.id)}
-              label={`${bluestacksDisplayTitle(inst)}${inst.accountName ? ` · ${inst.accountName}` : ''}`}
-            />
-          ))}
+          {p.instances.map((inst) => {
+            const numId = resolveDisplayBsNumericId(inst);
+            const role =
+              inst.accountState === 'logged-in'
+                ? inst.identityType === 'page'
+                  ? '[专页]'
+                  : inst.identityType === 'personal'
+                    ? '[个人]'
+                    : ''
+                : '';
+            const label = `${bluestacksDisplayTitle(inst)}${role || inst.accountName ? ` · ${[role, inst.accountName].filter(Boolean).join(' ')}` : ''}${numId ? ` · ${numId}` : ''}`;
+            return (
+              <Chk
+                key={inst.id}
+                className={optCls}
+                checked={p.selectedInstanceIds.includes(inst.id)}
+                onChange={() => p.onToggleInstance(inst.id)}
+                label={label}
+              />
+            );
+          })}
         </div>
       )}
     </div>

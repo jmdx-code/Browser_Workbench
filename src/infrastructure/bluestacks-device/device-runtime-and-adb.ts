@@ -40,6 +40,7 @@ export interface BluestacksDeviceRepo {
     androidSdk?: number | null;
     fbLiteVersion?: string | null;
   }): BluestacksInstance;
+  saveObservedNumericAccountId?(id: string, numericAccountId: string): BluestacksInstance | null;
   saveLastStatus(id: string, status: string | null): void;
 }
 export interface DeviceRuntimeContext {
@@ -55,6 +56,7 @@ export interface DeviceRuntimeContext {
   lastAdbStartServerAt: number;
   readonly serialRecoveryPromises: Map<string, Promise<void>>;
   readonly consecutiveAdbTimeoutsBySerial: Map<string, number>;
+  readonly lastIdentityVerifiedAt: Map<string, number>;
   readonly evidenceRecorder?: BluestacksEvidenceRecorder;
   readonly runProcOverride?: RunProcessFn;
   readonly adbPathOverride?: string;
@@ -81,6 +83,7 @@ export function createDeviceRuntimeContext(
     lastAdbStartServerAt: 0,
     serialRecoveryPromises: new Map(),
     consecutiveAdbTimeoutsBySerial: new Map(),
+    lastIdentityVerifiedAt: new Map(),
     ...(overrides.evidenceRecorder ? { evidenceRecorder: overrides.evidenceRecorder } : {}),
     ...(overrides.runProc ? { runProcOverride: overrides.runProc } : {}),
     ...(overrides.adbPath ? { adbPathOverride: overrides.adbPath } : {}),

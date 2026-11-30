@@ -104,6 +104,7 @@ interface SidebarRowShellProps {
   id: string;
   displayName: string;
   codeText: string;
+  subLine?: string | undefined;
   selected: boolean;
   isFiltered?: boolean;
   dropClass?: string;
@@ -189,6 +190,11 @@ export function SidebarRowShell(p: SidebarRowShellProps) {
             {p.codeText}
           </code>
         </span>
+        {p.subLine && (
+          <span className="truncate text-[11px] leading-tight text-[var(--text-2)]">
+            {p.subLine}
+          </span>
+        )}
         {p.taskText !== undefined && (
           <span
             className={`flex h-5 min-w-0 items-center gap-1.5 rounded-[5px] px-[7px] text-xs font-semibold ${p.taskClassName ?? ''} ${TASK_TONE_CLS[p.taskTone ?? p.tone] ?? ''}`}

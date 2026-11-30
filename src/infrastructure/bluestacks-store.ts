@@ -470,10 +470,9 @@ export class SqliteBluestacksRepository {
         nextName = keep ? input.accountName?.trim() || prevName : '',
         inName = input.accountName?.trim();
       const nameCh = Boolean(inName && prevName && inName.toLowerCase() !== prevName.toLowerCase());
-      const inNum =
-        input.numericAccountId && /^\d{5,}$/.test(input.numericAccountId.trim())
-          ? input.numericAccountId.trim()
-          : '';
+      const inNum = BS.isValidNumericBsAccountId(input.numericAccountId)
+        ? input.numericAccountId.trim()
+        : '';
       const nextNumId = cleared ? '' : inNum || (nameCh ? '' : Q.s(ex.numeric_account_id));
       const cleanAcc = (raw: string | undefined) =>
         raw && !isCompositeRowAcc(raw, ex) ? raw.trim() : '';
@@ -518,6 +517,27 @@ export class SqliteBluestacksRepository {
       const updated = Q.getRow(this.db, 'SELECT * FROM bluestacks_instances WHERE id=?', parsedId);
       if (!updated) throw new ProductError('INSTANCE_NOT_FOUND', '蓝蝶实例不存在', 404);
       return mapInstanceRow(updated, true);
+    });
+  }
+  saveObservedNumericAccountId(id: string, numericAccountId: string): BS.BluestacksInstance | null {
+    if (!BS.isValidNumericBsAccountId(numericAccountId)) return null;
+    const parsedId = z.uuid().parse(id);
+    const cleanId = numericAccountId.trim();
+    return transaction(this.db, () => {
+      const row = Q.getRow(this.db, 'SELECT * FROM bluestacks_instances WHERE id=?', parsedId);
+      if (!row) return null;
+      const cur = mapInstanceRow(row, false);
+      if (cur.numericAccountId === cleanId && cur.accountId === cleanId) return cur;
+      Q.run(
+        this.db,
+        'UPDATE bluestacks_instances SET numeric_account_id=?, account_id=?, updated_at=? WHERE id=?',
+        cleanId,
+        cleanId,
+        Date.now(),
+        parsedId,
+      );
+      const updated = Q.getRow(this.db, 'SELECT * FROM bluestacks_instances WHERE id=?', parsedId);
+      return updated ? mapInstanceRow(updated, false) : null;
     });
   }
   saveLastStatus = (id: string, status: string | null): void =>

@@ -666,6 +666,45 @@ export function isCompositePlaceholderBsAccountId(
     /^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(t)
   );
 }
+export function isValidNumericBsAccountId(value: string | null | undefined): value is string {
+  return typeof value === 'string' && /^\d{5,}$/.test(value.trim());
+}
+export function resolveDisplayBsNumericId(
+  inst: Pick<BluestacksInstance, 'numericAccountId' | 'accountId'>,
+): string {
+  const num = inst.numericAccountId?.trim() ?? '';
+  if (isValidNumericBsAccountId(num)) return num;
+  const acc = inst.accountId.trim();
+  return isValidNumericBsAccountId(acc) ? acc : '';
+}
+const NON_ACTOR_FB_PATH_RE =
+  /^\/(?:groups|share|reel|watch|photo|videos|events|marketplace|stories)(?:\/|$)/i;
+export function extractNumericFbIdFromUrl(rawUrl: string | null | undefined): string | null {
+  const trimmed = rawUrl?.trim() ?? '';
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (NON_ACTOR_FB_PATH_RE.test(u.pathname)) return null;
+    const qId = u.searchParams.get('id')?.trim() ?? '';
+    if (isValidNumericBsAccountId(qId)) return qId;
+    const matchers = [
+      /^\/people\/[^/]+\/(\d{5,})(?:\/|$)/i,
+      /^\/pages\/(?!category\/)[^/]+\/(\d{5,})(?:\/|$)/i,
+      /^\/pages\/category\/[^/]+\/(?:[^/]+-)?(\d{5,})(?:\/|$)/i,
+      /^\/p\/(?:[^/]+-)?(\d{5,})(?:\/|$)/i,
+      /^\/pg\/(\d{5,})(?:\/|$)/i,
+      /^\/(\d{5,})(?:\/|$)/,
+    ];
+    for (const re of matchers) {
+      const m = re.exec(u.pathname);
+      if (m?.[1] && isValidNumericBsAccountId(m[1])) return m[1];
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 export const resolveEffectiveBsAccountId = (
   inst: Pick<BluestacksInstance, 'id' | 'accountId' | 'numericAccountId'> &
     Partial<Pick<BluestacksInstance, 'displayName' | 'instanceKey'>>,

@@ -89,6 +89,7 @@ export function createGoogleSheetsContext(
     cancelledProfiles: new Set<string>(),
     metricsAbortByLink: new Map<string, AbortController>(),
     activeBluestacksAborts: new Map<string, AbortController>(),
+    bsIdentitySyncCooldownByInstance: new Map<string, number>(),
     recordWriteLocks: new Map<string, Promise<void>>(),
     concurrency: { maxProfiles: null as number | null, maxBluestacks: null as number | null },
     wakeRecordsLinkToActive,

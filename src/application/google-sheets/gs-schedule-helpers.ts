@@ -1,6 +1,7 @@
 import {
   bluestacksDisplayTitle,
   isBluestacksPortraitResolution,
+  resolveDisplayBsNumericId,
   type BluestacksInstance,
 } from '../../shared/bluestacks.js';
 import {
@@ -481,6 +482,25 @@ export async function switchChromeProfilePageIfNeeded(
   });
   if (!ok) throw new Error(`未能切换至目标专页（${opts.targetPageName || opts.targetPageId}）`);
 }
+const isExactActiveBsPageMatch = (
+  inst: BluestacksInstance,
+  normId: string,
+  normName: string,
+): boolean => {
+  const displayNumId = resolveDisplayBsNumericId(inst).toLowerCase();
+  if (
+    Boolean(normId) &&
+    (displayNumId === normId || inst.accountId.trim().toLowerCase() === normId)
+  ) {
+    return true;
+  }
+  return (
+    !displayNumId &&
+    Boolean(normName) &&
+    normName !== normId &&
+    inst.accountName.trim().toLowerCase() === normName
+  );
+};
 export async function findBluestacksInstanceForPage(
   ctx: GoogleSheetsContext,
   pageId: string,
@@ -512,15 +532,16 @@ export async function findBluestacksInstanceForPage(
   for (const bucket of [
     eligible.filter(
       (i) =>
-        (i.numericAccountId ?? '').trim().toLowerCase() === normId ||
-        i.accountId.trim().toLowerCase() === normId,
+        Boolean(normId) &&
+        (resolveDisplayBsNumericId(i).toLowerCase() === normId ||
+          i.accountId.trim().toLowerCase() === normId),
     ),
     eligible.filter(
       (i) =>
+        !resolveDisplayBsNumericId(i) &&
         Boolean(normName) &&
         normName !== normId &&
-        (i.accountName.trim().toLowerCase() === normName ||
-          (i.managedIdentities ?? []).some((m) => m.name.trim().toLowerCase() === normName)),
+        i.accountName.trim().toLowerCase() === normName,
     ),
   ]) {
     for (const inst of [...bucket].sort((a, b) => Number(b.online) - Number(a.online))) {
@@ -530,16 +551,62 @@ export async function findBluestacksInstanceForPage(
       }
     }
   }
-  if (!ordered.length) return { status: 'not_found' };
   const claimMeta = {
     linkId: link.id,
     kind: 'post_schedule' as const,
     title: link.title,
     status: '准备蓝蝶排贴发布…',
   };
-  for (const inst of ordered)
-    if (await tryClaimProfile(ctx, inst.id, claimMeta)) return { status: 'found', instance: inst };
-  return { status: 'busy', label: ordered[0] ? bluestacksDisplayTitle(ordered[0]) : pageId };
+  if (ordered.length > 0) {
+    for (const inst of ordered)
+      if (await tryClaimProfile(ctx, inst.id, claimMeta))
+        return { status: 'found', instance: inst };
+    return { status: 'busy', label: ordered[0] ? bluestacksDisplayTitle(ordered[0]) : pageId };
+  }
+  const syncFn = ctx.deps.bluestacks.syncOnlineInstanceIdentityForSheet;
+  if (!syncFn) return { status: 'not_found' };
+  const cooldownMap = ctx.bsIdentitySyncCooldownByInstance;
+  const startNow = ctx.nowFn();
+  const syncCandidates = eligible
+    .filter(
+      (inst) =>
+        inst.online &&
+        !ctx.activeProfiles.has(inst.id) &&
+        !ctx.claimingProfiles.has(inst.id) &&
+        !ctx.deps.bluestacks?.isProfileRunning?.(inst.id) &&
+        startNow - (cooldownMap.get(inst.id) ?? 0) >= 180_000,
+    )
+    .slice(0, 6);
+  let busyMatched: BluestacksInstance | null = null;
+  for (const cand of syncCandidates) {
+    const now = ctx.nowFn();
+    if (
+      ctx.activeProfiles.has(cand.id) ||
+      ctx.claimingProfiles.has(cand.id) ||
+      ctx.deps.bluestacks?.isProfileRunning?.(cand.id) ||
+      now - (cooldownMap.get(cand.id) ?? 0) < 180_000
+    ) {
+      continue;
+    }
+    cooldownMap.set(cand.id, now);
+    const synced = await syncFn(cand.id).catch(() => null);
+    if (!synced || synced.accountState !== 'logged-in') continue;
+    if (!isExactActiveBsPageMatch(synced, normId, normName)) continue;
+    if (await tryClaimProfile(ctx, synced.id, claimMeta)) {
+      await safeAppendSheetLog(
+        ctx,
+        link.id,
+        'info',
+        'schedule_bs_lazy_sync_hit',
+        `按需同步在线蓝蝶身份命中专页：${bluestacksDisplayTitle(synced)} -> ${synced.accountName || pageName || pageId}`,
+      );
+      return { status: 'found', instance: synced };
+    }
+    busyMatched ??= synced;
+  }
+  return busyMatched
+    ? { status: 'busy', label: bluestacksDisplayTitle(busyMatched) }
+    : { status: 'not_found' };
 }
 export async function buildScheduleTargets(
   ctx: GoogleSheetsContext,

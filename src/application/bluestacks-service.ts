@@ -50,6 +50,7 @@ import {
   runScheduledActiveStep,
   runScheduledInviterStep,
   runScheduledPosterStep,
+  syncOnlineInstanceIdentityForSheet,
 } from './bluestacks/bs-scheduled-and-sheets.js';
 import {
   type BluestacksActiveRunnerPort,
@@ -281,6 +282,8 @@ export class BluestacksService {
     runDirectPostsForSheet(this.ctx, input);
   runDirectPosterForSheet = (input: Parameters<typeof runDirectPosterForSheet>[1]) =>
     runDirectPosterForSheet(this.ctx, input);
+  syncOnlineInstanceIdentityForSheet = (instanceId: string, signal?: AbortSignal) =>
+    syncOnlineInstanceIdentityForSheet(this.ctx, instanceId, signal);
   listEvidence = () =>
     this.ctx.extra?.evidenceStore
       ? this.ctx.extra.evidenceStore.list()

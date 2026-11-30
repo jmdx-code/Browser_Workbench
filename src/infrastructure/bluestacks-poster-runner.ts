@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type { BluestacksPosterRunnerPort } from '../application/bluestacks/bs-types.js';
 import {
+  extractNumericFbIdFromUrl,
   isFacebookShareUrl,
+  resolveDisplayBsNumericId,
   resolveEffectiveBsAccountId,
   type BluestacksInstance,
 } from '../shared/bluestacks.js';
@@ -605,10 +607,22 @@ export class BluestacksGroupPosterRunner {
       if (!res.submitted) return failTarget(res.note ?? '发布未确认');
       outcome.posted++;
       if (res.note) outcome.notes.push(`${label}: ${res.note}`);
+      let effectiveAccountId = resolveEffectiveBsAccountId(inst);
+      if (isTimeline && res.postUrl) {
+        const observedId = extractNumericFbIdFromUrl(res.postUrl);
+        if (observedId) {
+          if (observedId !== resolveDisplayBsNumericId(inst)) {
+            await this.devices
+              .recordObservedNumericAccountId?.(inst.id, observedId)
+              .catch(() => null);
+          }
+          effectiveAccountId = observedId;
+        }
+      }
       const posterLog: PosterLog = {
         id: randomUUID(),
         profileId: inst.id,
-        accountId: resolveEffectiveBsAccountId(inst),
+        accountId: effectiveAccountId,
         accountName: inst.accountName || inst.displayName,
         accountAvatar: inst.avatarUrl,
         identityType,

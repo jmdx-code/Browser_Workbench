@@ -224,6 +224,7 @@ export const persistenceRoutes = new Set([
   'workspace.bluestacks.getInstance',
   'workspace.bluestacks.upsertDiscoveredInstances',
   'workspace.bluestacks.saveInspectionResult',
+  'workspace.bluestacks.saveObservedNumericAccountId',
   'workspace.bluestacks.saveLastStatus',
   'workspace.bluestacks.renameInstance',
   'workspace.bluestacks.reorderInstances',

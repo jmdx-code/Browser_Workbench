@@ -2,10 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
-import { BluestacksService } from '../src/application/bluestacks-service.js';
+import {
+  BluestacksService,
+  type BluestacksDeviceController,
+  type BluestacksServiceRepository,
+} from '../src/application/bluestacks-service.js';
 import { resolvePatrolCap } from '../src/application/bluestacks/bs-patrols.js';
 import { FeatureExecutionRegistry } from '../src/application/feature-execution-registry.js';
 import { Workboard } from '../src/application/workboard.js';
@@ -14,22 +20,28 @@ import {
   applyLikeOrReaction,
   submitCommentOnActionBar,
 } from '../src/infrastructure/bluestacks-bumper-runner.js';
-import type {
+import {
   BluestacksDeviceManager,
-  ScreenOps,
+  type ScreenOps,
 } from '../src/infrastructure/bluestacks-device-manager.js';
+import {
+  recordObservedNumericAccountId,
+  syncCurrentIdentityIfNeeded,
+} from '../src/infrastructure/bluestacks-device/device-identity-and-inspect.js';
+import { createDeviceRuntimeContext } from '../src/infrastructure/bluestacks-device/device-runtime-and-adb.js';
 import { BluestacksGroupInviterRunner } from '../src/infrastructure/bluestacks-inviter-runner.js';
 import { BluestacksGroupPosterRunner } from '../src/infrastructure/bluestacks-poster-runner.js';
 import { deterministicBluestacksId } from '../src/infrastructure/bluestacks-store.js';
 import {
   parseLiteXml,
+  resolveProfileShareUrl,
   type LiteXmlNode,
   type RectBounds,
 } from '../src/infrastructure/bluestacks-vision.js';
 import { createBluestacksTools } from '../src/infrastructure/mcp/tools-bluestacks.js';
 import type { WorkbenchMcpDependencies } from '../src/infrastructure/mcp/mcp-context.js';
 import { WorkspaceStore } from '../src/infrastructure/workspace-store.js';
-import type { BluestacksInstance } from '../src/shared/bluestacks.js';
+import { extractNumericFbIdFromUrl, type BluestacksInstance } from '../src/shared/bluestacks.js';
 import { BumperSettings, type BumperTarget } from '../src/shared/group-bumper.js';
 import type { PosterLog, PosterMaterial } from '../src/shared/group-poster.js';
 
@@ -953,6 +965,522 @@ test('W5 Inviter (MM/VI/TH + SQLite dedup), Instance Ops Abort + External Busy, 
     await bsTool?.handler({ action: 'stop_bumper', instanceIds: [inst.instanceKey] });
     assert.deepEqual(stopCalls, [{ ids: [inst.id], mode: 'group' }]);
     assert.equal(stateCalls, 2);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('extractNumericFbIdFromUrl & resolveProfileShareUrl parse actor URLs and reject non-actor paths', async () => {
+  assert.equal(
+    extractNumericFbIdFromUrl('https://www.facebook.com/p/Page-Name-61587568170454/'),
+    '61587568170454',
+  );
+  assert.equal(
+    extractNumericFbIdFromUrl('https://www.facebook.com/pages/Name/123456789/'),
+    '123456789',
+  );
+  assert.equal(extractNumericFbIdFromUrl('https://www.facebook.com/pg/123456/'), '123456');
+  assert.equal(
+    extractNumericFbIdFromUrl('https://www.facebook.com/profile.php?id=61591261366732'),
+    '61591261366732',
+  );
+  assert.equal(
+    extractNumericFbIdFromUrl('https://www.facebook.com/61591261366732/posts/999'),
+    '61591261366732',
+  );
+
+  // Negative cases: non-actor URLs must be rejected
+  assert.equal(extractNumericFbIdFromUrl('https://www.facebook.com/groups/947494681288203/'), null);
+  assert.equal(extractNumericFbIdFromUrl('https://www.facebook.com/reel/123456/'), null);
+  assert.equal(extractNumericFbIdFromUrl('https://www.facebook.com/watch/?v=123'), null);
+  assert.equal(
+    extractNumericFbIdFromUrl('https://www.facebook.com/watch/?id=61591261366732'),
+    null,
+  );
+
+  // resolveProfileShareUrl direct + HTTP redirect hops
+  const direct = await resolveProfileShareUrl(
+    'https://www.facebook.com/p/Page-Name-61587568170454/',
+  );
+  assert.equal(direct.numericId, '61587568170454');
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/share/p/1abc') {
+      res.writeHead(302, { location: '/p/Page-Name-61587568170454/' });
+      res.end();
+      return;
+    }
+    if (req.url === '/share/group-bad') {
+      res.writeHead(302, { location: '/groups/947494681288203/' });
+      res.end();
+      return;
+    }
+    res.writeHead(200);
+    res.end('ok');
+  });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = srv.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const okRedirect = await resolveProfileShareUrl(`http://127.0.0.1:${port}/share/p/1abc`);
+    assert.equal(okRedirect.numericId, '61587568170454');
+    assert.match(okRedirect.resolvedUrl, /\/p\/Page-Name-61587568170454\/$/);
+
+    const negRedirect = await resolveProfileShareUrl(`http://127.0.0.1:${port}/share/group-bad`);
+    assert.equal(negRedirect.numericId, null);
+    assert.match(negRedirect.resolvedUrl, /\/groups\/947494681288203\/$/);
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test('Hook 2 (ensureReadyAndLoggedIn / syncCurrentIdentityIfNeeded) backfills missing numeric ID, detects 4-vs-5 tab drift, and verifies menu name', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'wb-hook2-'));
+  const store = await WorkspaceStore.open(path.join(dir, 'workspace.sqlite'));
+  const tcpSrv = net.createServer();
+  await new Promise<void>((resolve) => tcpSrv.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = tcpSrv.address();
+    const adbPort = typeof addr === 'object' && addr ? addr.port : 5599;
+    const bsKey = 'Pie64_hook2';
+    const bsId = deterministicBluestacksId(bsKey);
+    const confPath = path.join(dir, 'bluestacks.conf');
+    await writeFile(
+      confPath,
+      [
+        `bst.instance.${bsKey}.display_name="Hook2-BS"`,
+        `bst.instance.${bsKey}.status.adb_port="${adbPort}"`,
+        `bst.instance.${bsKey}.fb_width="900"`,
+        `bst.instance.${bsKey}.fb_height="1600"`,
+      ].join('\n'),
+      'utf8',
+    );
+    store.bluestacks.savePaths({ confPath });
+    store.bluestacks.upsertDiscoveredInstances([
+      {
+        instanceKey: bsKey,
+        displayName: 'Hook2-BS',
+        adbPort,
+        fbWidth: 900,
+        fbHeight: 1600,
+        online: true,
+        fbLiteInstalled: true,
+      },
+    ]);
+
+    const mkHomeDumpsys = (tabCount: 4 | 5) => {
+      const w = tabCount === 5 ? 180 : 225;
+      const tabs = Array.from(
+        { length: tabCount },
+        (_, i) =>
+          `          android.view.View{a10${i} VFED..C.. ........ ${i * w},110-${(i + 1) * w},180}`,
+      ).join('\n');
+      const fillers = Array.from(
+        { length: 4 },
+        (_, i) =>
+          `          android.view.View{a20${i} V.ED..... ........ 20,${500 + i * 120}-880,${590 + i * 120}}`,
+      ).join('\n');
+      return [
+        '  ACTIVITY com.facebook.lite/.MainActivity abc pid=100',
+        '    mResumed=true mStopped=false',
+        '    View Hierarchy:',
+        '      DecorView@1111[MainActivity]',
+        '        android.widget.LinearLayout{2222 V.E...... ........ 0,0-900,1600}',
+        tabs,
+        fillers,
+      ].join('\n');
+    };
+    const menuDumpsys = [
+      '  ACTIVITY com.facebook.lite/.MainActivity abc pid=100',
+      '    mResumed=true mStopped=false',
+      '    View Hierarchy:',
+      '      DecorView@1111[MainActivity]',
+      '        android.widget.LinearLayout{2222 V.E...... ........ 0,0-900,1600}',
+      '          android.view.View{b100 VFED..C.. ........ 20,140-880,240}',
+      '          android.view.View{b101 VFED..C.. ........ 20,300-440,420}',
+      '          android.view.View{b102 VFED..C.. ........ 460,300-880,420}',
+      '          android.view.View{b103 V.ED..... ........ 20,500-880,580}',
+      '          android.view.View{b104 V.ED..... ........ 20,600-880,680}',
+      '          android.view.View{b105 V.ED..... ........ 20,700-880,780}',
+      '          android.view.View{b106 V.ED..... ........ 20,800-880,880}',
+    ].join('\n');
+
+    let homeScreen: 'home5' | 'home4' = 'home5';
+    let screen: 'home5' | 'home4' | 'menu' = 'home5';
+    let menuNameOcr = 'Page A';
+    let menuTilesOcr = '专业面板 广告中心';
+    let deepLinkHomeCalls = 0;
+    let screencapCalls = 0;
+    const samplePng = mkPng();
+
+    const runProc = async (_exe: string, args: string[]) => {
+      const joined = args.join(' ');
+      if (joined === 'devices')
+        return Buffer.from(`List of devices attached\n127.0.0.1:${adbPort}\tdevice\n`);
+      if (joined.startsWith('connect ')) return Buffer.from('');
+      if (joined.includes('pm list packages com.facebook.lite'))
+        return Buffer.from('package:com.facebook.lite\n');
+      if (joined.includes('pm list packages android')) return Buffer.from('package:android\n');
+      if (joined.includes('wm size')) return Buffer.from('Physical size: 900x1600\n');
+      if (joined.includes('ro.build.version.sdk')) return Buffer.from('30\n');
+      if (joined.includes('dumpsys package com.facebook.lite'))
+        return Buffer.from('versionName=431.0.0.1\n');
+      if (joined.includes('am start')) {
+        deepLinkHomeCalls++;
+        screen = homeScreen;
+        return Buffer.from('');
+      }
+      if (joined.includes('input tap')) {
+        if (screen === 'home5' || screen === 'home4') screen = 'menu';
+        return Buffer.from('');
+      }
+      if (joined.includes('dumpsys activity top')) {
+        return Buffer.from(
+          screen === 'menu'
+            ? menuDumpsys
+            : screen === 'home4'
+              ? mkHomeDumpsys(4)
+              : mkHomeDumpsys(5),
+        );
+      }
+      if (joined.includes('screencap -p')) {
+        screencapCalls++;
+        return samplePng;
+      }
+      return Buffer.from('');
+    };
+
+    const ocr = {
+      recognizeBounds: async (_png: Buffer, b: RectBounds) => {
+        if (b.y1 >= 240 && b.y2 <= 760) return menuTilesOcr;
+        return menuNameOcr;
+      },
+      close: () => {},
+    };
+
+    const mgr = new BluestacksDeviceManager(store.bluestacks, ocr, undefined, {
+      adbPath: 'mock-adb',
+      runProc,
+    });
+
+    // 1. Missing numericAccountId -> ensureReadyAndLoggedIn triggers inspectAccount
+    store.bluestacks.saveInspectionResult({
+      id: bsId,
+      fbLiteInstalled: true,
+      accountState: 'logged-in',
+      accountId: '',
+      accountName: 'Page A',
+      identityType: 'page',
+      numericAccountId: '',
+    });
+    homeScreen = 'home4';
+    screen = 'home4';
+    menuNameOcr = 'Page A';
+    const afterMissingId = await mgr.ensureReadyAndLoggedIn(bsId);
+    assert.equal(deepLinkHomeCalls, 1);
+    assert.equal(afterMissingId.accountName, 'Page A');
+    assert.equal(afterMissingId.fbLiteVersion, '431.0.0.1');
+
+    // Also verify recordObservedNumericAccountId backfills numeric_account_id in SQLite
+    const directCtx = createDeviceRuntimeContext(store.bluestacks, ocr, {
+      adbPath: 'mock-adb',
+      runProc,
+    });
+    const observed = await recordObservedNumericAccountId(directCtx, bsId, '61580000111222');
+    assert.equal(observed?.numericAccountId, '61580000111222');
+
+    // 2. Tab-bar drift (instance stored as 'page', device shows 5-tab 'personal' home) -> runs inspectAccount
+    deepLinkHomeCalls = 0;
+    homeScreen = 'home5';
+    screen = 'home5';
+    menuNameOcr = 'Personal Mawi';
+    menuTilesOcr = '好友 Marketplace';
+    const afterDrift = await syncCurrentIdentityIfNeeded(directCtx, bsId, undefined, {
+      openHomeIfNeeded: false,
+      verifyMenuName: false,
+    });
+    assert.equal(deepLinkHomeCalls, 1);
+    assert.equal(afterDrift.identityType, 'personal');
+    assert.equal(afterDrift.accountName, 'Personal Mawi');
+
+    // 3. Lightweight menu check past menuCheckMaxAgeMs:
+    // 3a. Name matches ('Page A') -> skips full inspectAccount!
+    store.bluestacks.saveInspectionResult({
+      id: bsId,
+      fbLiteInstalled: true,
+      accountState: 'logged-in',
+      accountId: '61580000111222',
+      numericAccountId: '61580000111222',
+      accountName: 'Page A',
+      identityType: 'page',
+    });
+    deepLinkHomeCalls = 0;
+    screencapCalls = 0;
+    homeScreen = 'home4';
+    screen = 'home4';
+    menuNameOcr = 'Page A';
+    menuTilesOcr = '专业面板 广告中心';
+    const matchedMenu = await syncCurrentIdentityIfNeeded(directCtx, bsId, undefined, {
+      openHomeIfNeeded: false,
+      verifyMenuName: true,
+      menuCheckMaxAgeMs: 0,
+    });
+    assert.equal(screencapCalls >= 1, true);
+    assert.equal(deepLinkHomeCalls, 0);
+    assert.equal(matchedMenu.accountName, 'Page A');
+
+    // 3b. Name changed ('Page A' -> 'Page B') -> triggers full inspectAccount and updates accountName
+    homeScreen = 'home4';
+    screen = 'home4';
+    menuNameOcr = 'Page B';
+    const changedMenu = await syncCurrentIdentityIfNeeded(directCtx, bsId, undefined, {
+      openHomeIfNeeded: false,
+      verifyMenuName: true,
+      menuCheckMaxAgeMs: 0,
+    });
+    assert.equal(deepLinkHomeCalls, 1);
+    assert.equal(changedMenu.accountName, 'Page B');
+  } finally {
+    await new Promise<void>((resolve) => tcpSrv.close(() => resolve()));
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Hook 4 (BluestacksService.launchInstances) auto-inspects unknown/missing numeric ID, handles inspect error gracefully, and skips already valid logged-in instance', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'wb-hook4-'));
+  const store = await WorkspaceStore.open(path.join(dir, 'workspace.sqlite'));
+  try {
+    const kUnknown = 'Pie64_h4_unknown';
+    const kFail = 'Pie64_h4_fail';
+    const kValid = 'Pie64_h4_valid';
+    const idUnknown = deterministicBluestacksId(kUnknown);
+    const idFail = deterministicBluestacksId(kFail);
+    const idValid = deterministicBluestacksId(kValid);
+
+    store.bluestacks.upsertDiscoveredInstances([
+      {
+        instanceKey: kUnknown,
+        displayName: 'UnknownBS',
+        adbPort: 5701,
+        fbWidth: 900,
+        fbHeight: 1600,
+        online: false,
+        fbLiteInstalled: true,
+      },
+      {
+        instanceKey: kFail,
+        displayName: 'FailInspectBS',
+        adbPort: 5703,
+        fbWidth: 900,
+        fbHeight: 1600,
+        online: false,
+        fbLiteInstalled: true,
+      },
+      {
+        instanceKey: kValid,
+        displayName: 'ValidBS',
+        adbPort: 5705,
+        fbWidth: 900,
+        fbHeight: 1600,
+        online: false,
+        fbLiteInstalled: true,
+      },
+    ]);
+    store.bluestacks.saveInspectionResult({
+      id: idValid,
+      fbLiteInstalled: true,
+      accountState: 'logged-in',
+      accountId: '61580000111222',
+      numericAccountId: '61580000111222',
+      accountName: 'Already Ready',
+      identityType: 'page',
+    });
+
+    const onlineKeys = new Set<string>();
+    const inspectedIds: string[] = [];
+    const devices: BluestacksDeviceController = {
+      getOnlineKeys: () => onlineKeys,
+      discoverInstances: async () => ({
+        instances: store.bluestacks.listInstances([...onlineKeys]),
+        config: {
+          installDir: null,
+          confPath: null,
+          detectedInstallDir: null,
+          detectedConfPath: null,
+          adbReady: true,
+          playerReady: true,
+        },
+      }),
+      launchInstance: async (id) => {
+        const cur = store.bluestacks.getInstance(id)!;
+        onlineKeys.add(cur.instanceKey);
+        return { ...cur, online: true };
+      },
+      closeInstance: async () => {},
+      inspectAccount: async (id) => {
+        inspectedIds.push(id);
+        if (id === idFail) throw new Error('FB Lite 未登录账号');
+        return store.bluestacks.saveInspectionResult({
+          id,
+          fbLiteInstalled: true,
+          accountState: 'logged-in',
+          accountId: '61587777888999',
+          numericAccountId: '61587777888999',
+          accountName: 'Auto Inspected',
+          identityType: 'page',
+        });
+      },
+    };
+
+    const service = new BluestacksService(
+      store.bluestacks as unknown as BluestacksServiceRepository,
+      devices,
+      { run: async () => {} },
+    );
+    await service.launchInstances({ instanceIds: [idUnknown, idFail, idValid] });
+    for (let i = 0; i < 400; i++) {
+      const st = await service.state(false);
+      if (
+        st.launchingIds.length === 0 &&
+        st.inspectingIds.length === 0 &&
+        !st.statusText.includes('正在启动')
+      )
+        break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(inspectedIds.includes(idUnknown), true);
+    assert.equal(inspectedIds.includes(idFail), true);
+    assert.equal(inspectedIds.includes(idValid), false);
+    const uAfter = store.bluestacks.getInstance(idUnknown);
+    const fAfter = store.bluestacks.getInstance(idFail);
+    assert.equal(uAfter?.numericAccountId, '61587777888999');
+    assert.match(uAfter?.lastStatus ?? '', /窗口已启动 · Auto Inspected · ID 61587777888999/);
+    assert.match(fAfter?.lastStatus ?? '', /窗口已启动 · 未登录/);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Hook 5 (BluestacksGroupPosterRunner) passively backfills numeric_account_id in SQLite from timeline postUrl', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'wb-hook5-'));
+  const store = await WorkspaceStore.open(path.join(dir, 'workspace.sqlite'));
+  try {
+    const bsKey = 'Pie64_hook5';
+    const bsId = deterministicBluestacksId(bsKey);
+    store.bluestacks.upsertDiscoveredInstances([
+      {
+        instanceKey: bsKey,
+        displayName: 'Hook5-BS',
+        adbPort: 5711,
+        fbWidth: 900,
+        fbHeight: 1600,
+        online: true,
+        fbLiteInstalled: true,
+      },
+    ]);
+    const inst = store.bluestacks.saveInspectionResult({
+      id: bsId,
+      fbLiteInstalled: true,
+      accountState: 'logged-in',
+      accountId: '',
+      numericAccountId: '',
+      accountName: 'Grace Helper',
+      identityType: 'page',
+    });
+
+    let stage: 'home' | 'composer' | 'submitted' = 'home';
+    const homeXml = xmlDoc(nodeXml(0, '分享新鲜事', '[40,180][860,260]', { click: true }));
+    const composerXml = xmlDoc(
+      nodeXml(0, '', '[40,220][860,460]', {
+        cls: 'com.facebook.primitive.textinput.TextInputView',
+        click: true,
+        long: true,
+        focused: true,
+      }) + nodeXml(1, '发布', '[720,60][880,120]', { click: true }),
+    );
+    const feedCardXml = xmlDoc(
+      `<node index="0" text="" resource-id="" class="androidx.recyclerview.widget.RecyclerView" package="com.facebook.lite" content-desc="" clickable="false" long-clickable="false" focused="false" scrollable="true" bounds="[0,120][900,1520]">` +
+        `<node index="0" text="" resource-id="" class="android.view.ViewGroup" package="com.facebook.lite" content-desc="" clickable="false" long-clickable="false" focused="false" scrollable="false" bounds="[0,180][900,270]">` +
+        nodeXml(0, '', '[20,190][76,246]', { click: true }) +
+        `<node index="1" text="" resource-id="" class="android.view.ViewGroup" package="com.facebook.lite" content-desc="" clickable="false" long-clickable="false" focused="false" scrollable="false" bounds="[90,190][740,256]">` +
+        nodeXml(0, 'Grace Helper', '[90,190][360,220]', { click: true }) +
+        nodeXml(1, '刚刚', '[90,224][210,254]') +
+        `</node>` +
+        nodeXml(2, '', '[820,190][885,250]', { click: true }) +
+        `</node>` +
+        nodeXml(1, 'Timeline passive ID test', '[24,290][870,360]') +
+        `</node>`,
+    );
+    const bluePng = mkPng((c) => {
+      c.fillStyle = '#1877f2';
+      c.fillRect(720, 60, 160, 60);
+    });
+
+    const recordedObservedCalls: Array<{ id: string; numericId: string }> = [];
+    const logs: PosterLog[] = [];
+    const ctx = createDeviceRuntimeContext(store.bluestacks, {
+      recognizeBounds: async () => '',
+      close: () => {},
+    });
+
+    const fakeDevices = {
+      ensureReadyAndLoggedIn: async () => inst,
+      openDeepLink: async () => {
+        stage = 'home';
+      },
+      detectAbnormalScreen: async () => null,
+      dumpXml: async () => {
+        if (stage === 'home') return homeXml;
+        if (stage === 'composer') return composerXml;
+        return feedCardXml;
+      },
+      screencap: async () => bluePng,
+      tap900: async (_s: string, x: number, y: number) => {
+        if (stage === 'home' && y >= 170 && y <= 270) stage = 'composer';
+        else if (stage === 'composer' && x >= 700 && y <= 140) stage = 'submitted';
+      },
+      swipe900: async () => {},
+      keyevent: async () => {},
+      pasteIntoFocused: async () => {},
+      copyLinkFromMoreMenu: async () => 'https://www.facebook.com/61580000999888/posts/777666555/',
+      recordObservedNumericAccountId: async (id: string, numericId: string) => {
+        recordedObservedCalls.push({ id, numericId });
+        return await recordObservedNumericAccountId(ctx, id, numericId);
+      },
+    } as unknown as BluestacksDeviceManager;
+
+    const runner = new BluestacksGroupPosterRunner(
+      fakeDevices,
+      {
+        recognizeBounds: async () => {
+          if (stage === 'home') return '分享新鲜事';
+          if (stage === 'composer') return '发布';
+          return 'Grace Helper 刚刚 Timeline passive ID test';
+        },
+        close: () => {},
+      },
+      { recordPost: (log) => (logs.push(log), true) },
+    );
+
+    const out = await runner.run(
+      bsId,
+      [matText('mat-tl', 'Timeline passive ID test')],
+      [],
+      { maxGroupsPerInstance: 0, postToTimeline: true },
+      new AbortController().signal,
+      { status: () => {}, posted: () => {} },
+    );
+
+    assert.equal(out.posted, 1);
+    assert.deepEqual(recordedObservedCalls, [{ id: bsId, numericId: '61580000999888' }]);
+    assert.equal(logs[0]?.accountId, '61580000999888');
+    const updatedRow = store.bluestacks.getInstance(bsId);
+    assert.equal(updatedRow?.numericAccountId, '61580000999888');
+    assert.equal(updatedRow?.accountId, '61580000999888');
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

@@ -11,7 +11,11 @@ import {
   type LiteXmlNode,
   type OcrRecognizer,
 } from './bluestacks-vision.js';
-import { disposeBlueStacksWin32Helper, generateTotpCode } from './bluestacks-win32.js';
+import {
+  disposeBlueStacksWin32Helper,
+  generateTotpCode,
+  type RunProcessFn,
+} from './bluestacks-win32.js';
 import * as idInspect from './bluestacks-device/device-identity-and-inspect.js';
 import * as lifecycle from './bluestacks-device/device-instance-lifecycle.js';
 import type { BluestacksEvidenceRecorder } from './bluestacks-device/bs-evidence-recorder.js';
@@ -415,35 +419,26 @@ async function ensureReadyAndLoggedIn(
   instanceId: string,
   signal?: AbortSignal,
 ): Promise<BluestacksInstance> {
-  const { inst, liveSize } = await idInspect.resolveOnlinePortraitInstance(
-      ctx,
-      instanceId,
-      false,
-      true,
-      signal,
-    ),
-    fbProbe = await probeFbLiteInstalled(ctx, inst.serial, true, signal);
-  if (fbProbe === false) {
-    await idInspect.saveInstanceAccountState(ctx, inst.id, liveSize, 'missing-app', false);
-    throw new Error('跳过：未安装 FB Lite');
-  }
-  if (fbProbe === null) throw new Error('跳过：模拟器 ADB 暂未就绪');
   const assertState = (state: string) => {
     if (state === 'restricted') throw new Error('跳过：账号已受限/停用');
     if (state === 'verification') throw new Error('跳过：账号需安全验证 (Checkpoint)');
   };
-  assertState(inst.accountState);
-  if (
-    inst.accountState !== 'logged-in' ||
-    !inst.accountName ||
-    idInspect.isPlaceholderAccountString(inst.accountName, inst.displayName, inst.serial)
-  ) {
-    const inspected = await idInspect.inspectAccount(ctx, inst.id, signal);
-    assertState(inspected.accountState);
-    if (inspected.accountState !== 'logged-in') throw new Error('跳过：FB Lite 未登录账号');
-    return inspected;
+  let synced: BluestacksInstance;
+  try {
+    synced = await idInspect.syncCurrentIdentityIfNeeded(ctx, instanceId, signal, {
+      openHomeIfNeeded: false,
+      verifyMenuName: true,
+      menuCheckMaxAgeMs: 600_000,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message === 'FB Lite 未登录账号') {
+      throw new Error('跳过：FB Lite 未登录账号');
+    }
+    throw err;
   }
-  return { ...inst, fbWidth: liveSize.width, fbHeight: liveSize.height };
+  assertState(synced.accountState);
+  if (synced.accountState !== 'logged-in') throw new Error('跳过：FB Lite 未登录账号');
+  return synced;
 }
 export class BluestacksDeviceManager {
   private readonly ctx: DeviceRuntimeContext;
@@ -451,8 +446,9 @@ export class BluestacksDeviceManager {
     repo: CompatibleRepository<BluestacksDeviceRepo>,
     ocr: OcrRecognizer,
     evidenceRecorder?: BluestacksEvidenceRecorder,
+    runtimeOverrides?: { runProc?: RunProcessFn; adbPath?: string },
   ) {
-    this.ctx = createDeviceRuntimeContext(repo, ocr, { evidenceRecorder });
+    this.ctx = createDeviceRuntimeContext(repo, ocr, { evidenceRecorder, ...runtimeOverrides });
   }
   getEvidenceRecorder = (): BluestacksEvidenceRecorder | undefined => this.ctx.evidenceRecorder;
   private bind =
@@ -489,6 +485,8 @@ export class BluestacksDeviceManager {
   isLoginOrLoggedOutXml = (root: LiteXmlNode | null) => uiMedia.isLoginOrLoggedOutXml(root);
   detectAbnormalScreen = this.bind(uiMedia.detectAbnormalScreen);
   inspectAccount = this.bind(idInspect.inspectAccount);
+  syncCurrentIdentityIfNeeded = this.bind(idInspect.syncCurrentIdentityIfNeeded);
+  recordObservedNumericAccountId = this.bind(idInspect.recordObservedNumericAccountId);
   openOwnProfileTimeline = this.bind(idInspect.openOwnProfileTimeline);
   switchIdentity = this.bind(idInspect.switchIdentity);
   loginAccountDetailed = this.bind(loginAccountDetailed);

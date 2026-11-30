@@ -2504,7 +2504,7 @@ test('BlueStacks daily risk limits persist across restarts, aggregate all 4 acti
   }
 });
 
-test('BluestacksService.runDirectPosterForSheet auto-launches, switches to managed Page identity, invokes onPosted, and auto-closes', async () => {
+test('BluestacksService.runDirectPosterForSheet verifies active Page identity without auto-switch, rejects mismatch, invokes onPosted, and auto-closes', async () => {
   const instId = deterministicBluestacksId('Pie64_sheet_post');
   const inst: BluestacksInstance = {
     id: instId,
@@ -2520,13 +2520,13 @@ test('BluestacksService.runDirectPosterForSheet auto-launches, switches to manag
     online: false,
     fbLiteInstalled: true,
     accountState: 'logged-in',
-    accountId: 'p023',
-    accountName: 'Mawi Lee',
-    numericAccountId: '61591261366732',
-    identityType: 'personal',
+    accountId: '61580000111222',
+    accountName: 'Thu',
+    numericAccountId: '61580000111222',
+    identityType: 'page',
     managedIdentities: [
-      { name: 'Mawi Lee', identityType: 'personal', active: true },
-      { name: 'Thu', identityType: 'page', active: false },
+      { name: 'Mawi Lee', identityType: 'personal', active: false },
+      { name: 'Thu', identityType: 'page', active: true },
     ],
     avatarUrl: null,
     lastStatus: null,
@@ -2581,8 +2581,6 @@ test('BluestacksService.runDirectPosterForSheet auto-launches, switches to manag
     },
     switchIdentity: async (_id, target) => {
       events.push(`switch:${target.targetName}:${target.targetType}`);
-      inst.accountName = target.targetName ?? 'Thu';
-      inst.identityType = 'page';
       return { ...inst };
     },
     closeInstance: async () => {
@@ -2590,6 +2588,10 @@ test('BluestacksService.runDirectPosterForSheet auto-launches, switches to manag
       inst.online = false;
     },
     inspectAccount: async () => ({ ...inst }),
+    syncCurrentIdentityIfNeeded: async () => {
+      events.push('sync');
+      return { ...inst };
+    },
   };
 
   const service = new BluestacksService(repo, devices, { run: async () => {} }, undefined, {
@@ -2663,8 +2665,59 @@ test('BluestacksService.runDirectPosterForSheet auto-launches, switches to manag
   assert.equal(res.timelinePosted, true);
   assert.equal(res.postedCount, 0);
   assert.equal(res.error, undefined);
-  assert.deepEqual(events, ['launch', 'switch:Thu:page', 'post:tl=true:grps=0', 'close']);
+  assert.deepEqual(events, ['launch', 'sync', 'post:tl=true:grps=0', 'close']);
   assert.deepEqual(receivedPosts, [{ isTimeline: true, postId: '12345' }]);
+
+  // Mismatched active identity (personal mode with managed page) must reject without calling switchIdentity
+  events.length = 0;
+  inst.accountId = 'p023';
+  inst.numericAccountId = '61591261366732';
+  inst.accountName = 'Mawi Lee';
+  inst.identityType = 'personal';
+  inst.managedIdentities = [
+    { name: 'Mawi Lee', identityType: 'personal', active: true },
+    { name: 'Thu', identityType: 'page', active: false },
+  ];
+  const mismatchRes = await service.runDirectPosterForSheet({
+    instanceId: instId,
+    targetPageId: '61580000111222',
+    targetPageName: 'Thu',
+    material: {
+      id: 'm2',
+      caption: 'Mismatch guard',
+      mediaSource: '',
+      mediaKind: 'none',
+      background: 'plain',
+      aiLabel: 'default',
+      localFilePath: null,
+      hasThumbnail: false,
+      cacheStatus: 'ready',
+      cacheError: null,
+      selected: true,
+      sortOrder: 0,
+      usedCount: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+    targets: [
+      {
+        id: '__page_timeline__',
+        name: 'Thu（专页时间线）',
+        avatarUrl: null,
+        folderId: null,
+        sortOrder: 0,
+        totalBumpedCount: 0,
+        createdAt: 0,
+        updatedAt: 0,
+      },
+    ],
+    closeOnFinish: true,
+  });
+  assert.equal(mismatchRes.postedCount, 0);
+  assert.equal(mismatchRes.timelinePosted, false);
+  assert.equal(mismatchRes.error, '蓝蝶当前身份与目标专页不一致，已取消发布（不自动切换身份）');
+  assert.ok(!events.some((e) => e.startsWith('switch:')));
+  assert.ok(!events.some((e) => e.startsWith('post:')));
 });
 
 test('closeBlueStacksPids sends WM_CLOSE + UIA confirmation with 6s graceful wait instead of premature kill', async () => {

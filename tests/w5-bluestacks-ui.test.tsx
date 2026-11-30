@@ -631,4 +631,78 @@ describe('W5 BlueStacks Renderer UI Suite', () => {
       }),
     );
   });
+
+  it('BluestacksSidebar displays numericAccountId, keeps FB version badge & [roleTag] accountName, and filters by numericAccountId or accountId', async () => {
+    const instances: BluestacksInstance[] = [
+      makeBsInstance(1, {
+        online: true,
+        accountState: 'logged-in',
+        accountId: 'legacy-acc-1',
+        numericAccountId: '61580000111222',
+        accountName: 'Thu Page',
+        identityType: 'page',
+        fbLiteVersion: '431.2.0',
+      }),
+      makeBsInstance(2, {
+        online: true,
+        accountState: 'logged-in',
+        accountId: 'acc-alias-2',
+        numericAccountId: '61591261366732',
+        accountName: 'Mawi Lee',
+        identityType: 'personal',
+        fbLiteVersion: '430.0.0',
+      }),
+    ];
+    const bsState = makeBsState({ instances });
+    vi.mocked(api.bluestacksAction).mockResolvedValue(bsState);
+
+    await act(async () =>
+      root.render(
+        <BluestacksSidebar
+          state={bsState}
+          onChange={() => {}}
+          selected={new Set()}
+          onSelect={() => {}}
+          onError={() => {}}
+        />,
+      ),
+    );
+
+    const rows = [...host.querySelectorAll('.profile-row')];
+    expect(rows.length).toBe(2);
+    expect(rows[0]?.textContent).toContain('61580000111222');
+    expect(rows[0]?.textContent).toContain('[专页] Thu Page');
+    expect(rows[0]?.textContent).toContain('FB v431.2.0');
+    expect(rows[1]?.textContent).toContain('61591261366732');
+    expect(rows[1]?.textContent).toContain('[个人] Mawi Lee');
+    expect(rows[1]?.textContent).toContain('FB v430.0.0');
+
+    const searchInput = host.querySelector(
+      'input[placeholder="搜索窗口名、账号名、ID 或端口"]',
+    ) as HTMLInputElement;
+    expect(searchInput).toBeTruthy();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+
+    await act(async () => {
+      setter?.call(searchInput, '61580000111222');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(host.querySelectorAll('.profile-row').length).toBe(1);
+    expect(host.textContent).toContain('蓝蝶-1');
+    expect(host.textContent).not.toContain('蓝蝶-2');
+
+    await act(async () => {
+      setter?.call(searchInput, 'acc-alias-2');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(host.querySelectorAll('.profile-row').length).toBe(1);
+    expect(host.textContent).toContain('蓝蝶-2');
+    expect(host.textContent).not.toContain('蓝蝶-1');
+
+    await act(async () => {
+      setter?.call(searchInput, '');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(host.querySelectorAll('.profile-row').length).toBe(2);
+  });
 });

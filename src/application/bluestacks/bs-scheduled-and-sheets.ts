@@ -1,4 +1,9 @@
-import { bluestacksDisplayTitle, resolveEffectiveBsAccountId } from '../../shared/bluestacks.js';
+import {
+  bluestacksDisplayTitle,
+  resolveDisplayBsNumericId,
+  resolveEffectiveBsAccountId,
+  type BluestacksInstance,
+} from '../../shared/bluestacks.js';
 import { PAGE_TIMELINE_SYNTHETIC_GROUP_ID } from '../../shared/google-sheets.js';
 import type { BumperSettings, BumperTarget } from '../../shared/group-bumper.js';
 import {
@@ -6,7 +11,13 @@ import {
   type PosterLog,
   type PosterMaterial,
 } from '../../shared/group-poster.js';
-import { HARD_BLOCK_MSG_RE, errMsg, pickRandomFreeJob, sleepMs } from '../module-worker-pool.js';
+import {
+  HARD_BLOCK_MSG_RE,
+  errMsg,
+  linkAbortSignal,
+  pickRandomFreeJob,
+  sleepMs,
+} from '../module-worker-pool.js';
 import { ensureInstanceOnlineForSchedule } from './bs-bumper.js';
 import {
   activeStepRiskChecks,
@@ -25,6 +36,8 @@ import {
   classifyBsWorkerError,
   getDiscoverySnapshot,
   guardInstanceRiskQuota,
+  isExternallyBusy,
+  isInstanceBusyInOtherWorker,
   isProfileRunning,
   recordBsFailure,
   runLinkedExtraWorker,
@@ -417,6 +430,38 @@ export async function runDirectPostsForSheet(
     () => ({ bumped: 0, attempted: 0 }),
   );
 }
+export async function syncOnlineInstanceIdentityForSheet(
+  ctx: BluestacksServiceContext,
+  instanceId: string,
+  signal?: AbortSignal,
+): Promise<BluestacksInstance | null> {
+  const syncFn = ctx.devices.syncCurrentIdentityIfNeeded;
+  if (!syncFn) return null;
+  if (isInstanceBusyInOtherWorker(ctx, instanceId) || (await isExternallyBusy(ctx, instanceId))) {
+    return null;
+  }
+  const { controller, abortedInitially, detach } = linkAbortSignal(signal);
+  if (abortedInitially) return null;
+  try {
+    return await withBsCarrierPermit(ctx, instanceId, controller.signal, async () => {
+      if (
+        isInstanceBusyInOtherWorker(ctx, instanceId) ||
+        (await isExternallyBusy(ctx, instanceId))
+      ) {
+        return null;
+      }
+      return await withTrackedDeviceOp(ctx, ctx.inspectingIds, instanceId, () =>
+        syncFn(instanceId, controller.signal, {
+          openHomeIfNeeded: true,
+          verifyMenuName: true,
+          forceMenuCheck: true,
+        }),
+      );
+    });
+  } finally {
+    detach();
+  }
+}
 export async function runDirectPosterForSheet(
   ctx: BluestacksServiceContext,
   input: {
@@ -469,34 +514,32 @@ export async function runDirectPosterForSheet(
             controller.signal,
           );
           shouldCloseOnExit = !wasOnline && input.closeOnFinish !== false;
+          if (ctx.devices.syncCurrentIdentityIfNeeded) {
+            input.onStatus?.('正在核验蓝蝶当前登录身份…');
+            inst = await ctx.devices.syncCurrentIdentityIfNeeded(
+              input.instanceId,
+              controller.signal,
+              { openHomeIfNeeded: true, verifyMenuName: true, menuCheckMaxAgeMs: 120_000 },
+            );
+          }
           const normId = (input.targetPageId ?? '').trim().toLowerCase();
           const normName = (input.targetPageName ?? '').trim().toLowerCase();
-          const matchesCurrent =
-            (Boolean(normId) &&
-              ((inst.numericAccountId ?? '').trim().toLowerCase() === normId ||
-                inst.accountId.trim().toLowerCase() === normId)) ||
-            (Boolean(normName) && inst.accountName.trim().toLowerCase() === normName);
-          const switchFn = ctx.devices.switchIdentity;
-          if (!matchesCurrent && switchFn) {
-            const managedPage = (inst.managedIdentities ?? []).find(
-              (m) =>
-                m.identityType === 'page' &&
-                !m.active &&
-                Boolean(normName) &&
-                (m.name.trim().toLowerCase() === normName ||
-                  m.name.trim().toLowerCase().includes(normName) ||
-                  normName.includes(m.name.trim().toLowerCase())),
-            );
-            if (managedPage) {
-              input.onStatus?.(`正在自动切换专页身份：${managedPage.name}…`);
-              inst = await withTrackedDeviceOp(ctx, ctx.switchingIds, input.instanceId, () =>
-                switchFn(
-                  input.instanceId,
-                  { targetName: managedPage.name, targetType: 'page' },
-                  controller.signal,
-                ),
-              );
+          const currentNumericId = resolveDisplayBsNumericId(inst).toLowerCase();
+          let matchesCurrent = true;
+          if (normId || normName) {
+            if (normId && currentNumericId) {
+              matchesCurrent = currentNumericId === normId;
+            } else if (!currentNumericId && normName && normName !== normId) {
+              matchesCurrent = inst.accountName.trim().toLowerCase() === normName;
+            } else {
+              matchesCurrent = Boolean(normId) && inst.accountId.trim().toLowerCase() === normId;
             }
+          }
+          if (!matchesCurrent) {
+            const mismatchMsg = '蓝蝶当前身份与目标专页不一致，已取消发布（不自动切换身份）';
+            errorMsg = mismatchMsg;
+            input.onStatus?.(mismatchMsg);
+            return;
           }
           const preparedMaterial =
             input.material.mediaSource.trim() && ctx.extra?.ensurePosterMaterialLocal

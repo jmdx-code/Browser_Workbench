@@ -1463,13 +1463,13 @@ describe('GoogleSheetsService end-to-end orchestration (M1–M4)', () => {
               online: false,
               fbLiteInstalled: true,
               accountState: 'logged-in',
-              accountId: 'p023',
-              accountName: 'Mawi Lee',
-              numericAccountId: '61591261366732',
-              identityType: 'personal',
+              accountId: '61580000111222',
+              accountName: 'Thu',
+              numericAccountId: '61580000111222',
+              identityType: 'page',
               managedIdentities: [
-                { name: 'Mawi Lee', identityType: 'personal', active: true },
-                { name: 'Thu', identityType: 'page', active: false },
+                { name: 'Mawi Lee', identityType: 'personal', active: false },
+                { name: 'Thu', identityType: 'page', active: true },
               ],
               avatarUrl: null,
               lastStatus: null,
@@ -1643,6 +1643,449 @@ describe('GoogleSheetsService end-to-end orchestration (M1–M4)', () => {
     // Verify bound bumper sheet was woken into 'active' mode!
     const refreshedRec = repo.getLink(recLink.id);
     expect(refreshedRec?.runtime.pollingMode).toBe('active');
+    db.close();
+  });
+
+  it('does NOT match or auto-switch a personal-mode BlueStacks instance when managedIdentities contains target page Thu', async () => {
+    const db = new DatabaseSync(':memory:');
+    const repo = new SqliteGoogleSheetsRepository(db);
+    const bsId = '11111111-1111-4111-8111-111111111112';
+    const sheetStore: Record<string, string[][]> = {
+      蓝蝶排贴: [
+        [
+          '发帖专页',
+          '发帖日期',
+          '发帖时间',
+          '发帖文案',
+          '发帖素材',
+          '是否发时间线',
+          '发多少小组',
+          '缩略图',
+          '资源编号',
+          '发布状态',
+          '已发小组数量',
+        ],
+        [
+          'Thu',
+          '2026-11-20',
+          '08:00',
+          'Should not auto switch personal instance',
+          '',
+          '是',
+          '0',
+          '',
+          '',
+          '',
+          '',
+        ],
+      ],
+    };
+    const bsCalls: string[] = [];
+
+    const service = new GoogleSheetsService(repo, {
+      workspace: {
+        snapshot: async () => ({ profiles: [], groups: [] }),
+        repository: { targetFolders: async () => [] },
+      } as unknown as WorkspaceService,
+      groupBumper: {
+        state: async () => ({
+          groups: [],
+          pages: [
+            {
+              id: '61580000111222',
+              name: 'Thu',
+              avatarUrl: null,
+              folderId: null,
+              sortOrder: 0,
+              totalBumpedCount: 0,
+              createdAt: 0,
+              updatedAt: 0,
+            },
+          ],
+        }),
+      } as unknown as GroupBumperService,
+      bluestacks: {
+        state: async () => ({
+          instances: [
+            {
+              id: bsId,
+              instanceKey: 'Pie64_personal_only',
+              displayName: 'p024',
+              alias: null,
+              folderId: null,
+              sortOrder: 0,
+              adbPort: 5567,
+              serial: '127.0.0.1:5567',
+              fbWidth: 900,
+              fbHeight: 1600,
+              online: true,
+              fbLiteInstalled: true,
+              accountState: 'logged-in',
+              accountId: 'p024',
+              accountName: 'Mawi Lee',
+              numericAccountId: '61591261366732',
+              identityType: 'personal',
+              managedIdentities: [
+                { name: 'Mawi Lee', identityType: 'personal', active: true },
+                { name: 'Thu', identityType: 'page', active: false },
+              ],
+              avatarUrl: null,
+              lastStatus: null,
+              updatedAt: Date.now(),
+            },
+          ],
+        }),
+        runDirectPosterForSheet: async (inp: { instanceId: string }) => {
+          bsCalls.push(inp.instanceId);
+          return { postedCount: 1, timelinePosted: true };
+        },
+      } as unknown as import('../src/application/bluestacks-service.js').BluestacksService,
+      oauth: {
+        status: async () => ({
+          hasCredentials: true,
+          clientIdHint: 'cid',
+          authorized: true,
+          authorizedEmail: 'ops@example.com',
+          scopes: [],
+          pendingAuthUrl: null,
+          pendingAuthStartedAt: null,
+          lastError: null,
+        }),
+        getValidAccessToken: async () => 'tok',
+      } as unknown as GoogleOAuthPort,
+      sheetsApi: {
+        getSpreadsheetMeta: async (id) => ({
+          spreadsheetId: id,
+          title: 'BS Personal Guard',
+          url: `https://docs.google.com/spreadsheets/d/${id}/edit`,
+          tabs: [{ sheetId: 1, title: '蓝蝶排贴', rowCount: 100, columnCount: 20 }],
+        }),
+        readSheetValues: async (_id, name) => ({
+          formulaRows: (sheetStore[name] ?? []).map((r) => [...r]),
+          formattedRows: (sheetStore[name] ?? []).map((r) => [...r]),
+        }),
+        batchUpdateCells: async (_id, name, updates) => {
+          const rows = sheetStore[name] ?? [];
+          for (const u of updates) {
+            const row = rows[u.rowNumber - 1];
+            if (!row) continue;
+            while (row.length <= u.colIndex) row.push('');
+            row[u.colIndex] = u.value;
+          }
+        },
+        appendRows: async () => {},
+        deleteRowsDescending: async () => {},
+        ensureHeaderColumn: async () => 7,
+      },
+      imageHost: {
+        uploadDataUrlOrUrl: async () => null,
+        testUpload: async () => ({ remoteUrl: '', host: 'gyazo' }),
+      },
+      automation: {
+        prepareMaterialMedia: async () => ({
+          localFilePath: null,
+          mediaKind: 'none',
+          thumbnailDataUrl: null,
+        }),
+        publishScheduledMaterial: async () => {
+          throw new Error('Chrome must not run in bluestacks carrier test');
+        },
+        bumpDirectPosts: async () => [],
+        scrapePostMetrics: async () => [],
+      },
+      now: () => Date.UTC(2026, 10, 20, 9, 0, 0),
+    });
+
+    const schedLink = await service.createLink({
+      kind: 'post_schedule',
+      spreadsheetUrlOrId: '1CpXEEOO9X4S8TJhIlImzVQFnVCXLgv7Nk1eU6D0SI3U',
+      sheetName: '蓝蝶排贴',
+      scheduleConfig: {
+        enabled: true,
+        executionCarrier: 'bluestacks',
+      },
+    });
+
+    await service.triggerSchedulePoll(schedLink.id);
+    expect(bsCalls).toEqual([]);
+    expect(sheetStore['蓝蝶排贴']?.[1]?.[9]).toContain('未找到');
+    db.close();
+  });
+
+  it('Hook 3 lazy sync: syncs online idle instance on cache miss, respects 3m cooldown on repeat miss, and skips busy instances', async () => {
+    const db = new DatabaseSync(':memory:');
+    const repo = new SqliteGoogleSheetsRepository(db);
+    const idleBsId = '11111111-1111-4111-8111-111111111113';
+    const busyBsId = '11111111-1111-4111-8111-111111111114';
+    let nowMs = Date.UTC(2026, 10, 20, 9, 0, 0);
+
+    const sheetStore: Record<string, string[][]> = {
+      蓝蝶排贴: [
+        [
+          '发帖专页',
+          '发帖日期',
+          '发帖时间',
+          '发帖文案',
+          '发帖素材',
+          '是否发时间线',
+          '发多少小组',
+          '缩略图',
+          '资源编号',
+          '发布状态',
+          '已发小组数量',
+        ],
+        [
+          '61580000111222',
+          '2026-11-20',
+          '08:00',
+          'Lazy sync match post',
+          '',
+          '是',
+          '0',
+          '',
+          '',
+          '',
+          '',
+        ],
+      ],
+    };
+
+    const instances = [
+      {
+        id: busyBsId,
+        instanceKey: 'Pie64_busy',
+        displayName: 'busy-bs',
+        alias: null,
+        folderId: null,
+        sortOrder: 0,
+        adbPort: 5569,
+        serial: '127.0.0.1:5569',
+        fbWidth: 900,
+        fbHeight: 1600,
+        online: true,
+        fbLiteInstalled: true,
+        accountState: 'logged-in',
+        accountId: 'busy-old',
+        accountName: 'Busy Personal',
+        numericAccountId: '61590000000001',
+        identityType: 'personal',
+        managedIdentities: [],
+        avatarUrl: null,
+        lastStatus: null,
+        updatedAt: nowMs,
+      },
+      {
+        id: idleBsId,
+        instanceKey: 'Pie64_idle',
+        displayName: 'idle-bs',
+        alias: null,
+        folderId: null,
+        sortOrder: 1,
+        adbPort: 5571,
+        serial: '127.0.0.1:5571',
+        fbWidth: 900,
+        fbHeight: 1600,
+        online: true,
+        fbLiteInstalled: true,
+        accountState: 'logged-in',
+        accountId: 'idle-old',
+        accountName: 'Stale Personal',
+        numericAccountId: '61590000000002',
+        identityType: 'personal',
+        managedIdentities: [],
+        avatarUrl: null,
+        lastStatus: null,
+        updatedAt: nowMs,
+      },
+    ];
+    const syncCalls: string[] = [];
+    const bsPostCalls: string[] = [];
+    let syncReturnPage = true;
+
+    const service = new GoogleSheetsService(repo, {
+      workspace: {
+        snapshot: async () => ({ profiles: [], groups: [] }),
+        repository: { targetFolders: async () => [] },
+      } as unknown as WorkspaceService,
+      groupBumper: {
+        state: async () => ({
+          groups: [],
+          pages: [
+            {
+              id: '61580000111222',
+              name: 'Thu',
+              avatarUrl: null,
+              folderId: null,
+              sortOrder: 0,
+              totalBumpedCount: 0,
+              createdAt: 0,
+              updatedAt: 0,
+            },
+            {
+              id: '61580000999888',
+              name: 'Other Page',
+              avatarUrl: null,
+              folderId: null,
+              sortOrder: 1,
+              totalBumpedCount: 0,
+              createdAt: 0,
+              updatedAt: 0,
+            },
+          ],
+        }),
+      } as unknown as GroupBumperService,
+      bluestacks: {
+        state: async () => ({ instances: instances.map((i) => ({ ...i })) }),
+        isProfileRunning: (id: string) => id === busyBsId,
+        syncOnlineInstanceIdentityForSheet: async (id: string) => {
+          syncCalls.push(id);
+          if (id === idleBsId && syncReturnPage) {
+            return {
+              ...instances[1],
+              accountId: '61580000111222',
+              numericAccountId: '61580000111222',
+              accountName: 'Thu',
+              identityType: 'page' as const,
+            };
+          }
+          return instances.find((i) => i.id === id) ?? null;
+        },
+        runDirectPosterForSheet: async (inp: {
+          instanceId: string;
+          onPosted?: (log: PosterLog, isTimeline: boolean) => Promise<void>;
+        }) => {
+          bsPostCalls.push(inp.instanceId);
+          await inp.onPosted?.(
+            {
+              id: randomUUID(),
+              profileId: inp.instanceId,
+              accountId: '61580000111222',
+              accountName: 'Thu',
+              accountAvatar: null,
+              identityType: 'page',
+              groupId: PAGE_TIMELINE_SYNTHETIC_GROUP_ID,
+              groupName: 'Thu',
+              groupAvatar: null,
+              materialId: 'mat',
+              captionPreview: 'Lazy sync match post',
+              postId: '70099',
+              postUrl: 'https://www.facebook.com/61580000111222',
+              postedAt: nowMs,
+            },
+            true,
+          );
+          return { postedCount: 0, timelinePosted: true };
+        },
+      } as unknown as import('../src/application/bluestacks-service.js').BluestacksService,
+      oauth: {
+        status: async () => ({
+          hasCredentials: true,
+          clientIdHint: 'cid',
+          authorized: true,
+          authorizedEmail: 'ops@example.com',
+          scopes: [],
+          pendingAuthUrl: null,
+          pendingAuthStartedAt: null,
+          lastError: null,
+        }),
+        getValidAccessToken: async () => 'tok',
+      } as unknown as GoogleOAuthPort,
+      sheetsApi: {
+        getSpreadsheetMeta: async (id) => ({
+          spreadsheetId: id,
+          title: 'BS Lazy Sync Book',
+          url: `https://docs.google.com/spreadsheets/d/${id}/edit`,
+          tabs: [{ sheetId: 1, title: '蓝蝶排贴', rowCount: 100, columnCount: 20 }],
+        }),
+        readSheetValues: async (_id, name) => ({
+          formulaRows: (sheetStore[name] ?? []).map((r) => [...r]),
+          formattedRows: (sheetStore[name] ?? []).map((r) => [...r]),
+        }),
+        batchUpdateCells: async (_id, name, updates) => {
+          const rows = sheetStore[name] ?? [];
+          for (const u of updates) {
+            const row = rows[u.rowNumber - 1];
+            if (!row) continue;
+            while (row.length <= u.colIndex) row.push('');
+            row[u.colIndex] = u.value;
+          }
+        },
+        appendRows: async () => {},
+        deleteRowsDescending: async () => {},
+        ensureHeaderColumn: async () => 7,
+      },
+      imageHost: {
+        uploadDataUrlOrUrl: async () => null,
+        testUpload: async () => ({ remoteUrl: '', host: 'gyazo' }),
+      },
+      automation: {
+        prepareMaterialMedia: async () => ({
+          localFilePath: null,
+          mediaKind: 'none',
+          thumbnailDataUrl: null,
+        }),
+        publishScheduledMaterial: async () => ({ postedCount: 0, timelinePosted: false }),
+        bumpDirectPosts: async () => [],
+        scrapePostMetrics: async () => [],
+      },
+      now: () => nowMs,
+    });
+
+    const schedLink = await service.createLink({
+      kind: 'post_schedule',
+      spreadsheetUrlOrId: '1CpXEEOO9X4S8TJhIlImzVQFnVCXLgv7Nk1eU6D0SI3U',
+      sheetName: '蓝蝶排贴',
+      scheduleConfig: {
+        enabled: true,
+        executionCarrier: 'bluestacks',
+      },
+    });
+
+    // 1st poll: busyBsId skipped, idleBsId lazy-synced -> returns Thu (61580000111222), immediately matches & posts!
+    await service.triggerSchedulePoll(schedLink.id);
+    expect(syncCalls).toEqual([idleBsId]);
+    expect(bsPostCalls).toEqual([idleBsId]);
+    expect(sheetStore['蓝蝶排贴']?.[1]?.[9]).toBe('已完成');
+    const logs = repo.listLogs(60, schedLink.id);
+    expect(logs.some((l) => l.action === 'schedule_bs_lazy_sync_hit')).toBe(true);
+
+    // 2nd cache miss within 3m cooldown (60s later): must NOT re-trigger syncOnlineInstanceIdentityForSheet
+    nowMs += 60_000;
+    syncReturnPage = false;
+    sheetStore['蓝蝶排贴']?.push([
+      '61580000999888',
+      '2026-11-20',
+      '08:00',
+      'Second cache miss within cooldown',
+      '',
+      '是',
+      '0',
+      '',
+      '',
+      '',
+      '',
+    ]);
+    await service.triggerSchedulePoll(schedLink.id);
+    expect(syncCalls).toEqual([idleBsId]);
+
+    // After 3m cooldown expires (+180s): idleBsId can be synced again, busyBsId still skipped
+    nowMs += 180_000;
+    sheetStore['蓝蝶排贴']?.push([
+      '61580000999888',
+      '2026-11-20',
+      '08:00',
+      'Cache miss after cooldown',
+      '',
+      '是',
+      '0',
+      '',
+      '',
+      '',
+      '',
+    ]);
+    await service.triggerSchedulePoll(schedLink.id);
+    expect(syncCalls).toEqual([idleBsId, idleBsId]);
+
     db.close();
   });
 

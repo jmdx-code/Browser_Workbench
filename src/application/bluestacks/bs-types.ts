@@ -225,6 +225,20 @@ export interface BluestacksDeviceController {
   launchInstance(instanceId: string, signal?: AbortSignal): Promise<BluestacksInstance>;
   closeInstance(instanceId: string): Promise<void>;
   inspectAccount(instanceId: string, signal?: AbortSignal): Promise<BluestacksInstance>;
+  syncCurrentIdentityIfNeeded?(
+    instanceId: string,
+    signal?: AbortSignal,
+    opts?: {
+      openHomeIfNeeded?: boolean;
+      verifyMenuName?: boolean;
+      forceMenuCheck?: boolean;
+      menuCheckMaxAgeMs?: number;
+    },
+  ): Promise<BluestacksInstance>;
+  recordObservedNumericAccountId?(
+    instanceId: string,
+    numericId: string,
+  ): Promise<BluestacksInstance | null>;
   setInstanceSoundEnabled?(
     instanceId: string,
     enabled: boolean,

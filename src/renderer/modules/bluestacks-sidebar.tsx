@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import {
   bluestacksDisplayTitle,
   isBluestacksPortraitResolution,
+  resolveDisplayBsNumericId,
   type BluestacksInstance,
   type BluestacksState,
 } from '../../shared/bluestacks.js';
@@ -120,7 +121,7 @@ export function BluestacksSidebar(p: {
   const matched = instances.filter(
     (inst) =>
       (!q ||
-        `${inst.displayName} ${inst.alias ?? ''} ${inst.instanceKey} ${inst.accountName} ${inst.adbPort} ${inst.fbLiteVersion ?? ''}`
+        `${inst.displayName} ${inst.alias ?? ''} ${inst.instanceKey} ${inst.accountName} ${resolveDisplayBsNumericId(inst)} ${inst.accountId} ${inst.adbPort} ${inst.fbLiteVersion ?? ''}`
           .toLowerCase()
           .includes(q)) &&
       matchesStatusFilter(inst, statusFilter) &&
@@ -224,6 +225,7 @@ export function BluestacksSidebar(p: {
     const tone = instanceTone(inst, isRunning, isActionBusy);
     const rowTitle = bluestacksDisplayTitle(inst);
     const portrait = isBluestacksPortraitResolution(inst.fbWidth, inst.fbHeight);
+    const numericId = resolveDisplayBsNumericId(inst);
     const roleTag =
       inst.accountState === 'logged-in'
         ? inst.identityType === 'page'
@@ -237,14 +239,11 @@ export function BluestacksSidebar(p: {
       : inst.fbLiteInstalled === false
         ? '缺APK'
         : '';
-    const baseSubCode = inst.accountName
-      ? roleTag
-        ? `[${roleTag}] ${inst.accountName}`
-        : inst.accountName
-      : portrait
-        ? `:${inst.adbPort}`
-        : `横屏 :${inst.adbPort}`;
-    const subCode = fbVerBadge ? `${baseSubCode} · ${fbVerBadge}` : baseSubCode;
+    const accountLabel = [roleTag ? `[${roleTag}]` : '', inst.accountName]
+      .filter(Boolean)
+      .join(' ');
+    const subLine = [accountLabel, fbVerBadge].filter(Boolean).join(' · ');
+    const codeText = numericId || (portrait ? `:${inst.adbPort}` : `横屏 :${inst.adbPort}`);
     const isRiskSleeping = Boolean(dailyStat?.limitReached && !isRunning && !isActionBusy);
     const stateSummary = !portrait
       ? `横屏 ${inst.fbWidth}×${inst.fbHeight}`
@@ -354,7 +353,7 @@ export function BluestacksSidebar(p: {
     const tooltipLines = [
       `${rowTitle} (${inst.instanceKey}) · 127.0.0.1:${inst.adbPort} · ${inst.fbWidth}×${inst.fbHeight}`,
       `FB Lite：${inst.fbLiteInstalled === false ? '未安装 APK' : inst.fbLiteVersion ? `v${inst.fbLiteVersion}` : '版本未知'}${inst.androidSdk ? ` · Android SDK ${inst.androidSdk}` : ''}`,
-      ...(inst.numericAccountId ? [`FB 数字 ID：${inst.numericAccountId}`] : []),
+      ...(numericId ? [`FB 数字 ID：${numericId}`] : []),
       ...(inst.managedIdentities?.length
         ? [`名下身份：${inst.managedIdentities.map((m) => m.name).join(' / ')}`]
         : []),
@@ -374,7 +373,8 @@ export function BluestacksSidebar(p: {
         key={inst.id}
         id={inst.id}
         displayName={rowTitle}
-        codeText={subCode}
+        codeText={codeText}
+        subLine={subLine || undefined}
         selected={selected.has(inst.id)}
         avatarUrl={inst.avatarUrl}
         online={inst.online}
@@ -479,7 +479,7 @@ export function BluestacksSidebar(p: {
           {icon}
         </Btn>
       ))}
-      searchPlaceholder="搜索窗口名、备注、账号名或端口"
+      searchPlaceholder="搜索窗口名、账号名、ID 或端口"
       list={list}
       selectAllLabel="全选当前显示的蓝蝶窗口"
       matchedIds={visibleIds}

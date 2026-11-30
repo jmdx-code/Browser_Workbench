@@ -114,7 +114,9 @@ function makeBsInstance(index: number): BluestacksInstance {
     fbLiteInstalled: true,
     accountState: 'logged-in',
     accountId: `acc-${index}`,
+    numericAccountId: `615800001110${String(index).padStart(2, '0')}`,
     accountName: `专页号-${index}`,
+    identityType: 'page',
     avatarUrl: null,
     lastStatus: null,
     updatedAt: 1,
@@ -287,6 +289,8 @@ describe('W6 Google Sheets UI full config parity, toolbar, reset-stuck, and re-a
     const bs65Label = Array.from(document.body.querySelectorAll('.gs-dropdown-menu label')).find(
       (el) => el.textContent?.includes('蓝蝶实例-65'),
     );
+    expect(bs65Label?.textContent).toContain('[专页] 专页号-65');
+    expect(bs65Label?.textContent).toContain('61580000111065');
     const bs65Chk = bs65Label?.querySelector('input[type="checkbox"]') as HTMLInputElement;
     expect(bs65Chk).toBeTruthy();
     await act(async () => {
