@@ -171,6 +171,26 @@ export function parseLiteXml(
   }
   return root;
 }
+const VIDEO_VIEW_ID_RE = /(?:^|:id\/)video_view$/i;
+function countDescendantsBounded(node: LiteXmlNode, limit: number): number {
+  let count = 0;
+  for (const c of node.children) {
+    count += 1 + countDescendantsBounded(c, limit - count - 1);
+    if (count > limit) return count;
+  }
+  return count;
+}
+/** Returns true when a node is a shallow video player wrapper rather than an outer feed list. */
+export function isVideoWrapperContainer(node: LiteXmlNode): boolean {
+  const hasShallowVideoView =
+    VIDEO_VIEW_ID_RE.test(node.resourceId) ||
+    node.children.some(
+      (c) =>
+        VIDEO_VIEW_ID_RE.test(c.resourceId) ||
+        c.children.some((gc) => VIDEO_VIEW_ID_RE.test(gc.resourceId)),
+    );
+  return hasShallowVideoView && countDescendantsBounded(node, 24) <= 24;
+}
 export function parseDumpsysTop(
   dumpsysText: string,
   screenW = CANONICAL_WIDTH,
@@ -196,9 +216,23 @@ export function parseDumpsysTop(
         ((c.scrollable || c.className.includes('RecyclerView')) && isFullViewportContainer(c)) ||
         hasFullViewportScrollableDescendant(c),
     );
-  const markStructuralFeedContainers = (node: LiteXmlNode, treeRoot: LiteXmlNode): void => {
-    for (const c of node.children) markStructuralFeedContainers(c, treeRoot);
-    if (node === treeRoot || node.clickable || node.children.length === 0) return;
+  const markStructuralFeedContainers = (
+    node: LiteXmlNode,
+    treeRoot: LiteXmlNode,
+    hasRecyclerAncestor = false,
+  ): void => {
+    const selfIsRecycler = node.scrollable && node.className.includes('RecyclerView');
+    const nextHasRecyclerAncestor = hasRecyclerAncestor || selfIsRecycler;
+    for (const c of node.children)
+      markStructuralFeedContainers(c, treeRoot, nextHasRecyclerAncestor);
+    if (
+      hasRecyclerAncestor ||
+      node === treeRoot ||
+      node.clickable ||
+      node.children.length === 0 ||
+      isVideoWrapperContainer(node)
+    )
+      return;
     if (!isFullViewportContainer(node) || hasFullViewportScrollableDescendant(node)) return;
     if (/^(?:android|com\.android)\./.test(node.className) || node.className.includes('DecorView'))
       return;
@@ -682,7 +716,7 @@ function regionMetricSync(
   top: number,
   width: number,
   height: number,
-  mode: 'mean' | 'white',
+  mode: 'mean' | 'white' | 'purewhite',
 ): number | null {
   const crop = clampCrop(left, top, width, height, 4);
   if (!crop) return null;
@@ -695,14 +729,100 @@ function regionMetricSync(
       g = data[i + 1] ?? 0,
       b = data[i + 2] ?? 0;
     if (mode === 'mean') acc += r + g + b;
-    else if (r >= 235 && g >= 235 && b >= 235 && Math.max(r, g, b) - Math.min(r, g, b) <= 15) acc++;
+    else if (mode === 'purewhite') {
+      if (r >= 225 && g >= 225 && b >= 225) acc++;
+    } else if (r >= 235 && g >= 235 && b >= 235 && Math.max(r, g, b) - Math.min(r, g, b) <= 15)
+      acc++;
   }
   return mode === 'mean' ? acc / (total * 3) : acc / total;
 }
-const isBottomSheetFrame = (frame: CanonicalFrame) => {
-  const top = regionMetricSync(frame, 140, 46, 200, 42, 'mean'),
-    sheet = regionMetricSync(frame, 520, 1220, 260, 180, 'mean');
-  return top !== null && sheet !== null && top < 165 && sheet > 220;
+function analyzeTopAppBar(frame: CanonicalFrame): {
+  meanR: number;
+  meanG: number;
+  meanB: number;
+  maxCh: number;
+  chroma: number;
+  uniformRatio: number;
+  isUndimmedColoredThemeBar: boolean;
+} {
+  const samples: Array<[number, number, number]> = [];
+  let sumR = 0,
+    sumG = 0,
+    sumB = 0;
+  for (const [x1, x2] of [
+    [110, 240],
+    [660, 760],
+  ] as const) {
+    const w = x2 - x1;
+    const { data } = frame.ctx.getImageData(x1, 46, w, 44);
+    for (let y = 0; y < 44; y += 2) {
+      for (let x = 0; x < w; x += 2) {
+        const idx = (y * w + x) * 4,
+          r = data[idx] ?? 0,
+          g = data[idx + 1] ?? 0,
+          b = data[idx + 2] ?? 0;
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        samples.push([r, g, b]);
+      }
+    }
+  }
+  const count = samples.length || 1,
+    meanR = sumR / count,
+    meanG = sumG / count,
+    meanB = sumB / count;
+  let uniform = 0;
+  for (const [r, g, b] of samples) {
+    if (Math.max(Math.abs(r - meanR), Math.abs(g - meanG), Math.abs(b - meanB)) <= 18) uniform++;
+  }
+  const uniformRatio = uniform / count,
+    maxCh = Math.max(meanR, meanG, meanB),
+    chroma = maxCh - Math.min(meanR, meanG, meanB);
+  return {
+    meanR,
+    meanG,
+    meanB,
+    maxCh,
+    chroma,
+    uniformRatio,
+    isUndimmedColoredThemeBar: uniformRatio >= 0.78 && chroma >= 22 && maxCh >= 90,
+  };
+}
+const isBottomSheetFrame = (frame: CanonicalFrame): boolean => {
+  if (analyzeTopAppBar(frame).isUndimmedColoredThemeBar) return false;
+  const top = regionMetricSync(frame, 140, 46, 200, 42, 'mean');
+  if (top === null || top >= 165) return false;
+  const sheet = regionMetricSync(frame, 520, 1300, 260, 185, 'mean');
+  if (sheet === null || sheet <= 218) return false;
+  const leftWhite = regionMetricSync(frame, 10, 1340, 20, 140, 'white'),
+    rightWhite = regionMetricSync(frame, 870, 1340, 20, 140, 'white');
+  if ((leftWhite ?? 0) < 0.45 && (rightWhite ?? 0) < 0.45) return false;
+  const { data } = frame.ctx.getImageData(0, 0, CANONICAL_WIDTH, CANONICAL_HEIGHT);
+  const lumAt = (x: number, y: number): number => {
+    const idx = (y * CANONICAL_WIDTH + x) * 4;
+    return 0.299 * (data[idx] ?? 0) + 0.587 * (data[idx + 1] ?? 0) + 0.114 * (data[idx + 2] ?? 0);
+  };
+  let sheetTopY = -1,
+    darkStreak = 0;
+  for (let y = 1480; y >= 240; y -= 4) {
+    if (lumAt(24, y) >= 200 && lumAt(876, y) >= 200) {
+      darkStreak = 0;
+    } else if (++darkStreak >= 2) {
+      sheetTopY = y + 8;
+      break;
+    }
+  }
+  if (sheetTopY < 240 || sheetTopY > 1420) return false;
+  const dimmedAboveWhite = regionMetricSync(
+    frame,
+    20,
+    112,
+    860,
+    Math.max(40, sheetTopY - 136),
+    'purewhite',
+  );
+  return dimmedAboveWhite !== null && dimmedAboveWhite < 0.04;
 };
 export async function isBottomSheetOpen(pngBuffer: Buffer): Promise<boolean> {
   const frame = await getCanonicalFrame(pngBuffer);
@@ -797,11 +917,19 @@ export async function detectBottomSheetIdentityRows(
 export async function isDarkScreenOrReelMode(pngBuffer: Buffer): Promise<boolean> {
   const frame = await getCanonicalFrame(pngBuffer);
   if (!frame || isBottomSheetFrame(frame)) return false;
+  const topWhiteRatio = regionMetricSync(frame, 100, 40, 660, 56, 'white');
+  if (topWhiteRatio !== null && topWhiteRatio >= 0.35) return false;
+  if (analyzeTopAppBar(frame).isUndimmedColoredThemeBar) return false;
   const topBarMean = regionMetricSync(frame, 120, 44, 620, 50, 'mean'),
-    bottomBarMean = regionMetricSync(frame, 120, 1445, 620, 65, 'mean'),
-    topWhiteRatio = regionMetricSync(frame, 100, 40, 660, 56, 'white');
-  if (topWhiteRatio !== null && topWhiteRatio < 0.35) return true;
+    bottomBarMean = regionMetricSync(frame, 120, 1445, 620, 65, 'mean');
+  if (topBarMean !== null && bottomBarMean !== null && topBarMean < 105 && bottomBarMean < 105)
+    return true;
+  const bottomWhiteRatio = regionMetricSync(frame, 120, 1445, 620, 65, 'white'),
+    midWhiteRatio = regionMetricSync(frame, 24, 520, 852, 620, 'white');
   return Boolean(
-    topBarMean !== null && bottomBarMean !== null && topBarMean < 105 && bottomBarMean < 105,
+    bottomBarMean !== null &&
+    bottomBarMean < 145 &&
+    (bottomWhiteRatio ?? 1) < 0.2 &&
+    (midWhiteRatio ?? 1) < 0.2,
   );
 }

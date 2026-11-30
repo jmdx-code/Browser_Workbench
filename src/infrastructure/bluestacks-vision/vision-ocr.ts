@@ -54,6 +54,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 `;
 export interface OcrRecognizer {
   recognizeBounds(pngBuffer: Buffer, bounds: RectBounds): Promise<string>;
+  /** Recognizes ultra-short single-line ASCII tokens (e.g. "1h") using an anchored high-contrast crop. */
+  recognizeShortLine?(pngBuffer: Buffer, bounds: RectBounds): Promise<string>;
   close(): void;
 }
 export type SpawnOcrProcessFn = () => ChildProcessWithoutNullStreams;
@@ -122,25 +124,37 @@ export class WindowsOcrClient implements OcrRecognizer {
   private buildUpscaledContrastPngBase64(
     pngBuffer: Buffer,
     bounds: RectBounds,
+    options?: { scale?: number; binarizeThreshold?: number; anchorText?: string },
   ): Promise<string | null> {
     return withCroppedCanvas(pngBuffer, bounds, 10, (canvas, crop, createCanvas) => {
-      const scale = crop.height <= 46 ? 3 : 2,
+      const scale = options?.scale ?? (crop.height <= 46 ? 3 : 2),
         pad = 18,
+        prefixW = options?.anchorText ? 240 : 0,
         innerW = crop.width * scale,
         innerH = crop.height * scale,
-        outW = innerW + pad * 2,
+        outW = prefixW + innerW + pad * 2,
         outH = innerH + pad * 2,
         out = createCanvas(outW, outH),
         ctx = out.getContext('2d');
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, outW, outH);
-      ctx.drawImage(canvas, crop.left, crop.top, crop.width, crop.height, pad, pad, innerW, innerH);
+      ctx.drawImage(
+        canvas,
+        crop.left,
+        crop.top,
+        crop.width,
+        crop.height,
+        pad + prefixW,
+        pad,
+        innerW,
+        innerH,
+      );
       const imgData = ctx.getImageData(0, 0, outW, outH),
         d = imgData.data;
       let minL = 255,
         maxL = 0;
       for (let y = pad; y < pad + innerH; y++)
-        for (let x = pad; x < pad + innerW; x++) {
+        for (let x = pad + prefixW; x < pad + prefixW + innerW; x++) {
           const i = (y * outW + x) * 4,
             lum = Math.round(
               0.299 * (d[i] ?? 0) + 0.587 * (d[i + 1] ?? 0) + 0.114 * (d[i + 2] ?? 0),
@@ -150,22 +164,31 @@ export class WindowsOcrClient implements OcrRecognizer {
           if (lum > maxL) maxL = lum;
         }
       const span = Math.max(1, maxL - minL);
+      const threshold = options?.binarizeThreshold;
       for (let y = pad; y < pad + innerH; y++)
-        for (let x = pad; x < pad + innerW; x++) {
-          const i = (y * outW + x) * 4,
-            stretched = span >= 20 ? Math.round((((d[i] ?? 0) - minL) * 255) / span) : (d[i] ?? 0);
+        for (let x = pad + prefixW; x < pad + prefixW + innerW; x++) {
+          const i = (y * outW + x) * 4;
+          let stretched =
+            span >= 20 ? Math.round((((d[i] ?? 0) - minL) * 255) / span) : (d[i] ?? 0);
+          if (threshold !== undefined) stretched = stretched < threshold ? 0 : 255;
           d[i] = d[i + 1] = d[i + 2] = stretched;
           d[i + 3] = 255;
         }
       ctx.putImageData(imgData, 0, 0);
+      if (options?.anchorText) {
+        ctx.fillStyle = '#000000';
+        ctx.font = `bold ${Math.max(16, Math.round(innerH * 0.52))}px Arial`;
+        ctx.textBaseline = 'middle';
+        ctx.fillText(options.anchorText, pad + 6, Math.round(outH / 2));
+      }
       return Buffer.from(out.toBuffer('image/png')).toString('base64');
     });
   }
-  async recognizeBounds(pngBuffer: Buffer, bounds: RectBounds): Promise<string> {
+  private submitOcrTask(prepareBase64: () => Promise<string | null>): Promise<string> {
     const task = this.queue.then(async () => {
       if (this.closed) return '';
       try {
-        const b64 = await this.buildUpscaledContrastPngBase64(pngBuffer, bounds);
+        const b64 = await prepareBase64();
         if (!b64) return '';
         const child = this.ensureProcess();
         if (!child || !child.stdin.writable) return '';
@@ -199,6 +222,19 @@ export class WindowsOcrClient implements OcrRecognizer {
     });
     this.queue = task.catch(() => '');
     return task;
+  }
+  async recognizeBounds(pngBuffer: Buffer, bounds: RectBounds): Promise<string> {
+    return this.submitOcrTask(() => this.buildUpscaledContrastPngBase64(pngBuffer, bounds));
+  }
+  async recognizeShortLine(pngBuffer: Buffer, bounds: RectBounds): Promise<string> {
+    const text = await this.submitOcrTask(() =>
+      this.buildUpscaledContrastPngBase64(pngBuffer, bounds, {
+        scale: 4,
+        binarizeThreshold: 190,
+        anchorText: 'Time ',
+      }),
+    );
+    return text.replace(/^time\b\s*/i, '').trim();
   }
   private clearPendingForChild(child: ChildProcessWithoutNullStreams): void {
     for (const [id, waiter] of this.pending) {

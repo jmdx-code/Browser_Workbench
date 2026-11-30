@@ -66,9 +66,12 @@ export function createRelativePostAge() {
     /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})\b/i;
   const EN_DAY_MONTH_RE =
     /\b(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i;
+  const STANDALONE_LH_OCR_RE = /(?:^|[\s|])[li]\s*h(?=$|[\s|])/i;
   function parseRelativePostAge(text: string, now = Date.now(), justNowHours = 0): number | null {
     const raw = normalizeDigits(text)
-      .replace(/[·•*。‧・+]/g, ' | ')
+      .replace(/[，]/g, ',')
+      .replace(/[：]/g, ':')
+      .replace(/[·•*。‧・．+]/g, ' | ')
       .replace(/\s+/g, ' ')
       .trim()
       .toLowerCase();
@@ -112,7 +115,8 @@ export function createRelativePostAge() {
     if (mIdx >= 0 && en) return ageFromMonthDay(mIdx, Number(en[2]), now);
     const enDm = EN_DAY_MONTH_RE.exec(raw);
     const dmIdx = enDm?.[2] ? EN_MONTHS.indexOf(enDm[2].slice(0, 3).toLowerCase()) : -1;
-    return dmIdx >= 0 && enDm ? ageFromMonthDay(dmIdx, Number(enDm[1]), now) : null;
+    if (dmIdx >= 0 && enDm) return ageFromMonthDay(dmIdx, Number(enDm[1]), now);
+    return STANDALONE_LH_OCR_RE.test(cleaned) ? 1 : null;
   }
   function relativePostAge(text: string, now = Date.now()): number | null {
     return parseRelativePostAge(text, now, 0);

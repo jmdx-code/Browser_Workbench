@@ -875,7 +875,8 @@ const findTopLeftBackButton = (root: LiteXmlNode | null): LiteXmlNode | null =>
       n.bounds.x1 <= 16 &&
       n.bounds.x2 <= 96 &&
       n.bounds.y1 >= 24 &&
-      n.bounds.y2 <= 112,
+      n.bounds.y1 <= 68 &&
+      n.bounds.y2 <= 142,
   ) ?? null;
 const findTabNodeForRect = (root: LiteXmlNode | null, rect: RectBounds): LiteXmlNode | null =>
   flattenLiteNodes(root).find(
@@ -945,11 +946,12 @@ const verifyTargetEntered = async (
     target.kind === 'group' &&
     (findJoinGroupButtonNode(xml) ||
       findGroupSortButtonNode(xml) ||
-      extractPostCards(xml).length > 0)
+      (detectHomeTabBar(xml) === null && extractPostCards(xml).length > 0))
   ) {
-    const headerTxt = await ops.ocr(png, makeCanonicalRect(0, 40, 900, 560)).catch(() => '');
     const cleanName = target.groupName?.trim() ?? '';
-    if (!cleanName || nameSimilarity(headerTxt, cleanName) >= 0.48) return true;
+    if (!cleanName || hasUnsupportedOcrScript(cleanName)) return true;
+    const headerTxt = await ops.ocr(png, makeCanonicalRect(0, 40, 900, 560)).catch(() => '');
+    if (nameSimilarity(headerTxt, cleanName) >= 0.48) return true;
   }
   const headerTxt = await ops.ocr(png, makeCanonicalRect(0, 40, 900, 560)).catch(() => '');
   const needle = (target.kind === 'group' ? target.groupName : target.pageName)?.trim() ?? '';

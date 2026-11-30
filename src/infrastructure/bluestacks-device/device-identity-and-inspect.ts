@@ -18,9 +18,11 @@ import {
   extractPostCards,
   flattenLiteNodes,
   isBottomSheetOpen,
+  isLikeButtonBlue,
   makeCanonicalRect,
   readPngDimensions,
   resolveProfileShareUrl,
+  type BottomSheetIdentityRow,
   type LiteXmlNode,
   type RectBounds,
 } from '../bluestacks-vision.js';
@@ -229,6 +231,8 @@ export function classifyManagedIdentityRows(
     bounds: r.bounds,
   }));
 }
+const IDENTITY_SHEET_OCR_RE =
+  /个人主页|个人资料|個人主頁|公共主页|专页|專頁|前往\s*meta|创建新|create\s*new|新建公共主页|查看全部|personal\s*profile|public\s*figure/i;
 export async function inspectOrSelectManagedIdentities(
   ctx: DeviceRuntimeContext,
   serial: string,
@@ -247,20 +251,77 @@ export async function inspectOrSelectManagedIdentities(
   const identities: BluestacksManagedIdentity[] = [];
   const fallbackType: 'personal' | 'page' = activeType === 'page' ? 'page' : 'personal';
   if (activeName) identities.push({ name: activeName, identityType: fallbackType, active: true });
+  const resolveIdentitySheet = async (
+    png: Buffer,
+  ): Promise<{
+    open: boolean;
+    visualRows: BottomSheetIdentityRow[];
+    xmlRows: Array<{ node: LiteXmlNode; rawText: string }>;
+  }> => {
+    const [sheetOpen, visualRows] = await Promise.all([
+      isBottomSheetOpen(png).catch(() => false),
+      detectBottomSheetIdentityRows(png).catch(() => []),
+    ]);
+    if (sheetOpen) return { open: true, visualRows, xmlRows: [] };
+    const dropXml = await dumpXml(ctx, serial, sw, sh, signal).catch(() => null);
+    if (!dropXml || hasMenuGridTiles(dropXml) || findMenuProfileCard(dropXml)) {
+      return { open: false, visualRows: [], xmlRows: [] };
+    }
+    if (visualRows.length > 0) return { open: true, visualRows, xmlRows: [] };
+    const candidateNodes = flattenLiteNodes(dropXml)
+      .filter(
+        (n) =>
+          n.clickable &&
+          n.bounds.x1 <= 80 &&
+          n.bounds.x2 >= 820 &&
+          n.bounds.y1 >= 640 &&
+          n.bounds.y2 <= 1560 &&
+          n.bounds.h >= 50 &&
+          n.bounds.h <= 165,
+      )
+      .sort((a, b) => a.bounds.y1 - b.bounds.y1);
+    const xmlRows: Array<{ node: LiteXmlNode; rawText: string }> = [];
+    let confirmedByOcr = false;
+    const normActive = activeName.trim().toLowerCase();
+    for (const node of candidateNodes) {
+      const xmlTxt = node.text.trim() || node.contentDesc.trim();
+      const rawText = (xmlTxt || (await ctx.ocr.recognizeBounds(png, node.bounds).catch(() => '')))
+        .replace(/[|_~`]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (
+        rawText &&
+        (IDENTITY_SHEET_OCR_RE.test(rawText) ||
+          (normActive.length >= 2 && rawText.toLowerCase().includes(normActive)))
+      ) {
+        confirmedByOcr = true;
+      }
+      xmlRows.push({ node, rawText });
+    }
+    return confirmedByOcr
+      ? { open: true, visualRows: [], xmlRows }
+      : { open: false, visualRows: [], xmlRows: [] };
+  };
   const chevronX = Math.min(865, Math.max(810, cardBounds.x2 - 36));
   await tap900(ctx, serial, chevronX, cardBounds.cy, sw, sh, signal);
   await abortableWait(1400, signal);
   let dropPng = await screencap(ctx, serial, signal);
-  if (!(await isBottomSheetOpen(dropPng))) {
+  let sheetState = await resolveIdentitySheet(dropPng);
+  if (!sheetState.open) {
     await abortableWait(800, signal);
     await tap900(ctx, serial, chevronX, cardBounds.cy, sw, sh, signal);
     await abortableWait(1400, signal);
     dropPng = await screencap(ctx, serial, signal);
-    if (!(await isBottomSheetOpen(dropPng))) return { identities, switchedTo: null };
+    sheetState = await resolveIdentitySheet(dropPng);
+    if (!sheetState.open) return { identities, switchedTo: null };
   }
   const rawRows: Array<{ name: string; active: boolean; bounds: RectBounds; rawText: string }> = [];
-  for (const row of await detectBottomSheetIdentityRows(dropPng)) {
-    const rawFull = (await ctx.ocr.recognizeBounds(dropPng, row.fullTextBounds))
+  const pushParsedIdentityRow = (
+    rawInput: string,
+    bounds: RectBounds,
+    isBlueActive: boolean,
+  ): void => {
+    const rawFull = rawInput
       .replace(/[|_~`]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
@@ -268,7 +329,7 @@ export async function inspectOrSelectManagedIdentities(
       !rawFull ||
       /前往\s*meta|账户设置|创建新|create\s*new|新建公共主页|退出|log\s*out|查看全部/i.test(rawFull)
     ) {
-      continue;
+      return;
     }
     const cleanedName = rawFull
       .replace(/[·•.,]?\s*\d+\s*(?:\+?\s*)?条\s*通\s*知.*$/i, '')
@@ -276,11 +337,11 @@ export async function inspectOrSelectManagedIdentities(
       .replace(/[·•.,]?\s*unread.*$/i, '')
       .replace(/\s*(?:个人主页|个人资料|個人主頁|公共主页|专页|專頁)$/i, '')
       .trim();
-    if (!cleanedName || cleanedName.length < 2) continue;
+    if (!cleanedName || cleanedName.length < 2) return;
     const normRaw = cleanedName.toLowerCase();
     const normActive = activeName.toLowerCase();
     const isActive =
-      row.isActiveBlueCheck ||
+      isBlueActive ||
       (Boolean(normActive) && (normRaw.includes(normActive) || normActive.includes(normRaw)));
     const displayName =
       isActive && activeName && normRaw.includes(normActive) ? activeName : cleanedName;
@@ -288,9 +349,23 @@ export async function inspectOrSelectManagedIdentities(
       rawRows.push({
         name: displayName,
         active: isActive,
-        bounds: row.rowBounds,
+        bounds,
         rawText: rawFull,
       });
+    }
+  };
+  if (sheetState.visualRows.length > 0) {
+    for (const row of sheetState.visualRows) {
+      const rawFull = await ctx.ocr.recognizeBounds(dropPng, row.fullTextBounds);
+      pushParsedIdentityRow(rawFull, row.rowBounds, row.isActiveBlueCheck);
+    }
+  } else {
+    for (const { node, rawText } of sheetState.xmlRows) {
+      const isBlueActive = await isLikeButtonBlue(
+        dropPng,
+        makeCanonicalRect(785, node.bounds.y1, 875, node.bounds.y2),
+      ).catch(() => false);
+      pushParsedIdentityRow(rawText, node.bounds, isBlueActive);
     }
   }
   const parsedRows = classifyManagedIdentityRows(

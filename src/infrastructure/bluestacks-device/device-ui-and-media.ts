@@ -31,7 +31,6 @@ import {
 } from './device-runtime-and-adb.js';
 import {
   abortableWait,
-  findOcrNode,
   getHostClipboard,
   isTaskStoppedError,
   isTcpPortOpen,
@@ -357,7 +356,7 @@ export async function typeAsciiAt900(
 ): Promise<void> {
   if (!text) return;
   await tap900(ctx, serial, x900, y900, screenW, screenH, signal);
-  await abortableWait(300, signal);
+  await abortableWait(420, signal);
   for (const chunk of splitAndroidInputTextChunks(text, 16)) {
     await adb(
       ctx,
@@ -368,7 +367,7 @@ export async function typeAsciiAt900(
     );
     await abortableWait(100, signal);
   }
-  await abortableWait(220, signal);
+  await abortableWait(240, signal);
 }
 export async function pasteIntoFocused(
   ctx: DeviceRuntimeContext,
@@ -389,13 +388,13 @@ export async function pasteIntoFocused(
   await withPreservedClipboard(undefined, async () => {
     if (signal?.aborted) throw new Error('TASK_STOPPED');
     await setHostClipboard(text);
-    await abortableWait(120, signal);
+    await abortableWait(150, signal);
     await focusBySerial(serial);
-    await abortableWait(180, signal);
+    await abortableWait(240, signal);
     await tap900(ctx, serial, x900, y900, screenW, screenH, signal);
-    await abortableWait(260, signal);
+    await abortableWait(380, signal);
     await keyevent(ctx, serial, 279, signal);
-    await abortableWait(350, signal);
+    await abortableWait(450, signal);
   });
 }
 export async function pruneOldPushedMedia(
@@ -481,6 +480,44 @@ export async function cleanupPushedMedia(
     await triggerMediaScan(ctx, serial, remotePath, 4000);
   }
 }
+const MORE_SHEET_ROW_RE = /复制链接|複製連結|copylink|保存帖子|savepost/i;
+const COPY_LINK_ROW_RE = /复制链接|複製連結|copylink/i;
+function extractMoreSheetRows(xml: LiteXmlNode | null): LiteXmlNode[] {
+  return flattenLiteNodes(xml)
+    .filter(
+      (n) =>
+        n.clickable &&
+        n.bounds.x1 >= 0 &&
+        n.bounds.x1 <= 80 &&
+        n.bounds.x2 >= 820 &&
+        n.bounds.y1 >= 740 &&
+        n.bounds.h >= 50 &&
+        n.bounds.h <= 150,
+    )
+    .sort((a, b) => b.bounds.y1 - a.bounds.y1);
+}
+async function inspectMoreSheetRows(
+  ctx: DeviceRuntimeContext,
+  png: Buffer,
+  xml: LiteXmlNode | null,
+): Promise<{ hasSheetRow: boolean; copyMatchNode: LiteXmlNode | null }> {
+  const rows = extractMoreSheetRows(xml);
+  let hasSheetRow = false;
+  let copyMatchNode: LiteXmlNode | null = null;
+  for (const row of rows) {
+    const xmlTxt = (row.text.trim() || row.contentDesc.trim()).replace(/\s+/g, '');
+    const txt =
+      xmlTxt ||
+      (await ctx.ocr.recognizeBounds(png, row.bounds).catch(() => '')).replace(/\s+/g, '');
+    if (!txt) continue;
+    if (MORE_SHEET_ROW_RE.test(txt)) hasSheetRow = true;
+    if (COPY_LINK_ROW_RE.test(txt)) {
+      copyMatchNode = row;
+      break;
+    }
+  }
+  return { hasSheetRow, copyMatchNode };
+}
 export async function copyLinkFromMoreMenu(
   ctx: DeviceRuntimeContext,
   serial: string,
@@ -491,6 +528,17 @@ export async function copyLinkFromMoreMenu(
 ): Promise<string | null> {
   let prevClip: string | null = null;
   let sheetMayBeOpen = false;
+  let sheetVisualOpen = false;
+  const isSheetStillOpen = async (
+    png: Buffer | null,
+    useXmlFallback: boolean,
+  ): Promise<boolean> => {
+    if (!png) return false;
+    if (await isBottomSheetOpen(png).catch(() => false)) return true;
+    if (!useXmlFallback) return false;
+    const xml = await dumpXml(ctx, serial, screenW, screenH, signal).catch(() => null);
+    return (await inspectMoreSheetRows(ctx, png, xml)).hasSheetRow;
+  };
   return withPreservedClipboard(undefined, async () => {
     prevClip = await getHostClipboard().catch(() => null);
     try {
@@ -505,33 +553,17 @@ export async function copyLinkFromMoreMenu(
         screencap(ctx, serial, signal),
         dumpXml(ctx, serial, screenW, screenH, signal),
       ]);
-      if (!(await isBottomSheetOpen(sheetPng))) {
+      sheetVisualOpen = await isBottomSheetOpen(sheetPng);
+      const { hasSheetRow, copyMatchNode } = await inspectMoreSheetRows(ctx, sheetPng, sheetXml);
+      if (!sheetVisualOpen && !hasSheetRow) {
         sheetMayBeOpen = false;
         return null;
       }
-      const sheetRows = flattenLiteNodes(sheetXml)
-        .filter(
-          (n) =>
-            n.clickable &&
-            n.bounds.x1 >= 0 &&
-            n.bounds.x1 <= 80 &&
-            n.bounds.x2 >= 820 &&
-            n.bounds.y1 >= 740 &&
-            n.bounds.h >= 50 &&
-            n.bounds.h <= 115,
-        )
-        .sort((a, b) => b.bounds.y1 - a.bounds.y1);
-      const copyMatch = await findOcrNode(
-        ctx.ocr,
-        sheetPng,
-        sheetRows,
-        /复制链接|複製連結|copylink/i,
-      );
       await focusBySerial(serial);
-      await tap900(ctx, serial, 450, copyMatch?.node.bounds.cy ?? 1370, screenW, screenH, signal);
+      await tap900(ctx, serial, 450, copyMatchNode?.bounds.cy ?? 1370, screenW, screenH, signal);
       await abortableWait(900, signal);
       const afterPng = await screencap(ctx, serial, signal).catch(() => null);
-      if (afterPng && (await isBottomSheetOpen(afterPng))) {
+      if (await isSheetStillOpen(afterPng, !sheetVisualOpen)) {
         await keyevent(ctx, serial, 4, signal).catch(() => null);
         await abortableWait(600, signal);
       }
@@ -544,7 +576,7 @@ export async function copyLinkFromMoreMenu(
     } finally {
       if (sheetMayBeOpen && !signal?.aborted) {
         const remainPng = await screencap(ctx, serial).catch(() => null);
-        if (remainPng && (await isBottomSheetOpen(remainPng))) {
+        if (await isSheetStillOpen(remainPng, !sheetVisualOpen)) {
           await keyevent(ctx, serial, 4).catch(() => null);
           await abortableWait(500).catch(() => null);
         }
@@ -560,8 +592,9 @@ export function isLoginOrLoggedOutXml(root: LiteXmlNode | null): boolean {
   const hasTopMenuOrBack = all.some(
     (n) =>
       n.clickable &&
-      n.bounds.y1 >= 30 &&
-      n.bounds.y2 <= 112 &&
+      n.bounds.y1 >= 24 &&
+      n.bounds.y1 <= 68 &&
+      n.bounds.y2 <= 142 &&
       ((n.bounds.x1 <= 15 && n.bounds.x2 <= 95) || (n.bounds.x1 >= 815 && n.bounds.x2 <= 900)),
   );
   if (

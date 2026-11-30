@@ -60,6 +60,7 @@ interface FeedScanCtx {
   activeFeed: BumperTarget | null;
   mutablePages: BumperTarget[];
   settings: BumperSettings;
+  isChronologicalConfirmed: boolean;
   maxPostsPerTarget: number;
   expectedFeedUrl: string;
   seenFingerprints: Set<string>;
@@ -176,26 +177,28 @@ async function processBumperCard(
   stats.cardsSeen++;
   if (!sc.isPageMode && settings.searchMode !== 'random_browse') {
     const tb = card.header.timestampBounds;
+    const wideTb = makeCanonicalRect(
+      tb.x1,
+      Math.max(0, tb.y1 - 6),
+      Math.min(820, Math.max(tb.x2 + 120, 560)),
+      Math.min(1600, tb.y2 + 6),
+    );
     let ageHours = relativePostAge(await ctx.ocr.recognizeBounds(png, tb));
-    if (ageHours === null)
-      ageHours = relativePostAge(
-        await ctx.ocr.recognizeBounds(
-          png,
-          makeCanonicalRect(
-            tb.x1,
-            Math.max(0, tb.y1 - 6),
-            Math.min(820, Math.max(tb.x2 + 120, 560)),
-            Math.min(1600, tb.y2 + 6),
-          ),
-        ),
-      );
+    if (ageHours === null) ageHours = relativePostAge(await ctx.ocr.recognizeBounds(png, wideTb));
+    if (ageHours === null && typeof ctx.ocr.recognizeShortLine === 'function') {
+      ageHours = relativePostAge(await ctx.ocr.recognizeShortLine(png, tb));
+      if (ageHours === null)
+        ageHours = relativePostAge(await ctx.ocr.recognizeShortLine(png, wideTb));
+    }
     if (ageHours === null || ageHours > settings.maxPostAgeHours) {
       if (ageHours === null) stats.ageNullSkips++;
       else {
         stats.ageExpiredSkips++;
         consecutiveExpired++;
-        if ((settings.searchMode === 'time_sort' || Boolean(activeFeed)) && consecutiveExpired >= 2)
-          return cont(true, 'break-cards');
+        if (settings.searchMode === 'time_sort' || Boolean(activeFeed)) {
+          const expireThreshold = sc.isChronologicalConfirmed ? 3 : 6;
+          if (consecutiveExpired >= expireThreshold) return cont(true, 'break-cards');
+        }
       }
       return cont();
     }
@@ -312,12 +315,16 @@ async function processBumperCard(
     for (let alignStep = 0; alignStep < 5 && !workingActionBar; alignStep++) {
       await ops.swipe(115, 1120, 115, 420, 900, 1350);
       scrolledDuringCards = true;
-      const { xml: nextXml, png: nextPng } = await recoverToFeedIfNeeded(
-          ops,
-          sc.expectedFeedUrl,
-          callbacks.status,
-        ),
-        nextCards = extractPostCards(nextXml),
+      const {
+        xml: nextXml,
+        png: nextPng,
+        reopened: alignReopened,
+      } = await recoverToFeedIfNeeded(ops, sc.expectedFeedUrl, callbacks.status);
+      if (alignReopened && !sc.isPageMode && !activeFeed && settings.searchMode === 'time_sort') {
+        sc.isChronologicalConfirmed = await switchGroupSortToNewest(ops);
+        break;
+      }
+      const nextCards = extractPostCards(nextXml),
         nextBars = extractActionBars(nextXml),
         hadBarAboveBefore = prevStepBars.some((b) => b.y1 < currentHeaderY),
         cand = nextCards.find(
@@ -558,6 +565,7 @@ export async function runFeedBumperFlow(
     const initialToday = await checkDailyQuota();
     if (initialToday === null) return;
     let group: BumperTarget = rawGroup;
+    let groupChronologicalConfirmed = false;
     if (!isPageMode) {
       try {
         group = await enterAndVerifyGroup(
@@ -571,7 +579,7 @@ export async function runFeedBumperFlow(
         );
         if (settings.searchMode === 'time_sort') {
           callbacks.status(`正在切换最新帖子排序 · ${group.name}`, initialToday);
-          await switchGroupSortToNewest(ops);
+          groupChronologicalConfirmed = await switchGroupSortToNewest(ops);
         }
       } catch (err) {
         if (isFatalDeviceOrStopError(err, signal)) throw err;
@@ -631,6 +639,7 @@ export async function runFeedBumperFlow(
         activeFeed,
         mutablePages,
         settings,
+        isChronologicalConfirmed: Boolean(activeFeed) || groupChronologicalConfirmed,
         maxPostsPerTarget,
         expectedFeedUrl,
         seenFingerprints: new Set<string>(),
@@ -654,14 +663,17 @@ export async function runFeedBumperFlow(
       let emptyScrolls = 0,
         consecutiveExpired = 0,
         prevScrollDidAlign = false;
-      const maxEmptyScrolls = isPageMode ? 4 : activeFeed ? 2 : 5,
+      const maxEmptyScrolls = isPageMode ? 4 : activeFeed ? 2 : 6,
         maxScrolls = isPageMode
           ? Math.min(36, Math.max(12, maxPostsPerTarget * 6))
           : activeFeed
             ? Math.max(6, maxPostsPerTarget * 2)
             : settings.searchMode === 'random_browse'
               ? Math.max(12, maxPostsPerTarget * 2)
-              : Math.min(36, Math.max(22, maxPostsPerTarget * 3));
+              : Math.min(
+                  90,
+                  Math.max(36, Math.round(settings.maxPostAgeHours * 4), maxPostsPerTarget * 4),
+                );
       for (
         let scrollIdx = 0;
         scrollIdx < maxScrolls && emptyScrolls < maxEmptyScrolls;
@@ -674,11 +686,16 @@ export async function runFeedBumperFlow(
             : `正在扫描帖子 (${scrollIdx + 1}/${maxScrolls}) · ${group.name}${activeFeed ? ' · ' + activeFeed.name : ''}`,
         );
         let xml: LiteXmlNode | null = null,
-          png: Buffer;
+          png: Buffer,
+          reopened = false;
         try {
-          ({ xml, png } = await recoverToFeedIfNeeded(ops, expectedFeedUrl, (txt) =>
+          ({ xml, png, reopened } = await recoverToFeedIfNeeded(ops, expectedFeedUrl, (txt) =>
             callbacks.status(txt),
           ));
+          if (reopened && !isPageMode && !activeFeed && settings.searchMode === 'time_sort') {
+            scanCtx.isChronologicalConfirmed = await switchGroupSortToNewest(ops);
+            ({ xml, png } = await ops.capture());
+          }
         } catch (err) {
           if (isFatalDeviceOrStopError(err, signal)) throw err;
           break;
@@ -705,10 +722,11 @@ export async function runFeedBumperFlow(
           if (res.action === 'return') return;
           if (res.action === 'break-cards') break;
         }
+        const expireThreshold = scanCtx.isChronologicalConfirmed ? 3 : 6;
         if (
           !isPageMode &&
           (settings.searchMode === 'time_sort' || Boolean(activeFeed)) &&
-          consecutiveExpired >= 2
+          consecutiveExpired >= expireThreshold
         )
           break;
         if (
@@ -743,11 +761,11 @@ export async function runFeedBumperFlow(
         if (emptyScrolls >= maxEmptyScrolls) break;
         await ops.swipe(
           115,
-          1260 + Math.floor(Math.random() * 90),
+          1220 + Math.floor(Math.random() * 60),
           115,
-          360 + Math.floor(Math.random() * 110),
-          560,
-          1100 + Math.floor(Math.random() * 700),
+          440 + Math.floor(Math.random() * 80),
+          820 + Math.floor(Math.random() * 140),
+          1100 + Math.floor(Math.random() * 600),
         );
       }
       if (feedStats.bumped === 0) {

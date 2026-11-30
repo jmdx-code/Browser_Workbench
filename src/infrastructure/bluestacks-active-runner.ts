@@ -16,6 +16,8 @@ import {
 import {
   detectHomeTabBar,
   extractActionBars,
+  findGroupSortButtonNode,
+  findJoinGroupButtonNode,
   findTextInputNode,
   flattenLiteNodes,
   getRegionSignature,
@@ -59,7 +61,31 @@ const STORY_SHARE_CTA_RE =
 const SHARE_TO_STORY_OPTION_RE =
   /分享到快拍|分享到你的快拍|分享到限時動態|新增到限時動態|shareto[Yy]?our[Ss]?tory|sharetostory|yourstory|addtostory|添加到快拍/i;
 const SHARE_MORE_OPTIONS_RE = /更多选项|更多選項|分享选项|分享選項|moreoptions|shareoptions/i;
+const COMMENT_SHEET_FALLBACK_RE =
+  /写评论|寫評論|发表评论|leaveacomment|addacomment|writeacomment|暂无评论|nocommentsyet|抢沙发/i;
 const EXPAND_TEXT_RE = /^(?:查看更多|展开|阅读更多|see\s*more|read\s*more)$/i;
+const pasteWithSignatureCheck = async (
+  ops: ScreenOps,
+  initialPng: Buffer,
+  x: number,
+  y: number,
+  bounds: RectBounds | null,
+  text: string,
+): Promise<boolean> => {
+  const beforeSig = bounds ? await getRegionSignature(initialPng, bounds).catch(() => null) : null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await ops.paste(x, y, text);
+    await ops.wait(900);
+    const afterSig =
+      beforeSig && bounds
+        ? await getRegionSignature(await ops.png(), bounds).catch(() => null)
+        : null;
+    if (!beforeSig || !afterSig || signatureSimilarity(beforeSig, afterSig) < 0.992) {
+      return true;
+    }
+  }
+  return false;
+};
 const GROUP_JOIN_CTA_RE = /^(?:加入|加人|加入小组|加入社团|join|joingroup)$/i;
 const GROUP_JOIN_EXCLUDE_RE =
   /已加入|joined|已申请|已申請|pending|已发送|requested|邀请|邀請|invite|取消|cancel|访问|訪問|visit|创建|create/i;
@@ -190,10 +216,16 @@ export class BluestacksActiveRunner {
     const hadTabBar = detectHomeTabBar(preXml) !== null;
     await ops.tap(commentBounds.cx, commentBounds.cy, 1300);
     const { xml: sheetXml, png: sheetPng } = await ops.capture();
-    const sheetOpened =
+    let sheetOpened =
       (await isBottomSheetOpen(sheetPng).catch(() => false)) ||
       findTextInputNode(sheetXml) !== null ||
       (hadTabBar && detectHomeTabBar(sheetXml) === null);
+    if (!sheetOpened) {
+      const sheetOcr = await ops
+        .ocr(sheetPng, makeCanonicalRect(0, 820, 900, 1580))
+        .catch(() => '');
+      sheetOpened = COMMENT_SHEET_FALLBACK_RE.test(sheetOcr);
+    }
     if (!sheetOpened) return false;
     try {
       onStatus('正在浏览评论区（只读）…');
@@ -216,6 +248,7 @@ export class BluestacksActiveRunner {
       const afterPng = await ops.png().catch(() => null);
       if (
         findTextInputNode(afterXml) !== null ||
+        (hadTabBar && afterXml !== null && detectHomeTabBar(afterXml) === null) ||
         (afterPng && (await isBottomSheetOpen(afterPng).catch(() => false)))
       ) {
         await ops.back(700);
@@ -243,26 +276,9 @@ export class BluestacksActiveRunner {
     }
     const preXml = await ops.xml().catch(() => null);
     const hadTabBar = detectHomeTabBar(preXml) !== null;
+    const preHadActionBars = extractActionBars(preXml).length > 0;
     await ops.tap(shareBounds.cx, shareBounds.cy, 1400);
     const { xml: sheetXml, png: sheetPng } = await ops.capture();
-    const sheetOpened =
-      (await isBottomSheetOpen(sheetPng).catch(() => false)) ||
-      (hadTabBar && detectHomeTabBar(sheetXml) === null) ||
-      findTextInputNode(sheetXml) !== null;
-    if (!sheetOpened) return false;
-    const dismissShareOverlay = async () => {
-      for (let b = 0; b < 3; b++) {
-        const curPng = await ops.png().catch(() => null);
-        const curXml = await ops.xml().catch(() => null);
-        const stillOverlay =
-          (curPng && (await isBottomSheetOpen(curPng).catch(() => false))) ||
-          (hadTabBar && detectHomeTabBar(curXml) === null) ||
-          findTextInputNode(curXml) !== null;
-        if (!stillOverlay) break;
-        await ops.back(750);
-        await ops.dismissDiscard().catch(() => null);
-      }
-    };
     const findSheetOption = async (
       sXml: LiteXmlNode | null,
       sPng: Buffer,
@@ -300,9 +316,45 @@ export class BluestacksActiveRunner {
         null
       );
     };
-    let storyOption = await findSheetOption(sheetXml, sheetPng, SHARE_TO_STORY_OPTION_RE);
+    let prefetchedStoryOption: LiteXmlNode | null = null;
+    let prefetchedMoreOption: LiteXmlNode | null = null;
+    let sheetOpened =
+      (await isBottomSheetOpen(sheetPng).catch(() => false)) ||
+      (hadTabBar && detectHomeTabBar(sheetXml) === null) ||
+      findTextInputNode(sheetXml) !== null;
+    if (!sheetOpened) {
+      prefetchedStoryOption = await findSheetOption(sheetXml, sheetPng, SHARE_TO_STORY_OPTION_RE);
+      if (prefetchedStoryOption) {
+        sheetOpened = true;
+      } else {
+        prefetchedMoreOption = await findSheetOption(sheetXml, sheetPng, SHARE_MORE_OPTIONS_RE);
+        if (prefetchedMoreOption) sheetOpened = true;
+      }
+    }
+    if (!sheetOpened) return false;
+    const dismissShareOverlay = async () => {
+      for (let b = 0; b < 3; b++) {
+        const curPng = await ops.png().catch(() => null);
+        const curXml = await ops.xml().catch(() => null);
+        const stillOverlay =
+          (curPng && (await isBottomSheetOpen(curPng).catch(() => false))) ||
+          (hadTabBar && curXml !== null && detectHomeTabBar(curXml) === null) ||
+          findTextInputNode(curXml) !== null ||
+          (preHadActionBars &&
+            curXml !== null &&
+            extractActionBars(curXml).length === 0 &&
+            findGroupSortButtonNode(curXml) === null);
+        if (!stillOverlay) break;
+        await ops.back(750);
+        await ops.dismissDiscard().catch(() => null);
+      }
+    };
+    let storyOption =
+      prefetchedStoryOption ??
+      (await findSheetOption(sheetXml, sheetPng, SHARE_TO_STORY_OPTION_RE));
     if (!storyOption) {
-      const moreOption = await findSheetOption(sheetXml, sheetPng, SHARE_MORE_OPTIONS_RE);
+      const moreOption =
+        prefetchedMoreOption ?? (await findSheetOption(sheetXml, sheetPng, SHARE_MORE_OPTIONS_RE));
       if (moreOption) {
         await ops.tap(moreOption.bounds.cx, moreOption.bounds.cy, 1500);
         const { xml: subXml, png: subPng } = await ops.capture();
@@ -382,11 +434,11 @@ export class BluestacksActiveRunner {
     allowUpward: boolean,
   ): Promise<void> {
     if (Date.now() >= deadline) return;
-    await swipeVertical(ops, 1190, 1330, 320, 490, 440, 620, 800, 1650);
+    await swipeVertical(ops, 1180, 1280, 430, 540, 740, 920, 850, 1650);
     if (humanLevel !== 'off' && allowUpward && Date.now() + 1800 < deadline) {
       const upChance = humanLevel === 'standard' ? 0.14 : 0.06;
       if (Math.random() < upChance) {
-        await swipeVertical(ops, 520, 660, 920, 1080, 320, 480, 900, 1700);
+        await swipeVertical(ops, 520, 660, 920, 1080, 480, 640, 900, 1700);
       }
     }
   }
@@ -609,12 +661,20 @@ export class BluestacksActiveRunner {
       },
       after: async () => {
         if (!(await returnToFbLiteHome(ops, 700))) {
+          const afterXml = await ops.xml().catch(() => null);
+          const hasFeedChrome =
+            extractActionBars(afterXml).length > 0 ||
+            detectHomeTabBar(afterXml) !== null ||
+            findGroupSortButtonNode(afterXml) !== null ||
+            findJoinGroupButtonNode(afterXml) !== null;
           if (
-            await isDarkScreenOrReelMode(await ops.png().catch(() => Buffer.alloc(0))).catch(
+            !hasFeedChrome &&
+            (await isDarkScreenOrReelMode(await ops.png().catch(() => Buffer.alloc(0))).catch(
               () => false,
-            )
-          )
+            ))
+          ) {
             await ops.back(700);
+          }
         }
       },
     });
@@ -694,7 +754,11 @@ export class BluestacksActiveRunner {
       return true;
     };
     const safeBackInGroups = async () => {
-      const xml = await ops.xml().catch(() => null);
+      let xml = await ops.xml().catch(() => null);
+      if (xml === null) {
+        await ops.wait(400);
+        xml = await ops.xml().catch(() => null);
+      }
       if (detectHomeTabBar(xml) === null) await ops.back(900);
     };
     onStatus('正在打开 Groups 小组…');
@@ -884,7 +948,8 @@ export class BluestacksActiveRunner {
                   n.bounds.x1 <= 16 &&
                   n.bounds.x2 <= 96 &&
                   n.bounds.y1 >= 24 &&
-                  n.bounds.y2 <= 112,
+                  n.bounds.y1 <= 68 &&
+                  n.bounds.y2 <= 142,
               );
               if (leftDiscover && !DISCOVER_GROUPS_TAB_RE.test(afterTxt)) {
                 await safeBackInGroups();
@@ -918,7 +983,7 @@ export class BluestacksActiveRunner {
     for (let openedDetails = 0; Date.now() < deadline;) {
       ops.guard();
       onStatus(`正在浏览 Marketplace 商城 (${leftSec(deadline)}s)`);
-      await swipeVertical(ops, 1190, 1300, 420, 520, 450, 620, 1700, 2700);
+      await swipeVertical(ops, 1190, 1300, 420, 520, 680, 860, 1700, 2700);
       if (Date.now() >= deadline) break;
       if (openedDetails < 2 && Math.random() < 0.45) {
         await ops.tap(
@@ -1022,7 +1087,7 @@ export class BluestacksActiveRunner {
       if (actedThisScreen === 0) {
         emptyScrolls++;
         if (emptyScrolls >= 3 || Date.now() >= deadline) break;
-        await ops.swipe(450, 1240, 450, 520, 480, randInt(1200, 1800));
+        await ops.swipe(450, 1180, 450, 540, 720, randInt(1200, 1800));
         ({ xml, png } = await ops.capture());
       } else emptyScrolls = 0;
     }
@@ -1298,10 +1363,16 @@ export class BluestacksActiveRunner {
             );
           }
           await ops.tap(textMode.bounds.cx, textMode.bounds.cy, 1900);
-          const textXml = await ops.xml();
+          const { xml: textXml, png: textPng } = await ops.capture();
           const textInput = findTextInputNode(textXml);
-          await ops.paste(textInput?.bounds.cx ?? 450, textInput?.bounds.cy ?? 720, caption);
-          await ops.wait(900);
+          await pasteWithSignatureCheck(
+            ops,
+            textPng,
+            textInput?.bounds.cx ?? 450,
+            textInput?.bounds.cy ?? 720,
+            textInput?.bounds ?? null,
+            caption,
+          );
           const { xml: doneXml, png: donePng } = await ops.capture();
           const doneCands = filterClickableNodes(
             doneXml,
@@ -1430,8 +1501,23 @@ export class BluestacksActiveRunner {
         );
       if (caption) {
         onStatus('正在输入帖子文案…');
-        await ops.paste(inputNode.bounds.cx, inputNode.bounds.cy, caption);
-        await ops.wait(900);
+        const captionVerified = await pasteWithSignatureCheck(
+          ops,
+          compPng,
+          inputNode.bounds.cx,
+          inputNode.bounds.cy,
+          inputNode.bounds,
+          caption,
+        );
+        if (!captionVerified && !hasMedia) {
+          await ops.dismissDiscard().catch(() => null);
+          return {
+            published: 0,
+            skipped: true,
+            attempted: false,
+            note: '未能确认帖子文案已粘贴进输入框，已取消防发空帖',
+          };
+        }
       }
       if (pushedRemote.length > 0) {
         onStatus('正在选择相册媒体…');

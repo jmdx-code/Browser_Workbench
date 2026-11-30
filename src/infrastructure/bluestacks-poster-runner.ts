@@ -32,7 +32,6 @@ import {
   findTextInputNode,
   flattenLiteNodes,
   getRegionSignature,
-  isLikeButtonBlue,
   isSolidBlueButton,
   makeCanonicalRect,
   resolveSharePostUrl,
@@ -81,8 +80,9 @@ export class BluestacksGroupPosterRunner {
       { waitMs: 2600, inspectHealthy: true },
     );
     const joinBtn = findJoinGroupButtonNode(xml);
-    if (joinBtn && (await isLikeButtonBlue(png, joinBtn.bounds))) {
-      const joinLabel = await ops.ocr(png, joinBtn.bounds);
+    if (joinBtn && (await isSolidBlueButton(png, joinBtn.bounds))) {
+      const xmlJoinLabel = (joinBtn.text.trim() || joinBtn.contentDesc.trim()).replace(/\s+/g, '');
+      const joinLabel = xmlJoinLabel || (await ops.ocr(png, joinBtn.bounds));
       if (
         /加入|join|ပါဝင်|thamgia/i.test(joinLabel) &&
         !/邀请|邀請|invite|已加入|joined|已申请|已申請|pending|访问|訪問|visit|ဖိတ်/i.test(
@@ -92,7 +92,22 @@ export class BluestacksGroupPosterRunner {
         onStatus(`正在自动加入小组 · ${group.name}`);
         await ops.tap(joinBtn.bounds.cx, joinBtn.bounds.cy, 2600);
         ({ xml, png } = await ops.capture());
-        if (findTextInputNode(xml)) return (await ops.back(0), false);
+        const afterJoinTxt =
+          findTextInputNode(xml) === null
+            ? (await ops.ocr(png, makeCanonicalRect(0, 100, 900, 1480)).catch(() => '')).replace(
+                /\s+/g,
+                '',
+              )
+            : '';
+        if (
+          findTextInputNode(xml) !== null ||
+          /回答问题|回答以下问题|会员问题|加入问题|answerquestions|membershipquestions|groupquestions|小组规则|社團規則|grouprules/i.test(
+            afterJoinTxt,
+          )
+        ) {
+          await ops.dismissDiscard().catch(() => null);
+          return false;
+        }
       }
     }
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -105,7 +120,8 @@ export class BluestacksGroupPosterRunner {
             n.bounds.y1 >= 340 &&
             n.bounds.y2 <= 1280,
         ),
-        hit = await ops.findOcr(
+        hit = await matchNodeXmlOrOcr(
+          ops,
           png,
           composerBars,
           /写点什么|寫點什麼|分享新鲜事|分享新鮮事|发帖|發帖|说点什么|說點什麼|writesomething|createapublicpost|တစ်ခုခုရေး|bạnđangnghĩgì/i,
@@ -113,16 +129,16 @@ export class BluestacksGroupPosterRunner {
         fallbackBar = composerBars.find(
           (n) =>
             n.bounds.x1 >= 60 &&
-            n.bounds.x1 <= 150 &&
-            n.bounds.x2 >= 760 &&
-            n.bounds.x2 <= 850 &&
-            n.bounds.w >= 600 &&
-            n.bounds.h >= 45 &&
-            n.bounds.h <= 100 &&
-            n.bounds.y1 >= 720 &&
-            n.bounds.y2 <= 1120,
+            n.bounds.x1 <= 165 &&
+            n.bounds.x2 >= 740 &&
+            n.bounds.x2 <= 885 &&
+            n.bounds.w >= 560 &&
+            n.bounds.h >= 44 &&
+            n.bounds.h <= 110 &&
+            n.bounds.y1 >= 420 &&
+            n.bounds.y2 <= 1220,
         ),
-        targetBar = hit?.node ?? fallbackBar;
+        targetBar = hit ?? fallbackBar;
       if (targetBar) {
         await ops.tap(targetBar.bounds.cx, targetBar.bounds.cy, 1800);
         if (await ops.waitForComposerReady(8000)) return true;
@@ -335,7 +351,8 @@ export class BluestacksGroupPosterRunner {
       );
       let submitBtn: LiteXmlNode | null = null;
       for (const pb of postBtns) {
-        const pt = await ops.ocr(compPng, pb.bounds);
+        const xmlPt = (pb.text.trim() || pb.contentDesc.trim()).replace(/\s+/g, '');
+        const pt = xmlPt || (await ops.ocr(compPng, pb.bounds));
         if (
           /发布|發佈|post|တင်|đăng|โพสต์/i.test(pt) ||
           (((pb.bounds.y1 <= 155 && pb.bounds.x2 >= 800) ||
@@ -431,7 +448,7 @@ export class BluestacksGroupPosterRunner {
           Date.now() + 2500 < verifyDeadline
         ) {
           didScrollTimeline = true;
-          await ops.swipe(450, 980, 450, 440, 420, 1400);
+          await ops.swipe(450, 980, 450, 440, 580, 1400);
           continue;
         }
         if (

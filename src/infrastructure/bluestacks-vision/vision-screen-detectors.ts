@@ -3,6 +3,7 @@ import {
   CANONICAL_HEIGHT,
   CANONICAL_WIDTH,
   flattenLiteNodes,
+  isVideoWrapperContainer,
   makeCanonicalRect,
   type LiteXmlNode,
   type RectBounds,
@@ -195,21 +196,27 @@ function selectMainFeedScope(root: LiteXmlNode | null): {
   feedNodes: LiteXmlNode[];
   maxSafeY: number;
 } {
-  if (!root) return { feedNodes: [], maxSafeY: 1520 };
+  if (!root) return { feedNodes: [], maxSafeY: 1528 };
   const rawAll = flattenLiteNodes(root),
-    mainRecycler = rawAll
-      .filter(
-        (n) =>
-          n.className.includes('RecyclerView') &&
-          n.scrollable &&
-          n.bounds.w >= 840 &&
-          n.bounds.h >= 980 &&
-          n.bounds.y1 <= 260,
-      )
-      .at(-1),
+    candidates = rawAll.filter(
+      (n) =>
+        n.className.includes('RecyclerView') &&
+        n.scrollable &&
+        n.bounds.w >= 840 &&
+        n.bounds.h >= 980 &&
+        n.bounds.y1 <= 260 &&
+        !isVideoWrapperContainer(n),
+    ),
+    strictDescendants = new Set<LiteXmlNode>();
+  for (const cand of candidates) {
+    for (const ch of cand.children) {
+      for (const d of flattenLiteNodes(ch)) strictDescendants.add(d);
+    }
+  }
+  const mainRecycler = candidates.filter((c) => !strictDescendants.has(c)).at(-1),
     feedNodes = mainRecycler ? flattenLiteNodes(mainRecycler) : rawAll,
     feedNodeSet = new Set<LiteXmlNode>(feedNodes);
-  let maxSafeY = 1520;
+  let maxSafeY = 1528;
   for (const n of rawAll) {
     if (
       !feedNodeSet.has(n) &&
@@ -230,7 +237,7 @@ export function extractActionBars(root: LiteXmlNode | null): LitePostActionBar[]
     actionBars: LitePostActionBar[] = [],
     likeCandidates = all.filter(
       (n) =>
-        n.clickable &&
+        (n.clickable || n.longClickable) &&
         n.bounds.x1 <= 36 &&
         span(n.bounds.x2, 240, 340) &&
         span(n.bounds.h, 38, 92) &&
@@ -364,8 +371,13 @@ export function extractPostCards(root: LiteXmlNode | null): LitePostCard[] {
         tsNode = sortedSub.findLast((c) => c.bounds.y1 >= second.bounds.y1 + 18),
         tsY1 = tsNode ? tsNode.bounds.y1 - 4 : nameNode ? nameNode.bounds.y2 - 2 : b.y1 + 46,
         tsY2 = tsNode ? tsNode.bounds.y2 + 4 : tsY1 + 32,
-        tsX2 = tsNode ? Math.min(760, Math.max(220, tsNode.bounds.x2 + 28)) : 320,
-        timestampBounds = makeRect(80, tsY1, tsX2, Math.min(b.y2 + 6, tsY2));
+        tsX1 = tsNode
+          ? Math.max(avatarNode.bounds.x2 + 4, tsNode.bounds.x1 - 4)
+          : Math.max(88, avatarNode.bounds.x2 + 6),
+        tsX2 = tsNode
+          ? Math.min(760, Math.max(tsX1 + 120, tsNode.bounds.x2 + 28))
+          : Math.max(tsX1 + 160, 320),
+        timestampBounds = makeRect(tsX1, tsY1, tsX2, Math.min(b.y2 + 6, tsY2));
       if (!headers.some((h) => Math.abs(h.bounds.y1 - b.y1) < 25))
         headers.push({
           bounds: b,
@@ -410,7 +422,8 @@ const isRightCornerCloseBtn = (c: LiteXmlNode) =>
 export function hasPageTopBar(root: LiteXmlNode | null): boolean {
   if (!root) return false;
   const all = flattenLiteNodes(root),
-    barBtn = (n: LiteXmlNode) => n.clickable && n.bounds.y1 >= 28 && n.bounds.y2 <= 112;
+    barBtn = (n: LiteXmlNode) =>
+      n.clickable && n.bounds.y1 >= 24 && n.bounds.y1 <= 68 && n.bounds.y2 <= 142;
   return (
     all.some((n) => barBtn(n) && n.bounds.x1 <= 12 && n.bounds.x2 <= 96) &&
     all.some((n) => barBtn(n) && n.bounds.x1 >= 730 && n.bounds.x2 <= 900)
@@ -531,16 +544,29 @@ export function findGroupSortButtonNode(root: LiteXmlNode | null): LiteXmlNode |
     if (
       n.bounds.x1 <= 4 &&
       n.bounds.x2 >= 896 &&
-      span(n.bounds.h, 52, 92) &&
+      span(n.bounds.h, 52, 240) &&
       span(n.bounds.y1, 345, 1560) &&
       n.bounds.y2 <= 1560 &&
-      n.children.length === 2
+      n.children.length >= 2 &&
+      n.children.length <= 16 &&
+      !n.children.some((c) => c.className.includes('RecyclerView')) &&
+      !findCardAvatarNode(n)
     ) {
       const leftLabel = n.children.find(
-          (c) => !c.clickable && span(c.bounds.x1, 8, 44) && c.bounds.x2 <= 285,
-        ),
-        rightBtn = n.children.find(isRightCornerCloseBtn);
-      if (leftLabel && rightBtn) return rightBtn;
+        (c) =>
+          !c.clickable &&
+          span(c.bounds.x1, 8, 44) &&
+          c.bounds.x2 <= 460 &&
+          c.bounds.y1 <= n.bounds.y1 + 56,
+      );
+      if (!leftLabel) continue;
+      const rightBtn = n.children.find(
+        (c) =>
+          isRightCornerCloseBtn(c) &&
+          c.bounds.y1 <= n.bounds.y1 + 56 &&
+          Math.abs(c.bounds.cy - leftLabel.bounds.cy) <= 18,
+      );
+      if (rightBtn) return rightBtn;
     }
   }
   return null;

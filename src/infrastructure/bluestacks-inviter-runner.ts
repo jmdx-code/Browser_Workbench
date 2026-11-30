@@ -76,7 +76,8 @@ export class BluestacksGroupInviterRunner {
       let inviteCta: { node: (typeof headerBtns)[number]; text: string } | null = null;
       for (const hb of headerBtns) {
         if (!(await isSolidBlueButton(groupPng, hb.bounds))) continue;
-        const txt = await ops.ocr(groupPng, hb.bounds);
+        const xmlTxt = (hb.text.trim() || hb.contentDesc.trim()).replace(/\s+/g, '');
+        const txt = xmlTxt || (await ops.ocr(groupPng, hb.bounds));
         if (
           !ALREADY_INVITED_RE.test(txt) &&
           !NON_INVITE_CTA_RE.test(txt) &&
@@ -134,7 +135,8 @@ export class BluestacksGroupInviterRunner {
           if (groupInvited >= perGroupCap) break;
           ops.guard();
           if (!(await isSolidBlueButton(currentPng, btn.bounds))) continue;
-          const btnTxt = await ops.ocr(currentPng, btn.bounds);
+          const xmlBtnTxt = (btn.text.trim() || btn.contentDesc.trim()).replace(/\s+/g, '');
+          const btnTxt = xmlBtnTxt || (await ops.ocr(currentPng, btn.bounds));
           if (ALREADY_INVITED_RE.test(btnTxt) || !INVITE_BTN_RE.test(btnTxt)) continue;
           const nameRect = makeCanonicalRect(
               110,
@@ -185,7 +187,7 @@ export class BluestacksGroupInviterRunner {
         }
         if (groupInvited >= perGroupCap) break;
         emptyScrolls = invitedThisScroll === 0 ? emptyScrolls + 1 : 0;
-        await ops.swipe(450, 1320, 450, 460, 520, 1400);
+        await ops.swipe(450, 1220, 450, 540, 760, 1400);
       }
       await ops.back(900);
     }
