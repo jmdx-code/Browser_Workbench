@@ -36,8 +36,11 @@ import {
   IconPlus,
   IconSettings,
 } from './icons.js';
-import { ControlledNumberInput } from './modules/shared/controlled-number-input.js';
-import { Btn, DataTbl, errMsg, useDropdownDismiss } from './modules/shared/module-ui.js';
+import {
+  ControlledNumberInput,
+  type ControlledNumberInputHandle,
+} from './modules/shared/controlled-number-input.js';
+import { Btn, DataTbl, ErrText, errMsg, useDropdownDismiss } from './modules/shared/module-ui.js';
 import { PopoverMenu } from './popover-menu.js';
 import { toggleSet } from './selection.js';
 import {
@@ -103,6 +106,23 @@ export function AutoSchedulerPage(p: AutoSchedulerPageProps) {
   const [staggerSec, setStaggerSec] = useState(state?.settings.launchStaggerSeconds ?? 3);
   const [watchdogMin, setWatchdogMin] = useState(state?.settings.idleWatchdogMinutes ?? 5);
   const [preventSleep, setPreventSleep] = useState(state?.settings.preventSystemSleep ?? true);
+  const [guardSaveStatus, setGuardSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>(
+    'idle',
+  );
+  const [guardSaveError, setGuardSaveError] = useState('');
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const guardValuesRef = useRef({
+    launchStaggerSeconds: state?.settings.launchStaggerSeconds ?? 3,
+    idleWatchdogMinutes: state?.settings.idleWatchdogMinutes ?? 5,
+    preventSystemSleep: state?.settings.preventSystemSleep ?? true,
+  });
+  const guardDirtyRef = useRef(false);
+  const guardInFlightRef = useRef(0);
+  const guardSaveChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const guardMountedRef = useRef(true);
+  const staggerInputRef = useRef<ControlledNumberInputHandle>(null);
+  const watchdogInputRef = useRef<ControlledNumberInputHandle>(null);
   const [recentRunsOpen, setRecentRunsOpen] = useState(false);
   const [expandedRunIds, setExpandedRunIds] = useState<Set<string>>(new Set());
   const [runFilterById, setRunFilterById] = useState<Record<string, 'all' | 'issues'>>({});
@@ -110,18 +130,69 @@ export function AutoSchedulerPage(p: AutoSchedulerPageProps) {
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [launchingScheduleId, setLaunchingScheduleId] = useState<string | null>(null);
+  const commitGuardSettings = () => {
+    guardDirtyRef.current = false;
+    if (!stateRef.current) return Promise.resolve();
+    if (guardMountedRef.current) {
+      setGuardSaveStatus('saving');
+      setGuardSaveError('');
+    }
+    guardInFlightRef.current += 1;
+    const run = async () => {
+      try {
+        const curState = stateRef.current;
+        if (!curState) return;
+        const updated = await api.autoSchedulerAction('settings', {
+          ...curState.settings,
+          ...guardValuesRef.current,
+        });
+        onState(updated);
+        if (guardMountedRef.current && !guardDirtyRef.current) setGuardSaveStatus('saved');
+      } catch (err) {
+        const msg = errMsg(err, '保存守护设置失败');
+        if (guardMountedRef.current) {
+          setGuardSaveStatus('error');
+          setGuardSaveError(msg);
+        }
+        onMessage(msg);
+      } finally {
+        guardInFlightRef.current = Math.max(0, guardInFlightRef.current - 1);
+      }
+    };
+    const chained = guardSaveChainRef.current.then(run, run);
+    guardSaveChainRef.current = chained;
+    return chained;
+  };
+  const closeGuardPopover = () => {
+    void staggerInputRef.current?.flush();
+    void watchdogInputRef.current?.flush();
+    if (guardDirtyRef.current) void commitGuardSettings();
+    setGuardOpen(false);
+  };
   useEffect(() => {
-    if (!state || guardOpen) return;
+    guardMountedRef.current = true;
+    return () => {
+      guardMountedRef.current = false;
+      if (guardDirtyRef.current) void commitGuardSettings();
+    };
+  }, []);
+  useEffect(() => {
+    if (!state || guardOpen || guardDirtyRef.current || guardInFlightRef.current > 0) return;
     setStaggerSec(state.settings.launchStaggerSeconds);
     setWatchdogMin(state.settings.idleWatchdogMinutes);
     setPreventSleep(state.settings.preventSystemSleep);
+    guardValuesRef.current = {
+      launchStaggerSeconds: state.settings.launchStaggerSeconds,
+      idleWatchdogMinutes: state.settings.idleWatchdogMinutes,
+      preventSystemSleep: state.settings.preventSystemSleep,
+    };
   }, [
     guardOpen,
     state?.settings.launchStaggerSeconds,
     state?.settings.idleWatchdogMinutes,
     state?.settings.preventSystemSleep,
   ]);
-  useDropdownDismiss(guardOpen, guardRef, () => setGuardOpen(false));
+  useDropdownDismiss(guardOpen, guardRef, closeGuardPopover);
   const comboNameById = new Map(
     combinations
       .filter((c) => isUserSavedCombination(c) && c.saved)
@@ -252,7 +323,7 @@ export function AutoSchedulerPage(p: AutoSchedulerPageProps) {
               title="全局守护设置"
               aria-label="守护设置"
               disabled={!state}
-              onClick={() => setGuardOpen((v) => !v)}
+              onClick={() => (guardOpen ? closeGuardPopover() : setGuardOpen(true))}
             >
               <IconSettings size={14} />
             </Btn>
@@ -264,30 +335,52 @@ export function AutoSchedulerPage(p: AutoSchedulerPageProps) {
               >
                 <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] pb-2 text-[12.5px]">
                   <strong>全局守护设置</strong>
-                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-[var(--text-3)]">
-                    全排班共用
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                      guardSaveStatus === 'saving'
+                        ? 'bg-blue-50 text-blue-700'
+                        : guardSaveStatus === 'saved'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : guardSaveStatus === 'error'
+                            ? 'bg-rose-50 text-rose-700'
+                            : 'bg-slate-100 text-[var(--text-3)]'
+                    }`}
+                  >
+                    {guardSaveStatus === 'saving'
+                      ? '自动保存中…'
+                      : guardSaveStatus === 'saved'
+                        ? '已自动保存'
+                        : guardSaveStatus === 'error'
+                          ? '保存失败'
+                          : '全排班共用'}
                   </span>
                 </div>
-                {[
-                  {
-                    title: '错峰启动',
-                    aria: '错峰启动间隔秒',
-                    unit: '秒',
-                    val: staggerSec,
-                    min: 0,
-                    max: 30,
-                    set: setStaggerSec,
-                  },
-                  {
-                    title: '卡死超时',
-                    aria: '无进展看门狗分钟',
-                    unit: '分',
-                    val: watchdogMin,
-                    min: 2,
-                    max: 60,
-                    set: setWatchdogMin,
-                  },
-                ].map((f) => (
+                {(
+                  [
+                    {
+                      key: 'launchStaggerSeconds',
+                      ref: staggerInputRef,
+                      title: '错峰启动',
+                      aria: '错峰启动间隔秒',
+                      unit: '秒',
+                      val: staggerSec,
+                      min: 0,
+                      max: 30,
+                      set: setStaggerSec,
+                    },
+                    {
+                      key: 'idleWatchdogMinutes',
+                      ref: watchdogInputRef,
+                      title: '卡死超时',
+                      aria: '无进展看门狗分钟',
+                      unit: '分',
+                      val: watchdogMin,
+                      min: 2,
+                      max: 60,
+                      set: setWatchdogMin,
+                    },
+                  ] as const
+                ).map((f) => (
                   <label
                     key={f.aria}
                     className="flex items-center justify-between gap-2 text-[12.5px] text-[var(--text-2)]"
@@ -295,14 +388,26 @@ export function AutoSchedulerPage(p: AutoSchedulerPageProps) {
                     <span>{f.title}</span>
                     <div className="inline-flex items-center gap-[5px]">
                       <ControlledNumberInput
+                        ref={f.ref}
                         ariaLabel={f.aria}
                         className={`${UI_INPUT_SM} w-[54px] px-1.5 text-center`}
-                        debounceMs={0}
+                        debounceMs={350}
                         value={f.val}
                         defaultValue={f.val}
                         min={f.min}
                         max={f.max}
-                        onChange={f.set}
+                        onChange={(n) => {
+                          guardDirtyRef.current = true;
+                          guardValuesRef.current = { ...guardValuesRef.current, [f.key]: n };
+                          f.set(n);
+                          setGuardSaveStatus('saving');
+                          setGuardSaveError('');
+                        }}
+                        onCommit={(n) => {
+                          guardValuesRef.current = { ...guardValuesRef.current, [f.key]: n };
+                          f.set(n);
+                          return commitGuardSettings();
+                        }}
                       />
                       <span className="min-w-[14px] text-[11.5px] text-[var(--text-3)]">
                         {f.unit}
@@ -315,32 +420,19 @@ export function AutoSchedulerPage(p: AutoSchedulerPageProps) {
                   ariaLabel="排班期间防休眠"
                   label="排班期间防休眠"
                   checked={preventSleep}
-                  onCheckedChange={setPreventSleep}
+                  onCheckedChange={(checked) => {
+                    guardValuesRef.current = {
+                      ...guardValuesRef.current,
+                      preventSystemSleep: checked,
+                    };
+                    setPreventSleep(checked);
+                    void commitGuardSettings();
+                  }}
                 />
-                <div className="flex justify-end gap-1.5 border-t border-[var(--line)] pt-2">
-                  <Btn onClick={() => setGuardOpen(false)}>取消</Btn>
-                  <Btn
-                    v="primary"
-                    disabled={busyAction}
-                    onClick={async () => {
-                      if (
-                        state &&
-                        (await runAction(
-                          'settings',
-                          {
-                            ...state.settings,
-                            launchStaggerSeconds: staggerSec,
-                            idleWatchdogMinutes: watchdogMin,
-                            preventSystemSleep: preventSleep,
-                          },
-                          '已保存',
-                        ))
-                      )
-                        setGuardOpen(false);
-                    }}
-                  >
-                    保存
-                  </Btn>
+                <ErrText msg={guardSaveError || undefined} />
+                <div className="flex items-center justify-between gap-1.5 border-t border-[var(--line)] pt-2">
+                  <span className="text-[11px] text-[var(--text-3)]">修改后自动保存</span>
+                  <Btn onClick={closeGuardPopover}>关闭</Btn>
                 </div>
               </div>
             )}

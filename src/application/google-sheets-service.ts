@@ -11,6 +11,7 @@ import {
   type GoogleSheetKind,
   type GoogleSheetLink,
   type GoogleSheetsOverview,
+  type LibraryExportMode,
   type LibrarySyncSummary,
   type SheetGridSnapshot,
   type SheetImageHostStatus,
@@ -37,7 +38,7 @@ import { runRecordsPoll } from './google-sheets/gs-records-poller.js';
 import { resetStuckRowsForLink } from './google-sheets/gs-schedule-helpers.js';
 import { runSchedulePoll } from './google-sheets/gs-schedule-poller.js';
 import { ignoreError, sleepMs } from './module-worker-pool.js';
-import { Workboard } from './workboard.js';
+import { Workboard, createTestWorkboard } from './workboard.js';
 export type { GoogleSheetsServiceDeps };
 const DEFAULT_TAB_PATTERNS: Record<GoogleSheetKind, RegExp> = {
   group_library: /小组表|小組表|group/i,
@@ -50,10 +51,7 @@ export class GoogleSheetsService {
   private ticking = false;
   private readonly ctx: GoogleSheetsContext;
   private explicitWorkboard: Workboard | null = null;
-  private readonly fallbackWorkboard = new Workboard({
-    browserConcurrency: 100,
-    bluestacksConcurrency: 50,
-  });
+  private readonly fallbackWorkboard = createTestWorkboard();
   constructor(
     private readonly repo: CompatibleRepository<GoogleSheetsRepositoryPort>,
     private readonly deps: GoogleSheetsServiceDeps,
@@ -89,15 +87,17 @@ export class GoogleSheetsService {
         rc.bumperProfileGroupIds.length === 0,
       );
       const targetCap = isBsOnly ? bsCap : browserCap;
-      if (rc?.bumperSettings.maxConcurrentProfiles !== targetCap) {
+      if (targetCap === null) continue;
+      if (
+        rc?.bumperSettings.maxConcurrentProfiles !== targetCap ||
+        rc?.pageBumperSettings?.maxConcurrentProfiles !== targetCap
+      ) {
         await ignoreError(
           this.repo.updateLink({
             id: link.id,
             recordsConfig: {
-              bumperSettings: BumperSettings.parse({
-                ...(rc?.bumperSettings ?? {}),
-                maxConcurrentProfiles: targetCap,
-              }),
+              bumperSettings: { maxConcurrentProfiles: targetCap },
+              pageBumperSettings: { maxConcurrentProfiles: targetCap },
             },
           }),
         );
@@ -378,8 +378,8 @@ export class GoogleSheetsService {
   ): Promise<SheetGridSnapshot> => runReadGrid(this.ctx, linkId, options);
   importLibraryFromSheet = (linkId: string, rawMode: unknown): Promise<LibrarySyncSummary> =>
     runImportLibraryFromSheet(this.ctx, linkId, rawMode);
-  syncLibraryToSheet = (linkId: string): Promise<LibrarySyncSummary> =>
-    runSyncLibraryToSheet(this.ctx, linkId);
+  syncLibraryToSheet = (linkId: string, mode?: LibraryExportMode): Promise<LibrarySyncSummary> =>
+    runSyncLibraryToSheet(this.ctx, linkId, mode);
   async tickAll(): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;

@@ -2,6 +2,10 @@ import type { CompatibleRepository } from '../domain/persistence.js';
 import { ProductError, failError } from '../domain/workspace.js';
 import {
   BluestacksInstanceIdsInput,
+  BluestacksInviterSettings,
+  BluestacksInviterSettingsPatch,
+  BluestacksPosterSettings,
+  BluestacksPosterSettingsPatch,
   BluestacksRiskLimitSettings,
   type BluestacksBumperMode,
   type BluestacksInstance,
@@ -91,6 +95,16 @@ export class BluestacksService {
     extra?: BluestacksExtraRunners,
   ) {
     this.ctx = createBluestacksServiceContext(repo, devices, runner, registry, extra);
+    const initialWorkboard = this.ctx.workboard;
+    void Promise.resolve(repo.savedSettings())
+      .then((s) => {
+        if (this.ctx.workboard === initialWorkboard && s?.bumperSettings?.maxConcurrentProfiles) {
+          initialWorkboard.bluestacksPermits.setLimit(
+            Math.max(1, Math.min(50, Math.round(s.bumperSettings.maxConcurrentProfiles))),
+          );
+        }
+      })
+      .catch(() => {});
     if (!registry) return;
     for (const [id, label, mode] of [
       ['bluestacks-group-bumper', '蓝蝶小组顶贴', 'group'],
@@ -155,7 +169,23 @@ export class BluestacksService {
     isBsProfileRunning(this.ctx, instanceId, mode);
   hasActiveExecution = (mode?: BluestacksBumperMode) => hasBsActiveExecution(this.ctx, mode);
   state = (forceDiscover = false): Promise<BluestacksState> =>
-    buildServiceState(this.ctx, forceDiscover);
+    Promise.all([buildServiceState(this.ctx, forceDiscover), this.ctx.repo.savedSettings()]).then(
+      ([base, saved]: [
+        BluestacksState,
+        ReturnType<BluestacksServiceRepository['savedSettings']>,
+      ]) =>
+        base.inviterSettings && base.posterSettings
+          ? base
+          : {
+              ...base,
+              inviterSettings:
+                base.inviterSettings ??
+                saved.inviterSettings ??
+                BluestacksInviterSettings.parse({}),
+              posterSettings:
+                base.posterSettings ?? saved.posterSettings ?? BluestacksPosterSettings.parse({}),
+            },
+    );
   private async runAndState(fn: () => unknown, forceDiscover = false): Promise<BluestacksState> {
     await fn();
     return this.state(forceDiscover);
@@ -165,6 +195,26 @@ export class BluestacksService {
     if (!this.ctx.repo.saveRiskLimitSettings)
       throw new ProductError('BLUESTACKS_RISK_UNSUPPORTED', '当前存储层暂不支持保存风控限额', 400);
     return this.runAndState(() => this.ctx.repo.saveRiskLimitSettings?.(parsed));
+  }
+  saveInviterSettings(input: unknown): Promise<BluestacksState> {
+    const parsed = BluestacksInviterSettingsPatch.parse(input);
+    if (!this.ctx.repo.saveInviterSettings)
+      throw new ProductError(
+        'BLUESTACKS_INVITER_SETTINGS_UNSUPPORTED',
+        '当前存储层暂不支持保存蓝蝶邀请设置',
+        400,
+      );
+    return this.runAndState(() => this.ctx.repo.saveInviterSettings?.(parsed));
+  }
+  savePosterSettings(input: unknown): Promise<BluestacksState> {
+    const parsed = BluestacksPosterSettingsPatch.parse(input);
+    if (!this.ctx.repo.savePosterSettings)
+      throw new ProductError(
+        'BLUESTACKS_POSTER_SETTINGS_UNSUPPORTED',
+        '当前存储层暂不支持保存蓝蝶发帖设置',
+        400,
+      );
+    return this.runAndState(() => this.ctx.repo.savePosterSettings?.(parsed));
   }
   updatePaths = (input: unknown) =>
     this.runAndState(async () => {
@@ -260,11 +310,47 @@ export class BluestacksService {
   loginInstance = (input: unknown) => this.runAndState(() => loginInstanceOp(this.ctx, input));
   startBatchLogin = (input: unknown) => this.runAndState(() => startBatchLogin(this.ctx, input));
   stopBatchLogin = () => this.runAndState(() => stopBatchLogin(this.ctx));
+  listLoginAccountsEditable = async () =>
+    this.ctx.repo.listLoginAccountsEditable
+      ? await Promise.resolve(this.ctx.repo.listLoginAccountsEditable())
+      : [];
+  saveLoginAccounts = async (input: unknown) => {
+    const items = this.ctx.repo.upsertLoginAccounts
+      ? await Promise.resolve(this.ctx.repo.upsertLoginAccounts(input))
+      : [];
+    return { items, state: await this.state(false) };
+  };
+  deleteLoginAccounts = async (input: unknown) => {
+    if (this.ctx.repo.deleteLoginAccounts) {
+      await Promise.resolve(this.ctx.repo.deleteLoginAccounts(input));
+    }
+    return this.state(false);
+  };
   startHealthCheck = (input: unknown) => this.runAndState(() => startHealthCheck(this.ctx, input));
   stopHealthCheck = () => this.runAndState(() => stopHealthCheck(this.ctx));
   startActive = (input: unknown) => this.runAndState(() => startActive(this.ctx, input));
-  startPoster = (input: unknown) => this.runAndState(() => startPoster(this.ctx, input));
-  startInviter = (input: unknown) => this.runAndState(() => startInviter(this.ctx, input));
+  private async mergeSavedModuleDefaults(
+    kind: 'inviter' | 'poster',
+    input: unknown,
+  ): Promise<unknown> {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+    const saved = await this.ctx.repo.savedSettings();
+    const defaults = kind === 'inviter' ? saved.inviterSettings : saved.posterSettings;
+    if (!defaults) return input;
+    const out: Record<string, unknown> = { ...defaults };
+    for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+      if (v !== undefined) out[k] = v;
+    }
+    return out;
+  }
+  startPoster = (input: unknown) =>
+    this.runAndState(async () =>
+      startPoster(this.ctx, await this.mergeSavedModuleDefaults('poster', input)),
+    );
+  startInviter = (input: unknown) =>
+    this.runAndState(async () =>
+      startInviter(this.ctx, await this.mergeSavedModuleDefaults('inviter', input)),
+    );
   stopExtra = (kind?: ExtraExecutionKind, ids?: readonly string[]) =>
     this.runAndState(() => stopExtraWorkers(this.ctx, kind, ids));
   stopBatchOp = (ids?: readonly string[]) => this.runAndState(() => stopInstanceOps(this.ctx, ids));

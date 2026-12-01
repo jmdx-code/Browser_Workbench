@@ -36,6 +36,7 @@ import {
   isProfileRunning,
   prepareIdlePortraitInstances,
   recordBsFailure,
+  releaseBluestacksInstances,
   runWithBsSoldier,
   saveLastStatusSafe,
   setBsStat,
@@ -228,6 +229,12 @@ function setExtraStatusText(
   else if (kind === 'poster') ctx.posterStatusText = text;
   else ctx.inviterStatusText = text;
 }
+const extraModuleId = (kind: 'active' | 'poster' | 'inviter'): string =>
+  kind === 'active'
+    ? 'bluestacks-active'
+    : kind === 'poster'
+      ? 'bluestacks-group-poster'
+      : 'bluestacks-group-inviter';
 async function runExtraConcurrentBatch(
   ctx: BluestacksServiceContext,
   kind: 'active' | 'poster' | 'inviter',
@@ -236,39 +243,62 @@ async function runExtraConcurrentBatch(
   workFn: (instanceId: string, signal: AbortSignal, ctrl: AbortController) => Promise<string>,
   closeWindowOnFinish?: boolean,
 ): Promise<void> {
-  const cap = Math.max(1, ctx.workboard.bluestacksPermits.max);
-  const { instances } = await getDiscoverySnapshot(ctx, false);
-  const instMap = new Map(instances.map((i) => [i.id, i]));
-  const orderedIds = await sortTargetsOnlineFirst(instanceIds, (id) =>
-    Boolean(instMap.get(id)?.online),
-  );
-  const queue: string[] = [];
+  const moduleId = extraModuleId(kind);
+  const endText =
+    kind === 'active'
+      ? '蓝蝶活跃账号运行结束'
+      : kind === 'poster'
+        ? '蓝蝶小组发帖运行结束'
+        : '蓝蝶小组邀请人运行结束';
   const controllers = new Map<string, AbortController>();
+  const queue: string[] = [];
   const markConflictSkip = (id: string) =>
     setBsStat(statsMap, id, { running: false, status: '跳过：窗口正忙于其他任务' });
-  for (const id of orderedIds) {
-    if (isInstanceConflictingWorker(ctx, id)) {
-      markConflictSkip(id);
-      continue;
+  try {
+    const { instances } = await getDiscoverySnapshot(ctx, false);
+    const instMap = new Map(instances.map((i) => [i.id, i]));
+    const orderedIds = await sortTargetsOnlineFirst(instanceIds, (id) =>
+      Boolean(instMap.get(id)?.online),
+    );
+    for (const id of orderedIds) {
+      if (isInstanceConflictingWorker(ctx, id)) {
+        markConflictSkip(id);
+        releaseBluestacksInstances(ctx, moduleId, [id]);
+        continue;
+      }
+      const ctrl = new AbortController();
+      controllers.set(id, ctrl);
+      queue.push(id);
+      ctx.queuedExtraTasks.set(id, { kind, controller: ctrl, statsMap });
+      statsMap.set(id, {
+        running: true,
+        status: '排队等待并发槽位…',
+        session: 0,
+        today: statsMap.get(id)?.today ?? 0,
+      });
     }
-    const ctrl = new AbortController();
-    controllers.set(id, ctrl);
-    queue.push(id);
-    ctx.queuedExtraTasks.set(id, { kind, controller: ctrl, statsMap });
-    statsMap.set(id, {
-      running: true,
-      status: '排队等待并发槽位…',
-      session: 0,
-      today: statsMap.get(id)?.today ?? 0,
-    });
+  } catch (err) {
+    for (const id of queue) {
+      const queuedEntry = ctx.queuedExtraTasks.get(id);
+      const ctrl = controllers.get(id);
+      if (queuedEntry?.controller === ctrl) ctx.queuedExtraTasks.delete(id);
+    }
+    releaseBluestacksInstances(ctx, moduleId, instanceIds);
+    throw err;
   }
-  const launchOne = async (id: string) => {
-    const ctrl = controllers.get(id);
-    if (!ctrl || ctrl.signal.aborted)
-      return void statsMap.set(id, { running: false, status: '已停止', session: 0, today: 0 });
+  if (!queue.length) {
+    if (!hasExtraExecution(ctx, kind)) setExtraStatusText(ctx, kind, endText);
+    return;
+  }
+  const launchOne = async (id: string, ctrl: AbortController) => {
+    if (ctrl.signal.aborted) {
+      statsMap.set(id, { running: false, status: '已停止', session: 0, today: 0 });
+      releaseBluestacksInstances(ctx, moduleId, [id]);
+      return;
+    }
     let finalSummary: string | null = null;
     try {
-      await runWithBsSoldier(ctx, id, `bluestacks-${kind}`, ctrl, () =>
+      await runWithBsSoldier(ctx, id, moduleId, ctrl, () =>
         withBsCarrierPermit(ctx, id, ctrl.signal, async () => {
           await ensureInstanceOnlineForManualAction(ctx, id, ctrl.signal, (msg) => {
             setBsStat(statsMap, id, { running: true, status: msg });
@@ -306,56 +336,109 @@ async function runExtraConcurrentBatch(
         riskReason ?? (stopped ? '上次已停止' : `上次异常 · ${rawMsg.slice(0, 80)}`),
       );
     } finally {
-      if (ctx.extraWorkers.get(id)?.controller === ctrl) ctx.extraWorkers.delete(id);
-      if (closeWindowOnFinish) {
-        const closed = await closeInstanceIfIdleAfterFinish(ctx, id, true, (closeErr) =>
-          devDiag.emit('WARN', 'TASK_RUNNER', 'BLUESTACKS_FINISH_CLOSE_FAILED', {
-            reason: errMsg(closeErr),
-            data: { instanceId: id, kind },
-          }),
-        );
-        invalidateDiscoveryCache(ctx);
-        if (finalSummary !== null) {
-          const doneStatus = closed ? `${finalSummary} · 已关闭窗口` : finalSummary;
-          setBsStat(statsMap, id, { running: false, status: doneStatus });
-          await saveLastStatusSafe(ctx, id, doneStatus);
+      try {
+        if (ctx.extraWorkers.get(id)?.controller === ctrl) ctx.extraWorkers.delete(id);
+        if (closeWindowOnFinish) {
+          const closed = await closeInstanceIfIdleAfterFinish(ctx, id, true, (closeErr) =>
+            devDiag.emit('WARN', 'TASK_RUNNER', 'BLUESTACKS_FINISH_CLOSE_FAILED', {
+              reason: errMsg(closeErr),
+              data: { instanceId: id, kind },
+            }),
+          );
+          invalidateDiscoveryCache(ctx);
+          if (finalSummary !== null) {
+            const doneStatus = closed ? `${finalSummary} · 已关闭窗口` : finalSummary;
+            setBsStat(statsMap, id, { running: false, status: doneStatus });
+            await saveLastStatusSafe(ctx, id, doneStatus);
+          }
         }
+      } finally {
+        releaseBluestacksInstances(ctx, moduleId, [id]);
       }
     }
   };
-  const pump = async () => {
-    while (queue.length) {
-      const nextId = queue.shift();
-      if (!nextId) break;
-      const queuedEntry = ctx.queuedExtraTasks.get(nextId);
-      const ctrl = controllers.get(nextId);
-      if (queuedEntry?.controller === ctrl) ctx.queuedExtraTasks.delete(nextId);
-      if (!ctrl || ctrl.signal.aborted) {
-        setBsStat(statsMap, nextId, { running: false, status: '已停止' });
-        continue;
-      }
-      if (isInstanceConflictingWorker(ctx, nextId)) {
-        markConflictSkip(nextId);
-        continue;
-      }
-      const entry = { kind, controller: ctrl, promise: Promise.resolve() };
-      ctx.extraWorkers.set(nextId, entry);
-      const p = launchOne(nextId);
-      entry.promise = p;
-      await p;
-    }
-  };
-  const endText =
-    kind === 'active'
-      ? '蓝蝶活跃账号运行结束'
-      : kind === 'poster'
-        ? '蓝蝶小组发帖运行结束'
-        : '蓝蝶小组邀请人运行结束';
-  void Promise.allSettled(
-    Array.from({ length: Math.min(cap, Math.max(1, queue.length)) }, pump),
-  ).then(() => {
+  const pool = ctx.workboard.createPool(queue, (id) => id);
+  const getDynamicCap = () => Math.max(1, ctx.workboard.bluestacksPermits.max);
+  let activeWorkers = 0;
+  let finalized = false;
+  let unsub = () => {};
+  const finalizeBatch = () => {
+    if (finalized) return;
+    finalized = true;
+    unsub();
     if (!hasExtraExecution(ctx, kind)) setExtraStatusText(ctx, kind, endText);
-  });
+  };
+  const drainAbortedQueued = () => {
+    for (;;) {
+      const abortedId = pool.claimNext((id) => Boolean(controllers.get(id)?.signal.aborted));
+      if (!abortedId) break;
+      const queuedEntry = ctx.queuedExtraTasks.get(abortedId);
+      const ctrl = controllers.get(abortedId);
+      if (queuedEntry?.controller === ctrl) ctx.queuedExtraTasks.delete(abortedId);
+      setBsStat(statsMap, abortedId, { running: false, status: '已停止' });
+      releaseBluestacksInstances(ctx, moduleId, [abortedId]);
+      pool.markDone();
+    }
+  };
+  const runWorkerLoop = async () => {
+    try {
+      for (;;) {
+        drainAbortedQueued();
+        if (activeWorkers > getDynamicCap()) return;
+        const nextId = pool.claimNext();
+        if (!nextId) return;
+        const queuedEntry = ctx.queuedExtraTasks.get(nextId);
+        const ctrl = controllers.get(nextId);
+        if (queuedEntry?.controller === ctrl) ctx.queuedExtraTasks.delete(nextId);
+        if (!ctrl || ctrl.signal.aborted) {
+          setBsStat(statsMap, nextId, { running: false, status: '已停止' });
+          releaseBluestacksInstances(ctx, moduleId, [nextId]);
+          pool.markDone();
+          continue;
+        }
+        if (isInstanceConflictingWorker(ctx, nextId)) {
+          markConflictSkip(nextId);
+          releaseBluestacksInstances(ctx, moduleId, [nextId]);
+          pool.markDone();
+          continue;
+        }
+        const entry = { kind, controller: ctrl, promise: Promise.resolve() };
+        ctx.extraWorkers.set(nextId, entry);
+        const p = launchOne(nextId, ctrl);
+        entry.promise = p;
+        await p;
+        pool.markDone();
+      }
+    } finally {
+      activeWorkers = Math.max(0, activeWorkers - 1);
+    }
+  };
+  const pumpPoolWorkers = () => {
+    if (finalized) return;
+    drainAbortedQueued();
+    while (activeWorkers < getDynamicCap() && pool.remainingCount() > 0) {
+      activeWorkers += 1;
+      void runWorkerLoop()
+        .then(() => {
+          pumpPoolWorkers();
+        })
+        .catch(() => {
+          while (pool.remainingCount() > 0) {
+            const remId = pool.claimNext();
+            if (!remId) break;
+            const queuedEntry = ctx.queuedExtraTasks.get(remId);
+            const ctrl = controllers.get(remId);
+            if (queuedEntry?.controller === ctrl) ctx.queuedExtraTasks.delete(remId);
+            releaseBluestacksInstances(ctx, moduleId, [remId]);
+            pool.markDone();
+          }
+          if (activeWorkers === 0) finalizeBatch();
+        });
+    }
+    if (activeWorkers === 0 && pool.remainingCount() === 0) finalizeBatch();
+  };
+  unsub = ctx.workboard.onLimitChange(() => pumpPoolWorkers());
+  pumpPoolWorkers();
 }
 const describeBsActiveStep = (s: BluestacksActiveStepParam): string =>
   s.type === 'feed'
@@ -556,49 +639,57 @@ export async function startActive(ctx: BluestacksServiceContext, input: unknown)
   const activePlan = await resolveActivePlan(ctx, parsed);
   const { instances } = await getDiscoverySnapshot(ctx, true);
   let ready = parsed.instanceIds;
-  for (const kind of activeStepRiskChecks(activePlan.baseSteps))
+  const checks = activeStepRiskChecks(activePlan.baseSteps);
+  for (let i = 0; i < checks.length; i += 1)
     if (ready.length)
       ready = await prepareIdlePortraitInstances(
         ctx,
         ready,
         instances,
-        kind,
+        checks[i],
         ctx.activeProfileStats,
+        undefined,
+        i === checks.length - 1 ? 'bluestacks-active' : undefined,
       );
-  ctx.activeStatusText = `正在运行 ${ready.length} 个蓝蝶活跃任务…`;
-  await runExtraConcurrentBatch(
-    ctx,
-    'active',
-    ready,
-    ctx.activeProfileStats,
-    async (id, signal, ctrl) => {
-      const steps = materializeActiveSteps(activePlan);
-      const outcome = await activeRunner.run(
-        id,
-        steps,
-        signal,
-        createBsActiveCallbacks(ctx, id, steps, ctrl, {
-          combinationId: parsed.combinationId ?? null,
-          closeOnFinish: parsed.closeWindowOnFinish,
-          onStatusUpdate: (text) => {
-            const n = activeRunnerCount(ctx, 'active');
-            ctx.activeStatusText = n > 1 ? `正在并发运行 ${n} 台蓝蝶活跃任务…` : text;
-          },
-        }),
-      );
-      const parts = [
-        `完成 ${outcome.completedSteps} 步`,
-        ...(outcome.likes > 0 ? [`点赞 ${outcome.likes}`] : []),
-        ...(outcome.acceptedFriends > 0 ? [`加好友 ${outcome.acceptedFriends}`] : []),
-        ...(outcome.published > 0 ? [`发布 ${outcome.published}`] : []),
-        ...((outcome.storyShares ?? 0) > 0 ? [`分享快拍 ${outcome.storyShares}`] : []),
-        ...((outcome.groupJoins ?? 0) > 0 ? [`加入小组 ${outcome.groupJoins}`] : []),
-        ...(outcome.skippedSteps > 0 ? [`跳过 ${outcome.skippedSteps} 步`] : []),
-      ];
-      return `活跃完成 · ${parts.join(' · ')}`;
-    },
-    parsed.closeWindowOnFinish,
-  );
+  try {
+    ctx.activeStatusText = `正在运行 ${ready.length} 个蓝蝶活跃任务…`;
+    await runExtraConcurrentBatch(
+      ctx,
+      'active',
+      ready,
+      ctx.activeProfileStats,
+      async (id, signal, ctrl) => {
+        const steps = materializeActiveSteps(activePlan);
+        const outcome = await activeRunner.run(
+          id,
+          steps,
+          signal,
+          createBsActiveCallbacks(ctx, id, steps, ctrl, {
+            combinationId: parsed.combinationId ?? null,
+            closeOnFinish: parsed.closeWindowOnFinish,
+            onStatusUpdate: (text) => {
+              const n = activeRunnerCount(ctx, 'active');
+              ctx.activeStatusText = n > 1 ? `正在并发运行 ${n} 台蓝蝶活跃任务…` : text;
+            },
+          }),
+        );
+        const parts = [
+          `完成 ${outcome.completedSteps} 步`,
+          ...(outcome.likes > 0 ? [`点赞 ${outcome.likes}`] : []),
+          ...(outcome.acceptedFriends > 0 ? [`加好友 ${outcome.acceptedFriends}`] : []),
+          ...(outcome.published > 0 ? [`发布 ${outcome.published}`] : []),
+          ...((outcome.storyShares ?? 0) > 0 ? [`分享快拍 ${outcome.storyShares}`] : []),
+          ...((outcome.groupJoins ?? 0) > 0 ? [`加入小组 ${outcome.groupJoins}`] : []),
+          ...(outcome.skippedSteps > 0 ? [`跳过 ${outcome.skippedSteps} 步`] : []),
+        ];
+        return `活跃完成 · ${parts.join(' · ')}`;
+      },
+      parsed.closeWindowOnFinish,
+    );
+  } catch (err) {
+    releaseBluestacksInstances(ctx, 'bluestacks-active', ready);
+    throw err;
+  }
 }
 export async function startPoster(ctx: BluestacksServiceContext, input: unknown): Promise<void> {
   const parsed = StartBluestacksPosterInput.parse(input);
@@ -632,64 +723,73 @@ export async function startPoster(ctx: BluestacksServiceContext, input: unknown)
     instances,
     'post',
     ctx.posterProfileStats,
+    undefined,
+    'bluestacks-group-poster',
   );
-  const activeGroupIds = new Set<string>();
-  const claimedPairKeys = new Set<string>();
-  const claimNextGroupJob = () => {
-    for (let i = 0; i < pendingJobs.length; i++) {
-      const c = pendingJobs[i];
-      if (!c) continue;
-      const key = `${c.group.id}::${c.material.id}`;
-      if (activeGroupIds.has(c.group.id) || claimedPairKeys.has(key)) continue;
-      pendingJobs.splice(i, 1);
-      activeGroupIds.add(c.group.id);
-      claimedPairKeys.add(key);
-      return c;
-    }
-    return null;
-  };
-  const filteredUniqueGroups = [...new Map(pendingJobs.map((j) => [j.group.id, j.group])).values()];
-  ctx.posterStatusText = `正在运行 ${ready.length} 个蓝蝶发帖任务…`;
-  await runExtraConcurrentBatch(
-    ctx,
-    'poster',
-    ready,
-    ctx.posterProfileStats,
-    async (id, signal, ctrl) => {
-      const outcome = await posterRunner.run(
-        id,
-        preparedMaterials,
-        filteredUniqueGroups,
-        {
-          maxGroupsPerInstance: parsed.maxGroupsPerInstance,
-          postToTimeline: parsed.postToTimeline,
-          claimNextGroupJob,
-          releaseGroupJob: (gid) => activeGroupIds.delete(gid),
-          hasGroupPostedMaterial: ctx.extra?.hasGroupPostedMaterial,
-        },
-        signal,
-        {
-          status: (text) => {
-            setBsStat(ctx.posterProfileStats, id, { running: true, status: text });
-            const n = activeRunnerCount(ctx, 'poster');
-            ctx.posterStatusText =
-              n > 1 ? `正在并发运行 ${n} 台蓝蝶发帖（剩余 ${pendingJobs.length} 条）…` : text;
+  try {
+    const activeGroupIds = new Set<string>();
+    const claimedPairKeys = new Set<string>();
+    const claimNextGroupJob = () => {
+      for (let i = 0; i < pendingJobs.length; i++) {
+        const c = pendingJobs[i];
+        if (!c) continue;
+        const key = `${c.group.id}::${c.material.id}`;
+        if (activeGroupIds.has(c.group.id) || claimedPairKeys.has(key)) continue;
+        pendingJobs.splice(i, 1);
+        activeGroupIds.add(c.group.id);
+        claimedPairKeys.add(key);
+        return c;
+      }
+      return null;
+    };
+    const filteredUniqueGroups = [
+      ...new Map(pendingJobs.map((j) => [j.group.id, j.group])).values(),
+    ];
+    ctx.posterStatusText = `正在运行 ${ready.length} 个蓝蝶发帖任务…`;
+    await runExtraConcurrentBatch(
+      ctx,
+      'poster',
+      ready,
+      ctx.posterProfileStats,
+      async (id, signal, ctrl) => {
+        const outcome = await posterRunner.run(
+          id,
+          preparedMaterials,
+          filteredUniqueGroups,
+          {
+            maxGroupsPerInstance: parsed.maxGroupsPerInstance,
+            postToTimeline: parsed.postToTimeline,
+            claimNextGroupJob,
+            releaseGroupJob: (gid) => activeGroupIds.delete(gid),
+            hasGroupPostedMaterial: ctx.extra?.hasGroupPostedMaterial,
           },
-          posted: () => {
-            bumpBsStat(ctx.posterProfileStats, id, 1);
-            triggerRiskQuotaAbort(ctx, id, 'post', ctrl);
+          signal,
+          {
+            status: (text) => {
+              setBsStat(ctx.posterProfileStats, id, { running: true, status: text });
+              const n = activeRunnerCount(ctx, 'poster');
+              ctx.posterStatusText =
+                n > 1 ? `正在并发运行 ${n} 台蓝蝶发帖（剩余 ${pendingJobs.length} 条）…` : text;
+            },
+            posted: () => {
+              bumpBsStat(ctx.posterProfileStats, id, 1);
+              triggerRiskQuotaAbort(ctx, id, 'post', ctrl);
+            },
+            onTargetFailed: (info) => recordBsPosterTargetFailure(ctx, id, info),
           },
-          onTargetFailed: (info) => recordBsPosterTargetFailure(ctx, id, info),
-        },
-      );
-      const firstNote =
-        outcome.posted === 0 && outcome.skipped > 0 && outcome.notes[0]
-          ? `（${outcome.notes[0]}）`
-          : '';
-      return `发帖完成 · 成功 ${outcome.posted} 条${outcome.skipped > 0 ? `，跳过 ${outcome.skipped}` : ''}${firstNote}`;
-    },
-    parsed.closeWindowOnFinish,
-  );
+        );
+        const firstNote =
+          outcome.posted === 0 && outcome.skipped > 0 && outcome.notes[0]
+            ? `（${outcome.notes[0]}）`
+            : '';
+        return `发帖完成 · 成功 ${outcome.posted} 条${outcome.skipped > 0 ? `，跳过 ${outcome.skipped}` : ''}${firstNote}`;
+      },
+      parsed.closeWindowOnFinish,
+    );
+  } catch (err) {
+    releaseBluestacksInstances(ctx, 'bluestacks-group-poster', ready);
+    throw err;
+  }
 }
 export async function startInviter(ctx: BluestacksServiceContext, input: unknown): Promise<void> {
   const parsed = StartBluestacksInviterInput.parse(input);
@@ -709,36 +809,43 @@ export async function startInviter(ctx: BluestacksServiceContext, input: unknown
     instances,
     'invite',
     ctx.inviterProfileStats,
+    undefined,
+    'bluestacks-group-inviter',
   );
-  const staggered = buildStaggeredBumperQueues(ready, selectedGroups);
-  ctx.inviterStatusText = `正在运行 ${ready.length} 个蓝蝶小组邀请任务…`;
-  await runExtraConcurrentBatch(
-    ctx,
-    'inviter',
-    ready,
-    ctx.inviterProfileStats,
-    async (id, signal, ctrl) => {
-      const outcome = await inviterRunner.run(
-        id,
-        staggered.get(id) ?? selectedGroups,
-        parsed.invitesPerGroup,
-        signal,
-        {
-          status: (text) => {
-            setBsStat(ctx.inviterProfileStats, id, { running: true, status: text });
-            ctx.inviterStatusText = text;
+  try {
+    const staggered = buildStaggeredBumperQueues(ready, selectedGroups);
+    ctx.inviterStatusText = `正在运行 ${ready.length} 个蓝蝶小组邀请任务…`;
+    await runExtraConcurrentBatch(
+      ctx,
+      'inviter',
+      ready,
+      ctx.inviterProfileStats,
+      async (id, signal, ctrl) => {
+        const outcome = await inviterRunner.run(
+          id,
+          staggered.get(id) ?? selectedGroups,
+          parsed.invitesPerGroup,
+          signal,
+          {
+            status: (text) => {
+              setBsStat(ctx.inviterProfileStats, id, { running: true, status: text });
+              ctx.inviterStatusText = text;
+            },
+            invited: (delta) => {
+              bumpBsStat(ctx.inviterProfileStats, id, delta);
+              triggerRiskQuotaAbort(ctx, id, 'invite', ctrl);
+            },
           },
-          invited: (delta) => {
-            bumpBsStat(ctx.inviterProfileStats, id, delta);
-            triggerRiskQuotaAbort(ctx, id, 'invite', ctrl);
-          },
-        },
-        { getInvitedFriendIds: (gid) => ctx.repo.invitedFriendIdsForGroup?.(gid) ?? [] },
-      );
-      return `邀请完成 · 已邀请 ${outcome.invited} 人${outcome.skippedGroups > 0 ? `，跳过 ${outcome.skippedGroups} 群` : ''}`;
-    },
-    parsed.closeWindowOnFinish,
-  );
+          { getInvitedFriendIds: (gid) => ctx.repo.invitedFriendIdsForGroup?.(gid) ?? [] },
+        );
+        return `邀请完成 · 已邀请 ${outcome.invited} 人${outcome.skippedGroups > 0 ? `，跳过 ${outcome.skippedGroups} 群` : ''}`;
+      },
+      parsed.closeWindowOnFinish,
+    );
+  } catch (err) {
+    releaseBluestacksInstances(ctx, 'bluestacks-group-inviter', ready);
+    throw err;
+  }
 }
 export async function stopAllForInstances(
   ctx: BluestacksServiceContext,

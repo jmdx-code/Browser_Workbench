@@ -197,10 +197,10 @@ async function withStore(run: (store: WorkspaceStore) => Promise<void> | void) {
   }
 }
 
-test('group inviter repository persists groups, default 30 invitesPerGroup, and enforces global per-group friend deduplication', async () => {
+test('group inviter repository persists groups, default 50 invitesPerGroup, and enforces global per-group friend deduplication', async () => {
   await withStore(async (store) => {
     const repo = store.groupInviter;
-    assert.equal((await repo.getSettings()).invitesPerGroup, 30);
+    assert.equal((await repo.getSettings()).invitesPerGroup, 50);
 
     await repo.saveSettings({ invitesPerGroup: 45 });
     assert.equal((await repo.getSettings()).invitesPerGroup, 45);

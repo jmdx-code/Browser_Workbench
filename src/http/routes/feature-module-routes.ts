@@ -37,6 +37,7 @@ import {
   InspectProfiles,
   inspectionResponse,
 } from '../../shared/profile-inspection.js';
+import { LibraryExportMode } from '../../shared/google-sheets.js';
 import type { ProfileLifecyclePort } from '../../shared/profile-lifecycle.js';
 import { TargetListCommand, TargetListKind } from '../../shared/target-list.js';
 import { needSvc, type RouteBase } from './task-routes.js';
@@ -60,6 +61,10 @@ const LinkIdInput = strictObj({ id: sReq(120) });
 const ImportLibraryInput = strictObj({
   id: sReq(120),
   mode: z.enum(['incremental', 'overwrite']).default('incremental'),
+});
+const ExportLibraryInput = strictObj({
+  id: sReq(120),
+  mode: LibraryExportMode.optional().default('overwrite'),
 });
 const ThumbnailInput = strictObj({
   id: trimReq(120),
@@ -138,6 +143,8 @@ export async function handleFeatureModuleRoutes(ctx: FeatureModuleRouteContext):
     const action = route.slice('/api/workspace/bluestacks/'.length);
     if (req.method === 'GET' && action === 'state')
       return ok(await bluestacks.state(queryUrl().searchParams.get('refresh') === '1'));
+    if (req.method === 'GET' && action === 'login-accounts')
+      return ok({ items: await bluestacks.listLoginAccountsEditable() });
     if (req.method === 'GET' && action === 'evidence') return ok(await bluestacks.listEvidence());
     if (req.method === 'GET' && action.startsWith('evidence/')) {
       const fileName = decodeURIComponent(action.slice('evidence/'.length));
@@ -165,6 +172,8 @@ export async function handleFeatureModuleRoutes(ctx: FeatureModuleRouteContext):
         settings: 'saveBumperSettings',
         'page-settings': 'savePageBumperSettings',
         'risk-limits': 'saveRiskLimitSettings',
+        'inviter-settings': 'saveInviterSettings',
+        'poster-settings': 'savePosterSettings',
         'folders/create': 'createFolder',
         'folders/rename': 'renameFolder',
         'folders/delete': 'deleteFolder',
@@ -180,6 +189,8 @@ export async function handleFeatureModuleRoutes(ctx: FeatureModuleRouteContext):
         'instances/install-apk': 'installApk',
         'instances/switch-identity': 'switchIdentity',
         'instances/login': 'loginInstance',
+        'login-accounts/save': 'saveLoginAccounts',
+        'login-accounts/delete': 'deleteLoginAccounts',
         'batch-login/start': 'startBatchLogin',
         'health-check/start': 'startHealthCheck',
         'bumper/start': 'startBumper',
@@ -223,7 +234,6 @@ export async function handleFeatureModuleRoutes(ctx: FeatureModuleRouteContext):
           keyof Pick<
             typeof gs,
             | 'deleteLink'
-            | 'syncLibraryToSheet'
             | 'triggerSchedulePoll'
             | 'triggerRecordsPoll'
             | 'refreshRecordMetrics'
@@ -242,12 +252,15 @@ export async function handleFeatureModuleRoutes(ctx: FeatureModuleRouteContext):
       }),
       ...mapById({
         '/links/delete': 'deleteLink',
-        '/links/sync-library': 'syncLibraryToSheet',
         '/links/poll-schedule': 'triggerSchedulePoll',
         '/links/poll-records': 'triggerRecordsPoll',
         '/links/refresh-metrics': 'refreshRecordMetrics',
         '/links/reset-stuck': 'resetStuckRows',
       }),
+      '/links/sync-library': () => {
+        const p = ExportLibraryInput.parse(input);
+        return gs.syncLibraryToSheet(p.id, p.mode);
+      },
       '/auth/credentials': () =>
         gs.importCredentials(obj({ rawJson: sReq(200_000, 10) }).parse(input).rawJson),
       '/auth/start': () => gs.startAuth(),

@@ -29,8 +29,6 @@ const ICON_MAP: Record<FeatureNavItem['icon'], LucideIcon> = {
   'bluestacks-page-bumper': Award,
   'group-inviter': UserPlus,
   'bluestacks-group-inviter': UserPlus,
-  'sheets-groups': Table2,
-  'sheets-pages': Table2,
   'sheets-schedule': Table2,
   'sheets-records': Table2,
 };

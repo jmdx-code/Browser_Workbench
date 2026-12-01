@@ -37,8 +37,8 @@ export function ensureGroupInviterSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_group_inviter_logs_account ON group_inviter_logs(account_id); CREATE INDEX IF NOT EXISTS idx_group_inviter_logs_invited_at ON group_inviter_logs(invited_at DESC);
     CREATE INDEX IF NOT EXISTS idx_group_inviter_logs_operation ON group_inviter_logs(operation_id); CREATE INDEX IF NOT EXISTS idx_group_inviter_logs_conf_invited_at ON group_inviter_logs(confirmation, invited_at DESC, id ASC);
     CREATE INDEX IF NOT EXISTS idx_group_inviter_logs_conf_profile ON group_inviter_logs(confirmation, profile_id);
-    CREATE TABLE IF NOT EXISTS group_inviter_settings(id INTEGER PRIMARY KEY CHECK(id=1), invites_per_group INTEGER NOT NULL DEFAULT 30 CHECK(invites_per_group BETWEEN 1 AND 200), max_concurrent_profiles INTEGER NOT NULL DEFAULT 4 CHECK(max_concurrent_profiles BETWEEN 1 AND 50), play_sound_on_complete INTEGER NOT NULL DEFAULT 1, close_browser_on_finish INTEGER NOT NULL DEFAULT 0);
-    INSERT OR IGNORE INTO group_inviter_settings(id, invites_per_group, max_concurrent_profiles, play_sound_on_complete) VALUES(1, 30, 4, 1);
+    CREATE TABLE IF NOT EXISTS group_inviter_settings(id INTEGER PRIMARY KEY CHECK(id=1), invites_per_group INTEGER NOT NULL DEFAULT 50 CHECK(invites_per_group BETWEEN 1 AND 200), max_concurrent_profiles INTEGER NOT NULL DEFAULT 4 CHECK(max_concurrent_profiles BETWEEN 1 AND 50), play_sound_on_complete INTEGER NOT NULL DEFAULT 1, close_browser_on_finish INTEGER NOT NULL DEFAULT 0);
+    INSERT OR IGNORE INTO group_inviter_settings(id, invites_per_group, max_concurrent_profiles, play_sound_on_complete) VALUES(1, 50, 4, 1);
   `);
   Q.ensureColumns(db, 'group_inviter_settings', [
     ['close_browser_on_finish', 'INTEGER NOT NULL DEFAULT 0'],
@@ -85,10 +85,10 @@ export class SqliteGroupInviterRepository {
     const sql =
       'SELECT invites_per_group, max_concurrent_profiles, play_sound_on_complete, close_browser_on_finish FROM group_inviter_settings WHERE id=1';
     const row = Q.getRow(this.db, sql),
-      inv = Number(row?.invites_per_group ?? 30),
+      inv = Number(row?.invites_per_group ?? 50),
       conc = Number(row?.max_concurrent_profiles ?? 4);
     return {
-      invitesPerGroup: Number.isInteger(inv) && inv >= 1 && inv <= 200 ? inv : 30,
+      invitesPerGroup: Number.isInteger(inv) && inv >= 1 && inv <= 200 ? inv : 50,
       maxConcurrentProfiles: Number.isInteger(conc) && conc >= 1 && conc <= 50 ? conc : 4,
       playSoundOnComplete: Number(row?.play_sound_on_complete ?? 1) === 1,
       closeBrowserOnFinish: Number(row?.close_browser_on_finish ?? 0) === 1,

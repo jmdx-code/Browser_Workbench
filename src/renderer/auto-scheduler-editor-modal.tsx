@@ -112,17 +112,21 @@ export function AutoSchedulerEditorModal(p: AutoSchedulerEditorModalProps) {
     () => mergeInviterAndSharedGroups(p.inviterGroups, p.sharedGroups),
     [p.inviterGroups, p.sharedGroups],
   );
-  const makeStep = useMemo(
-    () =>
-      createStepFactory({
-        defaultComboId,
-        sharedGroups: p.sharedGroups,
-        inviterGroups: inviterGroupTargetItems,
-        sharedPages: p.sharedPages,
-        posterMaterials: p.posterMaterials,
-      }),
-    [defaultComboId, p.sharedGroups, inviterGroupTargetItems, p.sharedPages, p.posterMaterials],
-  );
+  const makeStep = useMemo(() => {
+    const baseMakeStep = createStepFactory({
+      defaultComboId,
+      sharedGroups: p.sharedGroups,
+      inviterGroups: inviterGroupTargetItems,
+      sharedPages: p.sharedPages,
+      posterMaterials: p.posterMaterials,
+    });
+    return (type: AnyStep['type']): AnyStep => {
+      const step = baseMakeStep(type);
+      return step.type === 'group-inviter' || step.type === 'bluestacks-group-inviter'
+        ? { ...step, invitesPerGroup: 50 }
+        : step;
+    };
+  }, [defaultComboId, p.sharedGroups, inviterGroupTargetItems, p.sharedPages, p.posterMaterials]);
   const [carrier, setCarrier] = useState<AutoScheduleCarrier>(
     initial?.carrier ?? seed?.carrier ?? 'browser',
   );

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,10 +12,15 @@ import {
   SqliteBluestacksRepository,
   deterministicBluestacksId,
 } from '../src/infrastructure/bluestacks-store.js';
-import { parseBluestacksConfContent } from '../src/infrastructure/bluestacks-device-manager.js';
+import {
+  BluestacksDeviceManager,
+  parseBluestacksConfContent,
+} from '../src/infrastructure/bluestacks-device-manager.js';
+import { resolveRuntimeConfig } from '../src/infrastructure/bluestacks-device/device-runtime-and-adb.js';
 import { BluestacksGroupBumperRunner } from '../src/infrastructure/bluestacks-bumper-runner.js';
 import { persistenceRoutes } from '../src/infrastructure/persistence-routes.js';
 import type { CompatibleRepository } from '../src/domain/persistence.js';
+import { BluestacksEvidenceRecorder } from '../src/infrastructure/bluestacks-device/bs-evidence-recorder.js';
 import {
   classifyAbnormalScreenText,
   compareAvatarToRegion,
@@ -30,6 +36,7 @@ import {
   isBottomSheetOpen,
   isDarkScreenOrReelMode,
   isLikeButtonBlue,
+  isPostLoginOnboardingScreenText,
   isReactionButtonActive,
   isSolidBlueButton,
   makeCanonicalRect,
@@ -48,9 +55,12 @@ import { SaveAutoScheduleInput } from '../src/shared/auto-scheduler.js';
 import {
   isValidTotpSecret,
   maskLoginAccountLabel,
+  normalizeLocalPathInput,
   normalizeTotpSecret,
   parseBatchLoginText,
+  parseGridPasteText,
 } from '../src/shared/bluestacks.js';
+import type { OcrRecognizer } from '../src/infrastructure/bluestacks-vision.js';
 import { PostRecordsSheetConfig } from '../src/shared/google-sheets.js';
 import {
   BluestacksService,
@@ -2965,4 +2975,1581 @@ test('BluestacksService manual tasks auto-launch closed portrait instances while
     await new Promise((r) => setTimeout(r, 15));
   }
   assert.deepEqual(events, [`launch:${portraitId}`, `bumper:group:${portraitId}`]);
+});
+
+test('normalizeLocalPathInput strips Windows quotes, savedSettings cleans legacy paths, and resolveRuntimeConfig validates real .apk files', async () => {
+  const quoted =
+    '"D:\\软件\\手机版fb\\com.facebook.lite_524.0.0.7.106-516002017_minAPI26(x86_64)(nodpi)_apkmirror.com (1).apk"';
+  assert.equal(
+    normalizeLocalPathInput(`  \uFEFF'${quoted}'  `),
+    'D:\\软件\\手机版fb\\com.facebook.lite_524.0.0.7.106-516002017_minAPI26(x86_64)(nodpi)_apkmirror.com (1).apk',
+  );
+  assert.equal(normalizeLocalPathInput('   ""  '), null);
+
+  const dir = await mkdtemp(path.join(tmpdir(), 'wb-bs-apk-path-'));
+  const db = new DatabaseSync(':memory:');
+  try {
+    const validApk = path.join(dir, 'com.facebook.lite_524.apk');
+    const txtFile = path.join(dir, 'not-an-apk.txt');
+    await writeFile(validApk, Buffer.from('PK\x03\x04dummy-apk'));
+    await writeFile(txtFile, 'hello');
+
+    const repo = new SqliteBluestacksRepository(db);
+    // Simulate legacy DB row written with surrounding quotes
+    db.prepare('UPDATE bluestacks_settings SET apk_path=? WHERE id=1').run(`"${validApk}"`);
+    assert.equal(repo.savedSettings().apkPath, validApk);
+
+    const noopOcr: OcrRecognizer = {
+      recognizeBounds: async () => '',
+      close: async () => {},
+    };
+    const fakeCtx = {
+      repo,
+      ocr: noopOcr,
+      registryDetectPromise: Promise.resolve({ installDir: null, confPath: null }),
+      litePackageCache: new Map(),
+      wmSizeCache: new Map(),
+      onlineInstanceKeys: new Set<string>(),
+      launchSpawnTail: Promise.resolve(),
+      lastPlayerSpawnAt: 0,
+      adbStartServerPromise: null,
+      lastAdbStartServerAt: 0,
+      serialRecoveryPromises: new Map(),
+      consecutiveAdbTimeoutsBySerial: new Map(),
+      lastIdentityVerifiedAt: new Map(),
+    };
+
+    const okCfg = await resolveRuntimeConfig(fakeCtx);
+    assert.equal(okCfg.effectiveApkPath, validApk);
+    assert.equal(okCfg.config.apkReady, true);
+    assert.equal(okCfg.config.apkPathInvalid, false);
+
+    // Non-existent path -> apkPathInvalid: true, apkReady: false
+    repo.savePaths({ apkPath: `"${path.join(dir, 'missing.apk')}"` });
+    const missCfg = await resolveRuntimeConfig(fakeCtx);
+    assert.equal(missCfg.effectiveApkPath, null);
+    assert.equal(missCfg.config.apkReady, false);
+    assert.equal(missCfg.config.apkPathInvalid, true);
+
+    // Directory / non-.apk file -> apkPathInvalid: true
+    repo.savePaths({ apkPath: dir });
+    const dirCfg = await resolveRuntimeConfig(fakeCtx);
+    assert.equal(dirCfg.config.apkReady, false);
+    assert.equal(dirCfg.config.apkPathInvalid, true);
+
+    repo.savePaths({ apkPath: txtFile });
+    const txtCfg = await resolveRuntimeConfig(fakeCtx);
+    assert.equal(txtCfg.config.apkReady, false);
+    assert.equal(txtCfg.config.apkPathInvalid, true);
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('SqliteBluestacksRepository encrypts bluestacks_login_accounts with DPAPI/custom protector and keeps summaries redacted', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const pfx = 'enc:custom:v1:';
+    const protector = {
+      isAvailable: () => true,
+      encryptBatch: (vals: readonly string[]) =>
+        vals.map((v) => (v ? `${pfx}${Buffer.from(v, 'utf8').toString('base64')}` : '')),
+      decryptBatch: (vals: readonly string[]) =>
+        vals.map((v) =>
+          v.startsWith(pfx) ? Buffer.from(v.slice(pfx.length), 'base64').toString('utf8') : v,
+        ),
+    };
+    const repo = new SqliteBluestacksRepository(db, protector);
+    const [inst] = repo.upsertDiscoveredInstances([
+      {
+        instanceKey: 'Pie64_10',
+        displayName: 'BlueStacks App Player 10',
+        adbPort: 5655,
+        fbWidth: 720,
+        fbHeight: 1280,
+        online: false,
+        fbLiteInstalled: false,
+      },
+    ]);
+    assert.ok(inst);
+
+    const saved = repo.upsertLoginAccounts({
+      items: [
+        {
+          instanceId: inst.id,
+          account: 'tester@example.com',
+          password: 'SecretPassword!99',
+          totpSecret: 'jbsw y3dp ehpk 3pxp',
+        },
+      ],
+    });
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0]?.account, 'tester@example.com');
+    assert.equal(saved[0]?.password, 'SecretPassword!99');
+    assert.equal(saved[0]?.totpSecret, 'JBSWY3DPEHPK3PXP');
+
+    const rawRow = db
+      .prepare(
+        'SELECT account, password_enc, totp_secret_enc FROM bluestacks_login_accounts WHERE instance_id=?',
+      )
+      .get(inst.id) as { account: string; password_enc: string; totp_secret_enc: string };
+    assert.ok(rawRow.password_enc.startsWith(pfx));
+    assert.ok(rawRow.totp_secret_enc.startsWith(pfx));
+    assert.equal(rawRow.password_enc.includes('SecretPassword'), false);
+    assert.equal(rawRow.totp_secret_enc.includes('JBSWY3DP'), false);
+
+    const summaries = repo.listLoginAccountSummaries();
+    assert.equal(summaries[inst.id]?.hasAccount, true);
+    assert.equal(summaries[inst.id]?.maskedAccount, 'te***r@example.com');
+    assert.equal(summaries[inst.id]?.hasPassword, true);
+    assert.equal(summaries[inst.id]?.hasTotp, true);
+    assert.equal(JSON.stringify(summaries).includes('tester@example.com'), false);
+    assert.equal(JSON.stringify(summaries).includes('SecretPassword'), false);
+
+    repo.saveLoginAttemptResult({
+      instanceId: inst.id,
+      status: 'failed',
+      error: '账号或密码有误',
+    });
+    assert.equal(repo.listLoginAccountSummaries()[inst.id]?.lastLoginStatus, 'failed');
+
+    // Switching account resets failed marker cleanly
+    repo.upsertLoginAccounts({
+      items: [{ instanceId: inst.id, account: 'other@example.com', password: 'NewPass!123' }],
+    });
+    assert.equal(repo.listLoginAccountSummaries()[inst.id]?.lastLoginStatus, 'idle');
+
+    assert.equal(repo.deleteLoginAccounts({ instanceIds: [inst.id] }), 1);
+    assert.equal(Object.keys(repo.listLoginAccountSummaries()).length, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test('BluestacksService batch-login enforces APK preflight, closes failed/timeout/stopped/pre-online windows cleanly, and leaks zero loggingInIds', async () => {
+  const { ProductError } = await import('../src/domain/workspace.js');
+  const idMissingApk = deterministicBluestacksId('Pie64_bl_apk_fail');
+  const idLaunchTimeout = deterministicBluestacksId('Pie64_bl_timeout');
+  const idPreOnlineFail = deterministicBluestacksId('Pie64_bl_online_fail');
+  const idPreOnlineSkip = deterministicBluestacksId('Pie64_bl_online_skip');
+  const idVerifyKeep = deterministicBluestacksId('Pie64_bl_verify_keep');
+  const idReloginSwap = deterministicBluestacksId('Pie64_bl_swap');
+
+  const liveInstances: BluestacksInstance[] = [
+    {
+      id: idMissingApk,
+      instanceKey: 'Pie64_bl_apk_fail',
+      displayName: 'BlueStacks App Player 10',
+      alias: null,
+      folderId: null,
+      sortOrder: 0,
+      adbPort: 5655,
+      serial: '127.0.0.1:5655',
+      fbWidth: 720,
+      fbHeight: 1280,
+      online: false,
+      fbLiteInstalled: false,
+      accountState: 'missing-app',
+      accountId: '',
+      accountName: '',
+      numericAccountId: '',
+      avatarUrl: null,
+      lastStatus: null,
+      updatedAt: 1,
+    },
+    {
+      id: idLaunchTimeout,
+      instanceKey: 'Pie64_bl_timeout',
+      displayName: 'BlueStacks App Player 11',
+      alias: null,
+      folderId: null,
+      sortOrder: 1,
+      adbPort: 5665,
+      serial: '127.0.0.1:5665',
+      fbWidth: 720,
+      fbHeight: 1280,
+      online: false,
+      fbLiteInstalled: true,
+      accountState: 'logged-out',
+      accountId: '',
+      accountName: '',
+      numericAccountId: '',
+      avatarUrl: null,
+      lastStatus: null,
+      updatedAt: 1,
+    },
+    {
+      id: idPreOnlineFail,
+      instanceKey: 'Pie64_bl_online_fail',
+      displayName: 'BlueStacks App Player 12',
+      alias: null,
+      folderId: null,
+      sortOrder: 2,
+      adbPort: 5675,
+      serial: '127.0.0.1:5675',
+      fbWidth: 720,
+      fbHeight: 1280,
+      online: true,
+      fbLiteInstalled: true,
+      accountState: 'logged-out',
+      accountId: '',
+      accountName: '',
+      numericAccountId: '',
+      avatarUrl: null,
+      lastStatus: null,
+      updatedAt: 1,
+    },
+    {
+      id: idPreOnlineSkip,
+      instanceKey: 'Pie64_bl_online_skip',
+      displayName: 'BlueStacks App Player 13',
+      alias: null,
+      folderId: null,
+      sortOrder: 3,
+      adbPort: 5685,
+      serial: '127.0.0.1:5685',
+      fbWidth: 720,
+      fbHeight: 1280,
+      online: true,
+      fbLiteInstalled: true,
+      accountState: 'logged-in',
+      accountId: '615000111',
+      accountName: 'Skip User',
+      numericAccountId: '615000111',
+      avatarUrl: null,
+      lastStatus: null,
+      updatedAt: 1,
+    },
+    {
+      id: idVerifyKeep,
+      instanceKey: 'Pie64_bl_verify_keep',
+      displayName: 'BlueStacks App Player 14',
+      alias: null,
+      folderId: null,
+      sortOrder: 4,
+      adbPort: 5695,
+      serial: '127.0.0.1:5695',
+      fbWidth: 720,
+      fbHeight: 1280,
+      online: false,
+      fbLiteInstalled: true,
+      accountState: 'logged-out',
+      accountId: '',
+      accountName: '',
+      numericAccountId: '',
+      avatarUrl: null,
+      lastStatus: null,
+      updatedAt: 1,
+    },
+    {
+      id: idReloginSwap,
+      instanceKey: 'Pie64_bl_swap',
+      displayName: 'BlueStacks App Player 15',
+      alias: null,
+      folderId: null,
+      sortOrder: 5,
+      adbPort: 5705,
+      serial: '127.0.0.1:5705',
+      fbWidth: 720,
+      fbHeight: 1280,
+      online: true,
+      fbLiteInstalled: true,
+      accountState: 'logged-in',
+      accountId: '615000222',
+      accountName: 'Old User',
+      numericAccountId: '615000222',
+      avatarUrl: null,
+      lastStatus: null,
+      updatedAt: 1,
+    },
+  ];
+
+  const db = new DatabaseSync(':memory:');
+  const repo = new SqliteBluestacksRepository(db, {
+    isAvailable: () => false,
+    encryptBatch: (v) => [...v],
+    decryptBatch: (v) => [...v],
+  });
+  for (const inst of liveInstances) {
+    db.prepare(
+      'INSERT INTO bluestacks_instances(id,instance_key,display_name,sort_order,adb_port,fb_width,fb_height,fb_lite_installed,account_state,account_id,account_name,numeric_account_id,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    ).run(
+      inst.id,
+      inst.instanceKey,
+      inst.displayName,
+      inst.sortOrder,
+      inst.adbPort,
+      inst.fbWidth,
+      inst.fbHeight,
+      inst.fbLiteInstalled === true ? 1 : inst.fbLiteInstalled === false ? 0 : null,
+      inst.accountState,
+      inst.accountId,
+      inst.accountName,
+      inst.numericAccountId ?? '',
+      inst.updatedAt,
+    );
+  }
+  // Seed prior logged-in account for idReloginSwap so swapping to new_swap@example.com triggers clear-and-relogin!
+  repo.saveLoginAttemptResult({
+    instanceId: idReloginSwap,
+    status: 'succeeded',
+    loggedInAccount: 'old_swap@example.com',
+  });
+
+  let mockConfig: BluestacksRuntimeConfig = {
+    installDir: 'C:\\Program Files\\BlueStacks_nxt',
+    confPath: 'D:\\BlueStacks_nxt\\bluestacks.conf',
+    detectedInstallDir: null,
+    detectedConfPath: null,
+    adbReady: true,
+    playerReady: true,
+    apkPath: '"D:\\invalid.apk"',
+    detectedApkPath: null,
+    effectiveApkPath: null,
+    apkReady: false,
+    apkPathInvalid: true,
+  };
+
+  const spawned: string[] = [];
+  const closed: string[] = [];
+  const policies: Record<string, string | undefined> = {};
+  const devices: BluestacksDeviceController = {
+    getOnlineKeys: () => new Set(liveInstances.filter((x) => x.online).map((x) => x.instanceKey)),
+    discoverInstances: async () => ({
+      config: mockConfig,
+      instances: liveInstances.map((x) => ({ ...x })),
+    }),
+    launchInstance: async (id, _sig, options) => {
+      options?.onSpawned?.();
+      spawned.push(id);
+      if (id === idLaunchTimeout) {
+        throw new ProductError('BLUESTACKS_LAUNCH_TIMEOUT', '启动等待超时（120s）', 504);
+      }
+      const item = liveInstances.find((x) => x.id === id)!;
+      item.online = true;
+      return { ...item };
+    },
+    closeInstance: async (id) => {
+      closed.push(id);
+      const item = liveInstances.find((x) => x.id === id);
+      if (item) item.online = false;
+    },
+    inspectAccount: async (id) => ({ ...liveInstances.find((x) => x.id === id)! }),
+    probeFbLiteInstalled: async (serial) =>
+      liveInstances.find((x) => x.serial === serial)?.fbLiteInstalled ?? false,
+    installFbLiteApk: async (id) => {
+      if (id === idMissingApk) {
+        throw new ProductError('BLUESTACKS_APK_NOT_FOUND', '安装包读取失败', 400);
+      }
+      const item = liveInstances.find((x) => x.id === id)!;
+      item.fbLiteInstalled = true;
+      return { ...item };
+    },
+    loginAccountDetailed: async (id, creds) => {
+      policies[id] = creds.ifAlreadyLoggedIn;
+      const item = liveInstances.find((x) => x.id === id)!;
+      if (id === idPreOnlineFail) {
+        throw new ProductError(
+          'BLUESTACKS_LOGIN_WRONG_CREDENTIALS',
+          '账号或密码有误，登录失败',
+          400,
+        );
+      }
+      if (id === idVerifyKeep) {
+        item.accountState = 'verification';
+        throw new ProductError('BLUESTACKS_ACCOUNT_CHECKPOINT', '账号触发 Checkpoint 验证', 409);
+      }
+      item.accountState = 'logged-in';
+      item.accountName = 'Swapped User';
+      return { instance: { ...item }, skippedAlreadyLoggedIn: false };
+    },
+  };
+
+  const service = new BluestacksService(repo as unknown as BluestacksServiceRepository, devices, {
+    run: async () => {},
+  });
+
+  // 1. Pre-flight intercepts invalid APK before launching ANY window!
+  await assert.rejects(
+    () =>
+      service.startBatchLogin({
+        items: [{ instanceId: idMissingApk, account: 'a@b.com', password: 'Pass123' }],
+        maxConcurrency: 2,
+        autoLaunch: true,
+        autoInstallApk: true,
+        ifAlreadyLoggedIn: 'skip',
+        saveLoginInfo: true,
+        closeOnFinish: true,
+      }),
+    /未找到有效的 FB Lite APK 安装包/,
+  );
+  assert.equal(spawned.length, 0);
+
+  // 2. Fix config to valid APK, run full edge-case matrix!
+  mockConfig = {
+    ...mockConfig,
+    apkPath: 'D:\\valid.apk',
+    effectiveApkPath: 'D:\\valid.apk',
+    apkReady: true,
+    apkPathInvalid: false,
+  };
+  await service.startBatchLogin({
+    items: [
+      { instanceId: idMissingApk, account: 'apk@b.com', password: 'Pass123' },
+      { instanceId: idLaunchTimeout, account: 'to@b.com', password: 'Pass123' },
+      { instanceId: idPreOnlineFail, account: 'fail@b.com', password: 'Pass123' },
+      { instanceId: idPreOnlineSkip, account: 'skip@b.com', password: 'Pass123' },
+      { instanceId: idVerifyKeep, account: 'ver@b.com', password: 'Pass123' },
+      { instanceId: idReloginSwap, account: 'new_swap@example.com', password: 'Pass123' },
+    ],
+    maxConcurrency: 3,
+    autoLaunch: true,
+    autoInstallApk: true,
+    ifAlreadyLoggedIn: 'skip',
+    saveLoginInfo: true,
+    closeOnFinish: true,
+    keepOpenOnVerification: true,
+  });
+
+  for (let i = 0; i < 250; i++) {
+    const st = await service.state(false);
+    if (st.batchLogin && !st.batchLogin.running) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  const finalState = await service.state(false);
+  assert.equal(finalState.batchLogin?.running, false);
+  assert.equal(finalState.loggingInIds?.length ?? 0, 0);
+  assert.equal(finalState.launchingIds.length, 0);
+  assert.equal(finalState.closingIds.length, 0);
+  assert.equal(service.hasActiveExecution(), false);
+
+  // Timeout retried once (closed before retry AND closed on final failure = 2 closes, 2 spawns!)
+  assert.equal(spawned.filter((x) => x === idLaunchTimeout).length, 2);
+  assert.equal(closed.filter((x) => x === idLaunchTimeout).length, 2);
+
+  // Install-APK failure & pre-online login failure BOTH auto-closed!
+  assert.ok(closed.includes(idMissingApk));
+  assert.ok(closed.includes(idPreOnlineFail));
+
+  // Pre-online skipped window MUST remain open!
+  assert.ok(!closed.includes(idPreOnlineSkip));
+
+  // keepOpenOnVerification=true keeps idVerifyKeep open!
+  assert.ok(!closed.includes(idVerifyKeep));
+
+  // Swapping account auto-upgraded policy to clear-and-relogin!
+  assert.equal(policies[idReloginSwap], 'clear-and-relogin');
+  assert.ok(closed.includes(idReloginSwap));
+
+  // Skipped pre-online instance MUST NOT overwrite lastLoggedInAccount with its display name ("Skip User")
+  const skipSaved = repo.listLoginAccountsEditable().find((r) => r.instanceId === idPreOnlineSkip);
+  assert.equal(skipSaved?.lastLoggedInAccount, '');
+  await service.startBatchLogin({
+    items: [{ instanceId: idPreOnlineSkip, account: 'skip@b.com', password: 'Pass123' }],
+    maxConcurrency: 1,
+    autoLaunch: true,
+    autoInstallApk: false,
+    ifAlreadyLoggedIn: 'skip',
+    saveLoginInfo: true,
+    closeOnFinish: true,
+  });
+  for (let i = 0; i < 60; i++) {
+    const st = await service.state(false);
+    if (st.batchLogin && !st.batchLogin.running) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal((await service.state(false)).batchLogin?.items[0]?.status, 'skipped');
+
+  // 3. Mid-run stopBatchLogin aborts active launcher, closes launched window, marks queued stopped, leaks zero IDs
+  const slowDevices: BluestacksDeviceController = {
+    ...devices,
+    launchInstance: async (id, signal, options) => {
+      options?.onSpawned?.();
+      spawned.push(id);
+      await new Promise((_res, rej) => {
+        if (signal?.aborted) rej(new Error('TASK_STOPPED'));
+        else
+          signal?.addEventListener('abort', () => rej(new Error('TASK_STOPPED')), { once: true });
+      });
+      return { ...liveInstances.find((x) => x.id === id)!, online: true };
+    },
+  };
+  const stopService = new BluestacksService(
+    repo as unknown as BluestacksServiceRepository,
+    slowDevices,
+    { run: async () => {} },
+  );
+  closed.length = 0;
+  spawned.length = 0;
+  liveInstances.find((x) => x.id === idMissingApk)!.online = false;
+  liveInstances.find((x) => x.id === idVerifyKeep)!.online = false;
+  await stopService.startBatchLogin({
+    items: [
+      { instanceId: idMissingApk, account: 's1@b.com', password: 'Pass123' },
+      { instanceId: idVerifyKeep, account: 's2@b.com', password: 'Pass123' },
+    ],
+    maxConcurrency: 1,
+    autoLaunch: true,
+    autoInstallApk: false,
+    ifAlreadyLoggedIn: 'skip',
+    saveLoginInfo: true,
+    closeOnFinish: true,
+  });
+  for (let i = 0; i < 40 && spawned.length === 0; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(spawned.length, 1);
+  await stopService.stopBatchLogin();
+  const afterStopState = await stopService.state(false);
+  assert.equal(afterStopState.batchLogin?.running, false);
+  assert.equal(afterStopState.loggingInIds?.length ?? 0, 0);
+  assert.equal(stopService.hasActiveExecution(), false);
+  assert.ok(closed.includes(spawned[0]!));
+  assert.equal(
+    afterStopState.batchLogin?.items.every((it) => it.status === 'stopped'),
+    true,
+  );
+
+  // 4. Health check prep-failure auto-closes spawned/timeout instance cleanly too
+  const hcClosedBefore = closed.length;
+  liveInstances[1]!.online = false;
+  await service.startHealthCheck({
+    instanceIds: [idLaunchTimeout],
+    maxConcurrency: 1,
+    autoLaunch: true,
+    autoInstallApk: false,
+    closeOnFinish: true,
+  });
+  for (let i = 0; i < 40; i++) {
+    const st = await service.state(false);
+    if (st.healthCheck && !st.healthCheck.running) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok(closed.slice(hcClosedBefore).includes(idLaunchTimeout));
+  assert.equal(service.hasActiveExecution(), false);
+
+  db.close();
+});
+
+test('BluestacksDeviceManager.loginAccountDetailed detects wrong password, completes 2FA + trust device, and launchInstance recovers offline ADB serial', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'wb-bs-sm-'));
+  const installDir = path.join(dir, 'BlueStacks_nxt');
+  await mkdir(installDir, { recursive: true });
+  await writeFile(path.join(installDir, 'HD-Player.exe'), '');
+  await writeFile(path.join(installDir, 'HD-Adb.exe'), '');
+  const server = createServer();
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (addr && typeof addr !== 'string') resolve(addr.port);
+      else reject(new Error('no port'));
+    });
+  });
+  const confPath = path.join(dir, 'bluestacks.conf');
+  await writeFile(
+    confPath,
+    [
+      `bst.instance.Pie64_login_sm.display_name="Login SM"`,
+      `bst.instance.Pie64_login_sm.status.adb_port="${port}"`,
+      `bst.instance.Pie64_login_sm.fb_width="720"`,
+      `bst.instance.Pie64_login_sm.fb_height="1280"`,
+    ].join('\n'),
+    'utf8',
+  );
+
+  const serial = `127.0.0.1:${port}`;
+  const validPng = createCanvas(720, 1280).toBuffer('image/png');
+  const formXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="com.facebook.lite.TextInputView" text="dirty@old.com" bounds="[40,320][680,400]" clickable="true" />
+      <node index="2" class="com.facebook.lite.TextInputView" text="oldpass" bounds="[40,420][680,500]" clickable="true" />
+      <node index="3" class="android.view.ViewGroup" text="Log in" bounds="[40,540][680,610]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const tryAnotherXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" text="Try another way" bounds="[200,980][380,1016]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const otpXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="com.facebook.lite.TextInputView" text="" bounds="[40,360][680,440]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const trustXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" text="Trust" bounds="[200,900][520,970]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const homeXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" bounds="[0,96][144,176]" clickable="true" />
+      <node index="2" class="android.view.ViewGroup" bounds="[144,96][288,176]" clickable="true" />
+      <node index="3" class="android.view.ViewGroup" bounds="[288,96][432,176]" clickable="true" />
+      <node index="4" class="android.view.ViewGroup" bounds="[432,96][576,176]" clickable="true" />
+      <node index="5" class="android.view.ViewGroup" bounds="[576,96][720,176]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const menuXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" text="Alice Verified" bounds="[16,120][696,200]" clickable="true" />
+      <node index="2" class="android.view.ViewGroup" bounds="[16,240][350,360]" clickable="true" />
+      <node index="3" class="android.view.ViewGroup" bounds="[370,240][704,360]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const profileXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" bounds="[40,180][420,250]" clickable="true" />
+    </node>
+  </hierarchy>`;
+
+  let scenario: 'wrong-pass' | 'wrong-xml' | '2fa-flow' = 'wrong-pass';
+  const wrongDialogXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[72,511][647,804]">
+      <node index="1" class="android.widget.TextView" text="登录信息有误" bounds="[132,562][587,603]" clickable="false" />
+      <node index="2" class="android.widget.TextView" text="账号或密码无效" bounds="[132,615][587,648]" clickable="false" />
+      <node index="3" class="android.widget.Button" text="确定" bounds="[480,700][600,760]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  let screenPhase = 0;
+  let clearCount = 0;
+  let disconnectCount = 0;
+  let connectCount = 0;
+  let offlineRecovered = false;
+  const db = new DatabaseSync(':memory:');
+  try {
+    const repo = new SqliteBluestacksRepository(db, {
+      isAvailable: () => false,
+      encryptBatch: (v) => [...v],
+      decryptBatch: (v) => [...v],
+    });
+    repo.savePaths({ installDir, confPath });
+    repo.upsertDiscoveredInstances([
+      {
+        instanceKey: 'Pie64_login_sm',
+        displayName: 'Login SM',
+        adbPort: port,
+        fbWidth: 720,
+        fbHeight: 1280,
+        online: true,
+        fbLiteInstalled: true,
+      },
+    ]);
+    const saved = repo.listInstances()[0]!;
+    const ocr: OcrRecognizer = {
+      recognizeBounds: async (_png, bounds) => {
+        if (bounds.x1 === 0 && bounds.y1 === 0 && bounds.x2 === 900) {
+          if (scenario === 'wrong-pass') {
+            return screenPhase >= 1 ? 'The password you entered is incorrect' : 'Facebook';
+          }
+          if (scenario === 'wrong-xml') return '';
+          if (screenPhase === 1)
+            return '确认你的身份 Check your notifications on another device Try another way';
+          if (screenPhase === 2) return 'Enter 6-digit code from your authentication app';
+          if (screenPhase === 3) return 'Trust this device';
+          if (screenPhase >= 5) return 'Alice Verified';
+          return 'What is on your mind';
+        }
+        if (scenario === '2fa-flow') {
+          if (screenPhase === 1) return 'Try another way';
+          if (screenPhase === 3) return 'Trust';
+          if (screenPhase >= 5) return 'Alice Verified';
+        }
+        return 'Log in';
+      },
+      close: async () => {},
+    };
+    const mgr = new BluestacksDeviceManager(repo, ocr, undefined, {
+      adbPath: path.join(installDir, 'HD-Adb.exe'),
+      runProc: async (_exe, args) => {
+        const joined = args.join(' ');
+        if (joined.startsWith('disconnect')) {
+          disconnectCount++;
+          offlineRecovered = true;
+          return Buffer.from('disconnected everything\n');
+        }
+        if (joined.startsWith('connect')) {
+          connectCount++;
+          return Buffer.from(`connected to ${serial}\n`);
+        }
+        if (joined.includes('get-state')) {
+          return Buffer.from(offlineRecovered ? 'device\n' : 'offline\n');
+        }
+        if (joined.includes('sys.boot_completed')) return Buffer.from('1\n');
+        if (joined.includes('pm list packages com.facebook.lite'))
+          return Buffer.from('package:com.facebook.lite\n');
+        if (joined.includes('dumpsys package com.facebook.lite'))
+          return Buffer.from('    versionName=524.0.0.7.106\n');
+        if (joined.includes('dumpsys activity top')) {
+          if (screenPhase >= 4) {
+            return Buffer.from(
+              '  ACTIVITY com.facebook.lite/.MainActivity abcd pid=1\n    mResumed=true\n    Intent { cmp=com.facebook.lite/.MainActivity }\n',
+            );
+          }
+          return Buffer.from('');
+        }
+        if (joined.includes('exec-out screencap')) return validPng;
+        if (joined.includes('exec-out cat')) {
+          if (screenPhase === 0) return Buffer.from(formXml);
+          if (scenario === 'wrong-xml') return Buffer.from(wrongDialogXml);
+          if (scenario === 'wrong-pass') return Buffer.from('<hierarchy/>');
+          if (screenPhase === 1) return Buffer.from(tryAnotherXml);
+          if (screenPhase === 2) return Buffer.from(otpXml);
+          if (screenPhase === 3) return Buffer.from(trustXml);
+          if (screenPhase === 4) return Buffer.from(homeXml);
+          if (screenPhase === 5) return Buffer.from(menuXml);
+          return Buffer.from(profileXml);
+        }
+        if (joined.includes('input keyevent 123')) clearCount++;
+        if (joined.includes('input keyevent 4') && screenPhase === 6) {
+          screenPhase = 5;
+        }
+        if (joined.includes('input text') && screenPhase === 2) {
+          screenPhase = 3;
+        }
+        if (joined.includes('input keyevent 66') && screenPhase === 2) {
+          screenPhase = 3;
+        }
+        if (joined.includes('input tap')) {
+          const tapX = Number(args[args.length - 2]);
+          const tapY = Number(args[args.length - 1]);
+          if (screenPhase === 0 && tapY >= 520 && tapY <= 620) {
+            screenPhase = 1;
+          } else if (scenario === '2fa-flow' && screenPhase === 1 && tapY >= 760) {
+            screenPhase = 2;
+          } else if (scenario === '2fa-flow' && screenPhase === 3 && tapY >= 700) {
+            screenPhase = 4;
+          } else if (scenario === '2fa-flow' && screenPhase === 4 && tapX >= 600 && tapY <= 180) {
+            screenPhase = 5;
+          } else if (scenario === '2fa-flow' && screenPhase === 5 && tapY >= 100 && tapY <= 220) {
+            screenPhase = 6;
+          }
+        }
+        if (joined.includes('am start') && joined.includes('/profile')) {
+          return Buffer.from('Starting: Intent\n');
+        }
+        if (joined.includes('wm size')) return Buffer.from('Physical size: 720x1280\n');
+        if (joined.includes('devices')) return Buffer.from(`${serial}\tdevice\n`);
+        return Buffer.from('OK\n');
+      },
+    });
+
+    // Test 1: launchInstance recovers ADB offline serial automatically via recoverAdbSerial!
+    offlineRecovered = false;
+    const recoveredInst = await mgr.launchInstance(saved.id);
+    assert.equal(recoveredInst.online, true);
+    assert.ok(disconnectCount >= 1);
+    assert.ok(connectCount >= 2);
+
+    // Test 2: wrong-password fast rejection + dirty input clearing
+    scenario = 'wrong-pass';
+    screenPhase = 0;
+    clearCount = 0;
+    await assert.rejects(
+      () =>
+        mgr.loginAccountDetailed(saved.id, {
+          account: 'wrong@example.com',
+          password: 'BadPassword123',
+        }),
+      /账号或密码有误/,
+    );
+    assert.ok(clearCount >= 2);
+
+    // Test 2b: FB Lite v524 native AlertDialog XML ("登录信息有误 / 账号或密码无效") rejects even with empty OCR!
+    scenario = 'wrong-xml';
+    screenPhase = 0;
+    await assert.rejects(
+      () =>
+        mgr.loginAccountDetailed(saved.id, {
+          account: 'invalid524@example.com',
+          password: 'BadPassword123',
+        }),
+      /账号或密码有误/,
+    );
+
+    // Test 3: 2FA flow ("Try another way" small button -> TOTP code -> "Trust this device" -> Home + Inspect!)
+    scenario = '2fa-flow';
+    screenPhase = 0;
+    const loginRes = await mgr.loginAccountDetailed(saved.id, {
+      account: 'valid@example.com',
+      password: 'GoodPassword123',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+    });
+    assert.equal(loginRes.skippedAlreadyLoggedIn, false);
+    assert.equal(loginRes.instance.accountState, 'logged-in');
+  } finally {
+    db.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseGridPasteText supports Excel TSV matrix, vertical columns, single-row split, and preserves commas in passwords', () => {
+  // 1. Multi-row Excel TSV paste into account cell
+  const tsv = parseGridPasteText(
+    'a1@example.com\tPass,123\tJBSW Y3DP EHPK 3PXP\na2@example.com\tPass+456\tMFRGGZDFMZTWQ2LK\n',
+    'account',
+  );
+  assert.equal(tsv.kind, 'matrix');
+  if (tsv.kind === 'matrix') {
+    assert.equal(tsv.errors.length, 0);
+    assert.deepEqual(tsv.rows, [
+      { account: 'a1@example.com', password: 'Pass,123', totpSecret: 'JBSWY3DPEHPK3PXP' },
+      { account: 'a2@example.com', password: 'Pass+456', totpSecret: 'MFRGGZDFMZTWQ2LK' },
+    ]);
+  }
+
+  // 2. Single-row pipe / space-separated paste into account cell splits cleanly
+  const pipeSingle = parseGridPasteText('solo@example.com|MyPass!9|JBSWY3DPEHPK3PXP', 'account');
+  assert.equal(pipeSingle.kind, 'matrix');
+  if (pipeSingle.kind === 'matrix') {
+    assert.deepEqual(pipeSingle.rows, [
+      { account: 'solo@example.com', password: 'MyPass!9', totpSecret: 'JBSWY3DPEHPK3PXP' },
+    ]);
+  }
+  const spaceSingle = parseGridPasteText('ws@example.com Pass789 JBSWY3DPEHPK3PXP', 'account');
+  assert.equal(spaceSingle.kind, 'matrix');
+  if (spaceSingle.kind === 'matrix') {
+    assert.deepEqual(spaceSingle.rows, [
+      { account: 'ws@example.com', password: 'Pass789', totpSecret: 'JBSWY3DPEHPK3PXP' },
+    ]);
+  }
+
+  // 3. Vertical multi-row account-only paste
+  const vertAccts = parseGridPasteText('u1@example.com\nu2@example.com', 'account');
+  assert.equal(vertAccts.kind, 'matrix');
+  if (vertAccts.kind === 'matrix') {
+    assert.deepEqual(vertAccts.rows, [
+      { account: 'u1@example.com' },
+      { account: 'u2@example.com' },
+    ]);
+  }
+
+  // 4. Single-line password with comma/plus NEVER splits; vertical password column preserves commas!
+  assert.equal(parseGridPasteText('abc,def+123', 'password').kind, 'passthrough');
+  const vertPass = parseGridPasteText('abc,123\ndef+456\tJBSWY3DPEHPK3PXP', 'password');
+  assert.equal(vertPass.kind, 'matrix');
+  if (vertPass.kind === 'matrix') {
+    assert.deepEqual(vertPass.rows, [
+      { password: 'abc,123' },
+      { password: 'def+456', totpSecret: 'JBSWY3DPEHPK3PXP' },
+    ]);
+  }
+
+  // 5. Vertical 2FA column validates Base32 and normalizes spaces
+  const vertTotp = parseGridPasteText('jbsw y3dp ehpk 3pxp\nbad', 'totpSecret');
+  assert.equal(vertTotp.kind, 'matrix');
+  if (vertTotp.kind === 'matrix') {
+    assert.deepEqual(vertTotp.rows, [{ totpSecret: 'JBSWY3DPEHPK3PXP' }]);
+    assert.equal(vertTotp.errors.length, 1);
+  }
+});
+
+test('classifyAbnormalScreenText & detectAbnormalScreen ignore post-auth prompts, home feed, and home tab bar', async () => {
+  // Benign post-auth, home feed, and everyday discussion text must return null
+  assert.equal(
+    classifyAbnormalScreenText(
+      '信任此设备？ 为了保护你的账户，下次登录时无需再次验证你的身份 信任 始终确认这是我',
+    ),
+    null,
+  );
+  assert.equal(
+    classifyAbnormalScreenText(
+      "Trust this device? We won't ask to confirm your identity next time",
+    ),
+    null,
+  );
+  assert.equal(classifyAbnormalScreenText('保存登录信息 保护你的账户安全 保存 以后再说'), null);
+  assert.equal(classifyAbnormalScreenText('分享新鲜事 创建快拍 关于申诉的帖子 安全检查'), null);
+  assert.equal(classifyAbnormalScreenText('日常讨论：如何申诉退款'), null);
+
+  // Genuine checkpoint phrases must still classify as verification
+  assert.equal(classifyAbnormalScreenText('账户已锁定 请上传身份证'), 'verification');
+  assert.equal(classifyAbnormalScreenText('对决定提出申诉'), 'verification');
+  assert.equal(classifyAbnormalScreenText('检测到可疑活动 确认你的身份'), 'verification');
+  assert.equal(
+    classifyAbnormalScreenText('We need to secure your account. Pass a security check'),
+    'verification',
+  );
+
+  // detectAbnormalScreen returns null whenever Home tab bar XML is present, regardless of OCR noise
+  const dir = await mkdtemp(path.join(tmpdir(), 'wb-bs-abn-'));
+  const installDir = path.join(dir, 'BlueStacks_nxt');
+  await mkdir(installDir, { recursive: true });
+  await writeFile(path.join(installDir, 'HD-Player.exe'), '');
+  await writeFile(path.join(installDir, 'HD-Adb.exe'), '');
+  const db = new DatabaseSync(':memory:');
+  try {
+    const repo = new SqliteBluestacksRepository(db, {
+      isAvailable: () => false,
+      encryptBatch: (v) => [...v],
+      decryptBatch: (v) => [...v],
+    });
+    repo.savePaths({ installDir, confPath: path.join(dir, 'bluestacks.conf') });
+    const ocr: OcrRecognizer = {
+      recognizeBounds: async () => '保护你的账户 安全检查',
+      close: () => {},
+    };
+    const mgr = new BluestacksDeviceManager(repo, ocr, undefined, {
+      adbPath: path.join(installDir, 'HD-Adb.exe'),
+      runProc: async () => Buffer.from(''),
+    });
+    const homeXml = parseLiteXml(
+      `<hierarchy rotation="0">
+        <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+          <node index="1" class="android.view.ViewGroup" bounds="[0,96][144,176]" clickable="true" />
+          <node index="2" class="android.view.ViewGroup" bounds="[144,96][288,176]" clickable="true" />
+          <node index="3" class="android.view.ViewGroup" bounds="[288,96][432,176]" clickable="true" />
+          <node index="4" class="android.view.ViewGroup" bounds="[432,96][576,176]" clickable="true" />
+          <node index="5" class="android.view.ViewGroup" bounds="[576,96][720,176]" clickable="true" />
+        </node>
+      </hierarchy>`,
+      720,
+      1280,
+    );
+    const shot = createCanvas(720, 1280).toBuffer('image/png');
+    assert.equal(await mgr.detectAbnormalScreen('127.0.0.1:5655', homeXml, shot), null);
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('BluestacksDeviceManager.loginAccountDetailed handles post-2FA trust/security prompts, verifies via deep link, and records hard checkpoint evidence', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'wb-bs-ckpt-'));
+  const installDir = path.join(dir, 'BlueStacks_nxt');
+  const dataDir = path.join(dir, 'data');
+  await mkdir(installDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  await writeFile(path.join(installDir, 'HD-Player.exe'), '');
+  await writeFile(path.join(installDir, 'HD-Adb.exe'), '');
+
+  const server = createServer();
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (addr && typeof addr !== 'string') resolve(addr.port);
+      else reject(new Error('no port'));
+    });
+  });
+  const confPath = path.join(dir, 'bluestacks.conf');
+  await writeFile(
+    confPath,
+    [
+      `bst.instance.Pie64_ckpt_sm.display_name="Ckpt SM"`,
+      `bst.instance.Pie64_ckpt_sm.status.adb_port="${port}"`,
+      `bst.instance.Pie64_ckpt_sm.fb_width="720"`,
+      `bst.instance.Pie64_ckpt_sm.fb_height="1280"`,
+    ].join('\n'),
+    'utf8',
+  );
+
+  const serial = `127.0.0.1:${port}`;
+  const validPng = createCanvas(720, 1280).toBuffer('image/png');
+  const formXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="com.facebook.lite.TextInputView" text="手机号或邮箱" bounds="[40,320][680,400]" clickable="true" />
+      <node index="2" class="com.facebook.lite.TextInputView" text="密码" bounds="[40,420][680,500]" clickable="true" />
+      <node index="3" class="android.view.ViewGroup" text="登录" bounds="[40,540][680,610]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const otpXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="com.facebook.lite.TextInputView" text="" bounds="[40,360][680,440]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const trustCnXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" text="信任" bounds="[200,900][520,970]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const unknownPromptXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.widget.TextView" text="安全检查" bounds="[80,300][640,380]" clickable="false" />
+    </node>
+  </hierarchy>`;
+  const hardCkptXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.widget.TextView" text="账户已锁定 请确认你的身份" bounds="[80,300][640,380]" clickable="false" />
+    </node>
+  </hierarchy>`;
+  const homeXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" bounds="[0,96][144,176]" clickable="true" />
+      <node index="2" class="android.view.ViewGroup" bounds="[144,96][288,176]" clickable="true" />
+      <node index="3" class="android.view.ViewGroup" bounds="[288,96][432,176]" clickable="true" />
+      <node index="4" class="android.view.ViewGroup" bounds="[432,96][576,176]" clickable="true" />
+      <node index="5" class="android.view.ViewGroup" bounds="[576,96][720,176]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const menuXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" text="Yadana Moe Pwint" bounds="[16,120][696,200]" clickable="true" />
+      <node index="2" class="android.view.ViewGroup" bounds="[16,240][350,360]" clickable="true" />
+      <node index="3" class="android.view.ViewGroup" bounds="[370,240][704,360]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const profileXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" bounds="[40,180][420,250]" clickable="true" />
+    </node>
+  </hierarchy>`;
+
+  let scenario:
+    'cn-trust-with-protect-copy' | 'post2fa-security-deeplink-home' | 'hard-checkpoint' =
+    'cn-trust-with-protect-copy';
+  let phase = 0;
+  let deepLinkHomeCalls = 0;
+  const db = new DatabaseSync(':memory:');
+  try {
+    const repo = new SqliteBluestacksRepository(db, {
+      isAvailable: () => false,
+      encryptBatch: (v) => [...v],
+      decryptBatch: (v) => [...v],
+    });
+    repo.savePaths({ installDir, confPath });
+    repo.upsertDiscoveredInstances([
+      {
+        instanceKey: 'Pie64_ckpt_sm',
+        displayName: 'Ckpt SM',
+        adbPort: port,
+        fbWidth: 720,
+        fbHeight: 1280,
+        online: true,
+        fbLiteInstalled: true,
+      },
+    ]);
+    const saved = repo.listInstances()[0]!;
+    const recorder = new BluestacksEvidenceRecorder(dataDir);
+    const ocr: OcrRecognizer = {
+      recognizeBounds: async (_png, bounds) => {
+        if (bounds.x1 === 0 && bounds.y1 === 0 && bounds.x2 === 900) {
+          if (phase === 0) return 'Facebook 登录';
+          if (phase === 1) return '请输入身份验证应用中的6位数验证码';
+          if (phase === 2) {
+            if (scenario === 'cn-trust-with-protect-copy') {
+              return '信任此设备？ 为了保护你的账户，下次登录时无需再次验证你的身份 信任 始终确认这是我';
+            }
+            if (scenario === 'post2fa-security-deeplink-home') {
+              return '为了保护你的账户，我们正在进行安全检查';
+            }
+            return '账户已锁定 请确认你的身份 Checkpoint';
+          }
+          if (phase === 3) return '分享新鲜事';
+          return 'Yadana Moe Pwint';
+        }
+        if (phase === 0) return '登录';
+        if (phase === 2 && scenario === 'cn-trust-with-protect-copy') return '信任';
+        if (phase >= 4) return 'Yadana Moe Pwint';
+        return '';
+      },
+      close: () => {},
+    };
+    const mgr = new BluestacksDeviceManager(repo, ocr, recorder, {
+      adbPath: path.join(installDir, 'HD-Adb.exe'),
+      runProc: async (_exe, args) => {
+        const joined = args.join(' ');
+        if (joined.includes('get-state')) return Buffer.from('device\n');
+        if (joined.includes('sys.boot_completed')) return Buffer.from('1\n');
+        if (joined.includes('pm list packages com.facebook.lite'))
+          return Buffer.from('package:com.facebook.lite\n');
+        if (joined.includes('dumpsys package com.facebook.lite'))
+          return Buffer.from('    versionName=524.0.0.7.106\n');
+        if (joined.includes('dumpsys activity top')) {
+          if (phase >= 3) {
+            return Buffer.from(
+              '  ACTIVITY com.facebook.lite/.MainActivity abcd pid=1\n    mResumed=true\n    Intent { cmp=com.facebook.lite/.MainActivity }\n',
+            );
+          }
+          return Buffer.from('');
+        }
+        if (joined.includes('exec-out screencap')) return validPng;
+        if (joined.includes('exec-out cat')) {
+          if (phase === 0) return Buffer.from(formXml);
+          if (phase === 1) return Buffer.from(otpXml);
+          if (phase === 2) {
+            if (scenario === 'cn-trust-with-protect-copy') return Buffer.from(trustCnXml);
+            if (scenario === 'post2fa-security-deeplink-home') return Buffer.from(unknownPromptXml);
+            return Buffer.from(hardCkptXml);
+          }
+          if (phase === 3) return Buffer.from(homeXml);
+          if (phase === 4) return Buffer.from(menuXml);
+          return Buffer.from(profileXml);
+        }
+        if (joined.includes('input text') && phase === 1) phase = 2;
+        if (joined.includes('input keyevent 66') && phase === 1) phase = 2;
+        if (joined.includes('input keyevent 4') && phase === 5) phase = 4;
+        if (joined.includes('input tap')) {
+          const tapX = Number(args[args.length - 2]);
+          const tapY = Number(args[args.length - 1]);
+          if (phase === 0 && tapY >= 520 && tapY <= 620) phase = 1;
+          else if (scenario === 'cn-trust-with-protect-copy' && phase === 2 && tapY >= 800) {
+            phase = 3;
+          } else if (phase === 3 && tapX >= 600 && tapY <= 180) {
+            phase = 4;
+          } else if (phase === 4 && tapY >= 100 && tapY <= 220) {
+            phase = 5;
+          }
+        }
+        if (joined.includes('am start') && joined.includes('https://www.facebook.com/')) {
+          if (scenario === 'post2fa-security-deeplink-home' && phase === 2) {
+            deepLinkHomeCalls++;
+            phase = 3;
+          } else if (scenario === 'hard-checkpoint' && phase === 2) {
+            deepLinkHomeCalls++;
+          }
+          return Buffer.from('Starting: Intent\n');
+        }
+        if (joined.includes('wm size')) return Buffer.from('Physical size: 720x1280\n');
+        if (joined.includes('devices')) return Buffer.from(`${serial}\tdevice\n`);
+        return Buffer.from('OK\n');
+      },
+    });
+
+    // Case A: Post-2FA Chinese "信任此设备？ 为了保护你的账户，下次登录时无需再次验证你的身份"
+    scenario = 'cn-trust-with-protect-copy';
+    phase = 0;
+    const resTrust = await mgr.loginAccountDetailed(saved.id, {
+      account: 'a1@example.com',
+      password: 'Password123!',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+    });
+    assert.equal(resTrust.instance.accountState, 'logged-in');
+    assert.equal(resTrust.instance.accountName, 'Yadana Moe Pwint');
+
+    // Case B: Post-2FA unknown "保护你的账户 / 安全检查" screen resolves to Home via deep-link probe
+    scenario = 'post2fa-security-deeplink-home';
+    phase = 0;
+    deepLinkHomeCalls = 0;
+    const resDeep = await mgr.loginAccountDetailed(saved.id, {
+      account: 'a2@example.com',
+      password: 'Password123!',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+      ifAlreadyLoggedIn: 'clear-and-relogin',
+    });
+    assert.equal(resDeep.instance.accountState, 'logged-in');
+    assert.ok(deepLinkHomeCalls >= 1);
+
+    // Case C: Genuine hard Checkpoint stays blocked after deep-link verification & captures sanitized non-input evidence
+    scenario = 'hard-checkpoint';
+    phase = 0;
+    deepLinkHomeCalls = 0;
+    await assert.rejects(
+      () =>
+        mgr.loginAccountDetailed(saved.id, {
+          account: 'a3@example.com',
+          password: 'Password123!',
+          totpSecret: 'JBSWY3DPEHPK3PXP',
+          ifAlreadyLoggedIn: 'clear-and-relogin',
+        }),
+      /Checkpoint|安全验证/,
+    );
+    assert.ok(deepLinkHomeCalls >= 1);
+    const evidence = await recorder.list();
+    const ckptEv = evidence.items.find((e) => e.stage === 'account-checkpoint');
+    assert.ok(ckptEv);
+    const storedAfter = repo.listInstances().find((x) => x.id === saved.id);
+    assert.equal(storedAfter?.accountState, 'verification');
+  } finally {
+    db.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('SqliteBluestacksRepository.saveInspectionResult clears stale verification/restricted login status while preserving idle/failed', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const repo = new SqliteBluestacksRepository(db, {
+      isAvailable: () => false,
+      encryptBatch: (v) => [...v],
+      decryptBatch: (v) => [...v],
+    });
+    repo.upsertDiscoveredInstances([
+      {
+        instanceKey: 'Pie64_sync_1',
+        displayName: 'Sync 1',
+        adbPort: 5655,
+        fbWidth: 720,
+        fbHeight: 1280,
+        online: true,
+        fbLiteInstalled: true,
+      },
+      {
+        instanceKey: 'Pie64_sync_2',
+        displayName: 'Sync 2',
+        adbPort: 5665,
+        fbWidth: 720,
+        fbHeight: 1280,
+        online: true,
+        fbLiteInstalled: true,
+      },
+      {
+        instanceKey: 'Pie64_sync_3',
+        displayName: 'Sync 3',
+        adbPort: 5675,
+        fbWidth: 720,
+        fbHeight: 1280,
+        online: true,
+        fbLiteInstalled: true,
+      },
+    ]);
+    const list = repo.listInstances();
+    const idVerify = list.find((i) => i.instanceKey === 'Pie64_sync_1')?.id ?? '';
+    const idIdle = list.find((i) => i.instanceKey === 'Pie64_sync_2')?.id ?? '';
+    const idFailed = list.find((i) => i.instanceKey === 'Pie64_sync_3')?.id ?? '';
+    assert.ok(idVerify && idIdle && idFailed);
+
+    repo.upsertLoginAccounts({
+      items: [
+        { instanceId: idVerify, account: 'u1@example.com', password: 'Pw1' },
+        { instanceId: idIdle, account: 'u2@example.com', password: 'Pw2' },
+        { instanceId: idFailed, account: 'u3@example.com', password: 'Pw3' },
+      ],
+    });
+    repo.saveLoginAttemptResult({
+      instanceId: idVerify,
+      status: 'verification',
+      error: '账号触发 Facebook 安全验证 (Checkpoint)，需人工核验',
+    });
+    repo.saveLoginAttemptResult({
+      instanceId: idFailed,
+      status: 'failed',
+      error: '账号或密码有误',
+    });
+
+    // Confirmed logged-in inspection clears stale verification -> succeeded
+    repo.saveInspectionResult({
+      id: idVerify,
+      fbLiteInstalled: true,
+      accountState: 'logged-in',
+      accountName: 'Yadana Moe Pwint',
+      numericAccountId: '61592071317400',
+    });
+    const afterVerify = repo.listLoginAccountSummaries()[idVerify];
+    assert.equal(afterVerify?.lastLoginStatus, 'succeeded');
+    assert.equal(afterVerify?.lastLoginError, null);
+    const editableAfterVerify = repo
+      .listLoginAccountsEditable()
+      .find((r) => r.instanceId === idVerify);
+    assert.equal(editableAfterVerify?.lastLoggedInAccount, 'u1@example.com');
+
+    // Must preserve 'idle' (user edited new replacement account) and 'failed'
+    repo.saveInspectionResult({
+      id: idIdle,
+      fbLiteInstalled: true,
+      accountState: 'logged-in',
+      accountName: 'Old User',
+      numericAccountId: '61590000000001',
+    });
+    repo.saveInspectionResult({
+      id: idFailed,
+      fbLiteInstalled: true,
+      accountState: 'logged-in',
+      accountName: 'Old User 2',
+      numericAccountId: '61590000000002',
+    });
+    assert.equal(repo.listLoginAccountSummaries()[idIdle]?.lastLoginStatus, 'idle');
+    assert.equal(repo.listLoginAccountSummaries()[idFailed]?.lastLoginStatus, 'failed');
+
+    // Timeout-only failure transitions to 'succeeded' when prevState !== 'logged-in'
+    repo.upsertDiscoveredInstances([
+      {
+        instanceKey: 'Pie64_sync_timeout',
+        displayName: 'Sync Timeout',
+        adbPort: 5695,
+        fbWidth: 720,
+        fbHeight: 1280,
+        online: true,
+        fbLiteInstalled: true,
+      },
+    ]);
+    const idTimeout = repo.listInstances().find((i) => i.instanceKey === 'Pie64_sync_timeout')?.id;
+    assert.ok(idTimeout);
+    repo.upsertLoginAccounts({
+      items: [{ instanceId: idTimeout, account: 'u14@example.com', password: 'Pw14' }],
+    });
+    repo.saveLoginAttemptResult({
+      instanceId: idTimeout,
+      status: 'failed',
+      error: '自动登录流程超时（阶段：post_submit_in1_totp2），未能进入 FB Lite 首页',
+    });
+    repo.saveInspectionResult({
+      id: idTimeout,
+      fbLiteInstalled: true,
+      accountState: 'logged-in',
+      accountName: 'Pie14 User',
+      numericAccountId: '61590000000014',
+    });
+    const afterTimeout = repo.listLoginAccountSummaries()[idTimeout];
+    assert.equal(afterTimeout?.lastLoginStatus, 'succeeded');
+    assert.equal(afterTimeout?.lastLoginError, null);
+  } finally {
+    db.close();
+  }
+});
+
+test('isPostLoginOnboardingScreenText matches Add Email / Phone / Contact onboarding prompts only', () => {
+  assert.equal(
+    isPostLoginOnboardingScreenText(
+      '添加邮箱 是否要为你的账户添加邮箱？ 在新设备安装 Facebook 时，建议你将当前使用的邮箱添加到自己的账户。 跳过 添加邮箱',
+    ),
+    true,
+  );
+  assert.equal(isPostLoginOnboardingScreenText('添加手机号 跳过 下一步'), true);
+  assert.equal(isPostLoginOnboardingScreenText('Add an email to your account Skip'), true);
+  assert.equal(isPostLoginOnboardingScreenText('开启联系人同步 上传联系人 跳过'), true);
+  assert.equal(isPostLoginOnboardingScreenText('分享新鲜事 创建快拍'), false);
+  assert.equal(isPostLoginOnboardingScreenText('账户已锁定 请确认你的身份'), false);
+  assert.equal(isPostLoginOnboardingScreenText('手机号或邮箱 密码 登录'), false);
+});
+
+test('loginAccountDetailed & inspectAccount dismiss Add Email onboarding (including keyboard-covered 2FA CTA and stuck-skip escape hatch)', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'wb-bs-onboard-'));
+  const installDir = path.join(dir, 'BlueStacks_nxt');
+  await mkdir(installDir, { recursive: true });
+  await writeFile(path.join(installDir, 'HD-Player.exe'), '');
+  await writeFile(path.join(installDir, 'HD-Adb.exe'), '');
+
+  const server = createServer();
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (addr && typeof addr !== 'string') resolve(addr.port);
+      else reject(new Error('no port'));
+    });
+  });
+  const confPath = path.join(dir, 'bluestacks.conf');
+  await writeFile(
+    confPath,
+    [
+      `bst.instance.Pie64_onboard_sm.display_name="Onboard SM"`,
+      `bst.instance.Pie64_onboard_sm.status.adb_port="${port}"`,
+      `bst.instance.Pie64_onboard_sm.fb_width="720"`,
+      `bst.instance.Pie64_onboard_sm.fb_height="1280"`,
+    ].join('\n'),
+    'utf8',
+  );
+
+  const serial = `127.0.0.1:${port}`;
+  const validPng = createCanvas(720, 1280).toBuffer('image/png');
+  const formXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="com.facebook.lite.TextInputView" text="手机号或邮箱" bounds="[40,320][680,400]" clickable="true" />
+      <node index="2" class="com.facebook.lite.TextInputView" text="密码" bounds="[40,420][680,500]" clickable="true" />
+      <node index="3" class="android.view.ViewGroup" text="登录" bounds="[40,540][680,610]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const otpKeyboardXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="com.facebook.lite.TextInputView" text="" bounds="[40,360][680,440]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const otpRevealedXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="com.facebook.lite.TextInputView" text="" bounds="[40,360][680,440]" clickable="true" />
+      <node index="2" class="android.view.ViewGroup" text="继续" bounds="[40,520][680,600]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const addEmailXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" bounds="[628,36][714,104]" clickable="true" />
+      <node index="2" class="com.facebook.lite.TextInputView" text="" bounds="[25,302][692,363]" clickable="true" focused="true" />
+      <node index="3" class="android.view.ViewGroup" bounds="[24,1142][696,1196]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const homeXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" bounds="[0,96][144,176]" clickable="true" />
+      <node index="2" class="android.view.ViewGroup" bounds="[144,96][288,176]" clickable="true" />
+      <node index="3" class="android.view.ViewGroup" bounds="[288,96][432,176]" clickable="true" />
+      <node index="4" class="android.view.ViewGroup" bounds="[432,96][576,176]" clickable="true" />
+      <node index="5" class="android.view.ViewGroup" bounds="[576,96][720,176]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const menuXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" text="Pie14 Recovered" bounds="[16,120][696,200]" clickable="true" />
+      <node index="2" class="android.view.ViewGroup" bounds="[16,240][350,360]" clickable="true" />
+      <node index="3" class="android.view.ViewGroup" bounds="[370,240][704,360]" clickable="true" />
+    </node>
+  </hierarchy>`;
+  const profileXml = `<hierarchy rotation="0">
+    <node index="0" class="android.widget.FrameLayout" package="com.facebook.lite" bounds="[0,0][720,1280]">
+      <node index="1" class="android.view.ViewGroup" bounds="[40,180][420,250]" clickable="true" />
+    </node>
+  </hierarchy>`;
+
+  let scenario: 'add-email-skip' | 'add-email-stuck-deeplink' | 'inspect-add-email' =
+    'add-email-skip';
+  let phase = 0;
+  let nuxStage = 0;
+  let keyboardHidden = false;
+  let keyevent66Count = 0;
+  let deepLinkHomeCount = 0;
+  let skipTapCount = 0;
+  const db = new DatabaseSync(':memory:');
+  try {
+    const repo = new SqliteBluestacksRepository(db, {
+      isAvailable: () => false,
+      encryptBatch: (v) => [...v],
+      decryptBatch: (v) => [...v],
+    });
+    repo.savePaths({ installDir, confPath });
+    repo.upsertDiscoveredInstances([
+      {
+        instanceKey: 'Pie64_onboard_sm',
+        displayName: 'Onboard SM',
+        adbPort: port,
+        fbWidth: 720,
+        fbHeight: 1280,
+        online: true,
+        fbLiteInstalled: true,
+      },
+    ]);
+    const saved = repo.listInstances()[0];
+    assert.ok(saved);
+    const ocr: OcrRecognizer = {
+      recognizeBounds: async (_png, bounds) => {
+        if (bounds.x1 === 0 && bounds.y1 === 0 && bounds.x2 === 900) {
+          if (phase === 0) return 'Facebook 登录';
+          if (phase === 1) return '请输入身份验证应用中的6位数验证码';
+          if (phase === 2) {
+            if (nuxStage === 0) {
+              return '添加邮箱 是否要为你的账户添加邮箱？ 在新设备安装 Facebook 时，建议你将当前使用的邮箱添加到自己的账户。 跳过 详细了解 添加邮箱';
+            }
+            if (nuxStage === 1) {
+              return '添加好友 可能认识的人 开启联系人同步 查找好友 跳过';
+            }
+            return "添加头像 Add a profile picture so your friends know it's you. 跳过 添加头像";
+          }
+          if (phase === 3) return '分享新鲜事';
+          return 'Pie14 Recovered';
+        }
+        if (phase === 0) return '登录';
+        if (phase === 1 && keyboardHidden) return '继续';
+        if (phase === 2) {
+          if (bounds.x1 >= 700 && bounds.y2 <= 200) return '跳 过';
+          if (bounds.y1 >= 1300) return nuxStage === 2 ? '添 加 头 像' : '添 加 邮 箱';
+          return '';
+        }
+        if (phase >= 4) return 'Pie14 Recovered';
+        return '';
+      },
+      close: () => {},
+    };
+    const mgr = new BluestacksDeviceManager(repo, ocr, undefined, {
+      adbPath: path.join(installDir, 'HD-Adb.exe'),
+      runProc: async (_exe, args) => {
+        const joined = args.join(' ');
+        if (joined.includes('get-state')) return Buffer.from('device\n');
+        if (joined.includes('sys.boot_completed')) return Buffer.from('1\n');
+        if (joined.includes('pm list packages com.facebook.lite'))
+          return Buffer.from('package:com.facebook.lite\n');
+        if (joined.includes('dumpsys package com.facebook.lite'))
+          return Buffer.from('    versionName=524.0.0.7.106\n');
+        if (joined.includes('dumpsys activity top')) {
+          if (phase >= 3) {
+            return Buffer.from(
+              '  ACTIVITY com.facebook.lite/.MainActivity abcd pid=1\n    mResumed=true\n    Intent { cmp=com.facebook.lite/.MainActivity }\n',
+            );
+          }
+          return Buffer.from('');
+        }
+        if (joined.includes('exec-out screencap')) return validPng;
+        if (joined.includes('exec-out cat')) {
+          if (phase === 0) return Buffer.from(formXml);
+          if (phase === 1) return Buffer.from(keyboardHidden ? otpRevealedXml : otpKeyboardXml);
+          if (phase === 2) return Buffer.from(addEmailXml);
+          if (phase === 3) return Buffer.from(homeXml);
+          if (phase === 4) return Buffer.from(menuXml);
+          return Buffer.from(profileXml);
+        }
+        if (joined.includes('input text') && phase === 1) {
+          keyboardHidden = false;
+        }
+        if (joined.includes('input keyevent 4')) {
+          if (phase === 1) keyboardHidden = true;
+          else if (phase === 5) phase = 4;
+        }
+        if (joined.includes('input keyevent 66')) keyevent66Count++;
+        if (joined.includes('input tap')) {
+          const tapX = Number(args[args.length - 2]);
+          const tapY = Number(args.length >= 2 ? args[args.length - 1] : 0);
+          if (phase === 0 && tapY >= 520 && tapY <= 620) phase = 1;
+          else if (phase === 1 && keyboardHidden && tapY >= 500) phase = 2;
+          else if (phase === 2 && tapX >= 620 && tapY <= 140) {
+            skipTapCount++;
+            if (scenario === 'add-email-skip' || scenario === 'inspect-add-email') {
+              if (nuxStage < 2) nuxStage++;
+              else phase = 3;
+            }
+          } else if (phase === 3 && tapX >= 600 && tapY <= 180) phase = 4;
+          else if (phase === 4 && tapY >= 100 && tapY <= 220) phase = 5;
+        }
+        if (joined.includes('am start') && joined.includes('https://www.facebook.com/')) {
+          if (scenario === 'add-email-stuck-deeplink' && phase === 2 && skipTapCount >= 2) {
+            deepLinkHomeCount++;
+            phase = 3;
+          }
+          return Buffer.from('Starting: Intent\n');
+        }
+        if (joined.includes('wm size')) return Buffer.from('Physical size: 720x1280\n');
+        if (joined.includes('devices')) return Buffer.from(`${serial}\tdevice\n`);
+        return Buffer.from('OK\n');
+      },
+    });
+
+    // Case 1: Keyboard-covered 2FA CTA is revealed via BACK, then 3 sequential NUX prompts (Add Email -> Add Friends -> Add Picture) enter Home
+    scenario = 'add-email-skip';
+    phase = 0;
+    nuxStage = 0;
+    keyboardHidden = false;
+    keyevent66Count = 0;
+    skipTapCount = 0;
+    const res1 = await mgr.loginAccountDetailed(saved.id, {
+      account: 'p14a@example.com',
+      password: 'Password123!',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+    });
+    assert.equal(res1.instance.accountState, 'logged-in');
+    assert.equal(res1.instance.accountName, 'Pie14 Recovered');
+    assert.equal(keyevent66Count, 0);
+    assert.equal(skipTapCount, 3);
+
+    // Case 2: Stuck same-screen Add Email escapes to Home via deep-link when sameOnboardingScreenCount >= 3
+    scenario = 'add-email-stuck-deeplink';
+    phase = 0;
+    nuxStage = 0;
+    keyboardHidden = false;
+    skipTapCount = 0;
+    deepLinkHomeCount = 0;
+    const res2 = await mgr.loginAccountDetailed(saved.id, {
+      account: 'p14b@example.com',
+      password: 'Password123!',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+      ifAlreadyLoggedIn: 'clear-and-relogin',
+    });
+    assert.equal(res2.instance.accountState, 'logged-in');
+    assert.ok(deepLinkHomeCount >= 1);
+
+    // Case 3: inspectAccount dismisses 3 sequential NUX prompts (Add Email -> Add Friends -> Add Picture) and recovers logged-in identity
+    scenario = 'inspect-add-email';
+    phase = 2;
+    nuxStage = 0;
+    skipTapCount = 0;
+    const inspected = await mgr.inspectAccount(saved.id);
+    assert.equal(inspected.accountState, 'logged-in');
+    assert.equal(inspected.accountName, 'Pie14 Recovered');
+    assert.equal(skipTapCount, 3);
+  } finally {
+    db.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
 });

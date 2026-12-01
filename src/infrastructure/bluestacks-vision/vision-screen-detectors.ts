@@ -97,11 +97,33 @@ export function detectHomeTabBar(root: LiteXmlNode | null): DetectedHomeTabBar |
   }
   return null;
 }
+export function isHomeFeedScreenText(rawOcrText: string): boolean {
+  const compact = rawOcrText.replace(/\s+/g, '').toLowerCase();
+  if (!compact) return false;
+  return /what'?sonyourmind|分享新鲜事|分享新鮮事|在想些什么|在想什么|在想些什麼|在想什麼|createstory|创建快拍|建立限時動態|建立限时动态/i.test(
+    compact,
+  );
+}
+export function isPostAuthDismissibleScreenText(rawOcrText: string): boolean {
+  const compact = rawOcrText.replace(/\s+/g, '').toLowerCase();
+  if (!compact) return false;
+  return /信任此设备|信任这台设备|记住此设备|始终确认这是|trustthisdevice|alwaysconfirm|savebrowser|recognizethisdevice|保存登录信息|储存登录信息|儲存登入資訊|savelogininfo|saveyourlogininfo|已确认你的身份|已验证你的身份|weconfirmedyouridentity/i.test(
+    compact,
+  );
+}
+export function isPostLoginOnboardingScreenText(rawOcrText: string): boolean {
+  const compact = rawOcrText.replace(/\s+/g, '').toLowerCase();
+  if (!compact) return false;
+  return /添加邮箱|是否要为你的账户添加邮箱|添加电子邮件|addan?email|addyouremail|添加手机号|添加手机号码|是否要为你的账户添加手机|addamobilenumber|addaphonenumber|addyourphonenumber|添加好友.*可能认识|addfriends.*peopleyoumayknow|allow.*notifications|允许.*通知|开启通知|turnonnotifications|contactuploading|上传联系人|开启联系人|同步联系人|turnoncontact|addaprofilepicture|添加头像|上传头像|findyourfriends|查找好友|开启定位|locationservices/i.test(
+    compact,
+  );
+}
 export function classifyAbnormalScreenText(
   rawOcrText: string,
 ): 'logged-out' | 'verification' | 'restricted' | null {
   const compact = rawOcrText.replace(/\s+/g, '').toLowerCase();
   if (!compact) return null;
+  if (isHomeFeedScreenText(compact) || isPostAuthDismissibleScreenText(compact)) return null;
   if (
     /accountdisabled|youraccount(?:is|hasbeen)disabled|wedisabledyouraccount|suspendedyouraccount|we'vesuspendedyouraccount|wehavedisabled|账号已停用|账户已停用|帐户已停用|已停用你的账户|已封禁|永久封禁|账户被封/i.test(
       compact,
@@ -109,7 +131,7 @@ export function classifyAbnormalScreenText(
   )
     return 'restricted';
   if (
-    /secureyouraccount|suspiciousactivity|passasecuritycheck|createanewpassword|confirmyouridentity|accountlocked|we'velockedyouraccount|weneedtoconfirm|checkpoint|验证你的身份|确认你的身份|安全检查|保护你的账户|检测到可疑活动|账户已锁定|账号已锁定|申诉|上传身份证/i.test(
+    /secureyouraccount|suspiciousactivity|passasecuritycheck|createanewpassword|confirmyouridentity|accountlocked|we'velockedyouraccount|weneedtoconfirm|checkpoint|验证你的身份|确认你的身份|安全检查|保护你的账户|检测到可疑活动|账户已锁定|账号已锁定|提出申诉|提交申诉|对决定提出申诉|已提出申诉|申诉被拒|disagreewithdecision|requestareview|上传身份证|请验证你是真人|驗證你是真人|验证你是真人|请输入图片中的文字|請輸入圖片中的文字|获取新验证码|獲取新驗證碼|听取验证码|verifyyou'?rehuman|confirmyou'?rehuman|enterthetext/i.test(
       compact,
     )
   )
@@ -285,6 +307,7 @@ function findCardAvatarNode(headerNode: LiteXmlNode): LiteXmlNode | undefined {
     span(c.bounds.x2, 62, 126) &&
     span(c.bounds.w, 38, 96) &&
     span(c.bounds.h, 38, 96) &&
+    Math.abs(c.bounds.w - c.bounds.h) <= 18 &&
     c.bounds.y1 >= 80 &&
     c.bounds.cy >= 106;
   const direct = headerNode.children.find(isAvatar);
@@ -539,6 +562,12 @@ export function findRelatedGroupsCloseButtonNode(root: LiteXmlNode | null): Lite
   }
   return null;
 }
+const isGroupSortRightBtn = (c: LiteXmlNode) =>
+  c.clickable &&
+  span(c.bounds.x1, 720, 896) &&
+  c.bounds.x2 <= 896 &&
+  span(c.bounds.w, 24, 165) &&
+  span(c.bounds.h, 24, 65);
 export function findGroupSortButtonNode(root: LiteXmlNode | null): LiteXmlNode | null {
   for (const n of flattenLiteNodes(root)) {
     if (
@@ -562,7 +591,7 @@ export function findGroupSortButtonNode(root: LiteXmlNode | null): LiteXmlNode |
       if (!leftLabel) continue;
       const rightBtn = n.children.find(
         (c) =>
-          isRightCornerCloseBtn(c) &&
+          isGroupSortRightBtn(c) &&
           c.bounds.y1 <= n.bounds.y1 + 56 &&
           Math.abs(c.bounds.cy - leftLabel.bounds.cy) <= 18,
       );

@@ -99,7 +99,7 @@ test('v62 -> v63 migration creates activity stats & browser risk limits tables a
       const ver = (checkDb.prepare('PRAGMA user_version').get() as { user_version: number })
         .user_version;
       assert.equal(ver, workspaceSchemaVersion);
-      assert.equal(workspaceSchemaVersion, 64);
+      assert.equal(workspaceSchemaVersion, 65);
       assert.equal(checkDb.prepare('PRAGMA foreign_key_check').all().length, 0);
       checkDb.close();
 

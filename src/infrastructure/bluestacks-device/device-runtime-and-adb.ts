@@ -1,14 +1,15 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { CompatibleRepository } from '../../domain/persistence.js';
 import { failError } from '../../domain/workspace.js';
-import type {
-  BluestacksAccountState,
-  BluestacksIdentityType,
-  BluestacksInstance,
-  BluestacksManagedIdentity,
-  BluestacksRuntimeConfig,
+import {
+  normalizeLocalPathInput,
+  type BluestacksAccountState,
+  type BluestacksIdentityType,
+  type BluestacksInstance,
+  type BluestacksManagedIdentity,
+  type BluestacksRuntimeConfig,
 } from '../../shared/bluestacks.js';
 import type { BluestacksSavedSettings, DiscoveredInstanceRecord } from '../bluestacks-store.js';
 import type { OcrRecognizer } from '../bluestacks-vision.js';
@@ -103,7 +104,7 @@ export async function runSerializedPlayerSpawn(
   let earlyExitCode: number | null = null;
   try {
     await prev.catch(() => {});
-    const minGapMs = 3200;
+    const minGapMs = 4500;
     const waitMs = Math.max(0, ctx.lastPlayerSpawnAt + minGapMs - Date.now());
     if (waitMs > 0) await abortableWait(waitMs, signal);
     if (signal?.aborted) throw new Error('TASK_STOPPED');
@@ -206,6 +207,14 @@ function detectLocalFbLiteApk(): string | null {
   }
   return null;
 }
+export function isValidApkFile(filePath: string | null | undefined): filePath is string {
+  if (!filePath || !/\.apk$/i.test(filePath)) return false;
+  try {
+    return existsSync(filePath) && statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
 export async function resolveRuntimeConfig(ctx: DeviceRuntimeContext): Promise<{
   config: BluestacksRuntimeConfig;
   adbPath: string | null;
@@ -222,28 +231,37 @@ export async function resolveRuntimeConfig(ctx: DeviceRuntimeContext): Promise<{
   const detectedConfPath =
     reg.confPath ?? COMMON_CONF_PATHS.find((file) => existsSync(file)) ?? null;
   const detectedApkPath = detectLocalFbLiteApk();
-  const effectiveInstall = saved.installDir || detectedInstallDir;
-  const effectiveConf = saved.confPath || detectedConfPath;
-  const effectiveApk =
-    saved.apkPath && existsSync(saved.apkPath)
-      ? saved.apkPath
-      : detectedApkPath && existsSync(detectedApkPath)
-        ? detectedApkPath
-        : null;
+  const cleanSavedInstall = normalizeLocalPathInput(saved.installDir);
+  const cleanSavedConf = normalizeLocalPathInput(saved.confPath);
+  const cleanSavedApk = normalizeLocalPathInput(saved.apkPath);
+  const effectiveInstall = cleanSavedInstall || detectedInstallDir;
+  const effectiveConf = cleanSavedConf || detectedConfPath;
+  const effectiveApk = cleanSavedApk
+    ? isValidApkFile(cleanSavedApk)
+      ? cleanSavedApk
+      : null
+    : isValidApkFile(detectedApkPath)
+      ? detectedApkPath
+      : null;
+  const apkReady = Boolean(effectiveApk);
+  const apkPathInvalid = Boolean(cleanSavedApk && !isValidApkFile(cleanSavedApk));
   const adbCandidate = effectiveInstall ? path.join(effectiveInstall, 'HD-Adb.exe') : null;
   const playerCandidate = effectiveInstall ? path.join(effectiveInstall, 'HD-Player.exe') : null;
   const adbReady = Boolean(adbCandidate && existsSync(adbCandidate));
   const playerReady = Boolean(playerCandidate && existsSync(playerCandidate));
   return {
     config: {
-      installDir: saved.installDir,
-      confPath: saved.confPath,
+      installDir: cleanSavedInstall,
+      confPath: cleanSavedConf,
       detectedInstallDir,
       detectedConfPath,
       adbReady,
       playerReady,
-      apkPath: saved.apkPath ?? null,
+      apkPath: cleanSavedApk,
       detectedApkPath,
+      effectiveApkPath: effectiveApk,
+      apkReady,
+      apkPathInvalid,
     },
     adbPath: adbReady ? adbCandidate : null,
     playerPath: playerReady ? playerCandidate : null,

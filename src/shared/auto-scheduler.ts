@@ -98,7 +98,7 @@ const inviterStep = <T extends 'group-inviter' | 'bluestacks-group-inviter'>(typ
     id: Id,
     type: z.literal(type),
     groupIds: GroupIdsReq,
-    invitesPerGroup: intRange(1, 50).default(5),
+    invitesPerGroup: intRange(1, 200).default(50),
   });
 const posterFields = {
   id: Id,

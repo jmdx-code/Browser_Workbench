@@ -6,6 +6,8 @@ import {
   detectHomeTabBar,
   findAllTextInputNodes,
   flattenLiteNodes,
+  isHomeFeedScreenText,
+  isPostLoginOnboardingScreenText,
   isSolidBlueButton,
   makeCanonicalRect,
   type LiteXmlNode,
@@ -18,7 +20,10 @@ import {
 } from './bluestacks-win32.js';
 import * as idInspect from './bluestacks-device/device-identity-and-inspect.js';
 import * as lifecycle from './bluestacks-device/device-instance-lifecycle.js';
-import type { BluestacksEvidenceRecorder } from './bluestacks-device/bs-evidence-recorder.js';
+import {
+  sanitizeEvidenceText,
+  type BluestacksEvidenceRecorder,
+} from './bluestacks-device/bs-evidence-recorder.js';
 import {
   type BluestacksDeviceRepo,
   type DeviceRuntimeContext,
@@ -71,10 +76,72 @@ async function loginAccountDetailed(
     finishLogin = async () => {
       onProgress?.('登录成功，正在读取账号身份与头像…');
       await abortableWait(1200, signal);
+      const inspected = await idInspect.inspectAccount(ctx, instanceId, signal);
+      if (inspected.accountState === 'verification' || inspected.accountState === 'restricted') {
+        throwAbnormal(inspected.accountState, '，需人工核验');
+      }
       return {
-        instance: await idInspect.inspectAccount(ctx, instanceId, signal),
+        instance: inspected,
         skippedAlreadyLoggedIn: false,
       };
+    },
+    xmlTextOf = (t: LiteXmlNode | null) =>
+      flattenLiteNodes(t)
+        .map((n) => `${n.text} ${n.contentDesc}`.trim())
+        .filter(Boolean)
+        .join(' '),
+    probeHomeAfterAuth = async (
+      stageMsg: string,
+    ): Promise<
+      | 'home'
+      | {
+          kind: 'screen';
+          abnormal: 'logged-out' | 'verification' | 'restricted' | null;
+          png: Buffer;
+          tree: LiteXmlNode | null;
+          rawText: string;
+        }
+    > => {
+      onProgress?.(stageMsg);
+      await openHomeDeepLink(3000);
+      const [probePng, probeTree] = await snapAndDump();
+      if (detectHomeTabBar(probeTree)) return 'home';
+      const probeXmlText = xmlTextOf(probeTree);
+      const probeOcrText = await ctx.ocr.recognizeBounds(
+        probePng,
+        makeCanonicalRect(0, 0, 900, 1600),
+      );
+      const probeRawText = `${probeXmlText} ${probeOcrText}`.trim();
+      if (isHomeFeedScreenText(probeRawText)) return 'home';
+      return {
+        kind: 'screen',
+        abnormal: classifyAbnormalScreenText(probeRawText),
+        png: probePng,
+        tree: probeTree,
+        rawText: probeRawText,
+      };
+    },
+    captureNonInputAbnormalEvidence = async (
+      stage: 'account-checkpoint' | 'account-restricted' | 'post-auth-timeout',
+      reason: string,
+      shot: Buffer,
+      xml: LiteXmlNode | null,
+      ocrText: string,
+    ) => {
+      if (!ctx.evidenceRecorder || findAllTextInputNodes(xml).length > 0) return;
+      await ctx.evidenceRecorder
+        .capture({
+          instanceId: inst.id,
+          instanceName: inst.displayName || inst.instanceKey || inst.id,
+          fbLiteVersion: inst.fbLiteVersion ?? null,
+          stage,
+          reason,
+          png: shot,
+          xml,
+          ocrSummary: ocrText,
+          sensitive: false,
+        })
+        .catch(() => null);
     },
     saveState = (state: 'logged-out' | 'verification' | 'restricted') =>
       idInspect.saveInstanceAccountState(ctx, inst.id, liveSize, state),
@@ -137,23 +204,29 @@ async function loginAccountDetailed(
     clearedExisting = false,
     totpAttempts = 0,
     saveInfoAttempts = 0,
-    postLoginIdleSteps = 0;
+    lastOnboardingFp = '',
+    sameOnboardingScreenCount = 0,
+    totalOnboardingTaps = 0,
+    genericSkipAttempts = 0,
+    lastSkipTapKey = '',
+    sameSkipTapCount = 0,
+    checkpointVerifyAttempts = 0,
+    restrictedVerifyAttempts = 0,
+    postLoginIdleSteps = 0,
+    postSubmitLoginFormSteps = 0,
+    lastStageNote = 'init';
+  const PLACEHOLDER_INPUT_RE = /^(?:手机号或邮箱|邮箱|密码|password|mobile\s*number|email)/i;
   for (let step = 0; step < 26; step++) {
     if (signal?.aborted) throw new Error('TASK_STOPPED');
     const [png, tree] = await snapAndDump();
     if (detectHomeTabBar(tree)) {
+      lastStageNote = 'home_tab_detected';
       if (!credSubmitted) {
         if (existingPolicy === 'clear-and-relogin' && !clearedExisting) {
           clearedExisting = true;
+          lastStageNote = 'clear_old_session';
           await launchFbLiteFresh(true);
           continue;
-        }
-        const preAbnormal = classifyAbnormalScreenText(
-          await ctx.ocr.recognizeBounds(png, makeCanonicalRect(0, 0, 900, 1600)),
-        );
-        if (preAbnormal === 'verification' || preAbnormal === 'restricted') {
-          await saveState(preAbnormal);
-          throwAbnormal(preAbnormal, '（如需换号请选择“覆盖重登”）');
         }
         onProgress?.('检测到该实例已登录账号，按策略跳过并同步身份…');
         const existingInst = await idInspect.inspectAccount(ctx, instanceId, signal);
@@ -168,40 +241,99 @@ async function loginAccountDetailed(
     }
     const inputs = findAllTextInputNodes(tree);
     if (inputs.length >= 2 && !credSubmitted) {
+      lastStageNote = 'filling_credentials';
       onProgress?.('正在输入账号与密码…');
       const [emailInput, passInput] = inputs;
       if (emailInput && passInput) {
-        for (const [node, val] of [
-          [emailInput, credentials.account],
-          [passInput, credentials.password],
-        ] as const)
-          await uiMedia.pasteIntoFocused(
+        const emailRawText = `${emailInput.text} ${emailInput.contentDesc}`.trim();
+        if (emailRawText && !PLACEHOLDER_INPUT_RE.test(emailRawText)) {
+          await uiMedia.clearFocusedInput(
             ctx,
             serial,
-            node.bounds.cx,
-            node.bounds.cy,
-            val,
+            emailInput.bounds.cx,
+            emailInput.bounds.cy,
             sw,
             sh,
             signal,
           );
+        }
+        await uiMedia.pasteIntoFocused(
+          ctx,
+          serial,
+          emailInput.bounds.cx,
+          emailInput.bounds.cy,
+          credentials.account,
+          sw,
+          sh,
+          signal,
+        );
+        const passRawText = `${passInput.text} ${passInput.contentDesc}`.trim();
+        if (passRawText && !PLACEHOLDER_INPUT_RE.test(passRawText)) {
+          await uiMedia.clearFocusedInput(
+            ctx,
+            serial,
+            passInput.bounds.cx,
+            passInput.bounds.cy,
+            sw,
+            sh,
+            signal,
+          );
+        }
+        await uiMedia.pasteIntoFocused(
+          ctx,
+          serial,
+          passInput.bounds.cx,
+          passInput.bounds.cy,
+          credentials.password,
+          sw,
+          sh,
+          signal,
+        );
         credSubmitted = true;
-        const [filledPng, filledTree] = await snapAndDump(),
-          btnCands = clickCands(filledTree, 420, passInput.bounds.y2 + 1, 38, 125);
+        lastStageNote = 'submitting_credentials';
         onProgress?.('正在提交登录请求…');
-        if (!(await tapFirstBlue(filledPng, btnCands, 7000)))
-          await tapWait(450, passInput.bounds.y2 + 68, 7000);
+        let [filledPng, filledTree] = await snapAndDump();
+        let btnCands = clickCands(filledTree, 320, passInput.bounds.y2 + 1, 34, 140);
+        const loginLabelRe = /^(?:登录|登錄|login)$/i;
+        let loginBtnMatch = await findOcrNode(ctx.ocr, filledPng, btnCands, loginLabelRe);
+        if (!loginBtnMatch && !(await tapFirstBlue(filledPng, btnCands, 7000))) {
+          await uiMedia.keyevent(ctx, serial, 4, signal).catch(() => null);
+          await abortableWait(700, signal);
+          [filledPng, filledTree] = await snapAndDump();
+          btnCands = clickCands(filledTree, 320, passInput.bounds.y2 + 1, 34, 140);
+          loginBtnMatch = await findOcrNode(ctx.ocr, filledPng, btnCands, loginLabelRe);
+          if (loginBtnMatch) {
+            await tapWait(loginBtnMatch.node.bounds.cx, loginBtnMatch.node.bounds.cy, 7000);
+          } else if (!(await tapFirstBlue(filledPng, btnCands, 7000))) {
+            await tapWait(450, passInput.bounds.y2 + 68, 7000);
+          }
+        } else if (loginBtnMatch) {
+          await tapWait(loginBtnMatch.node.bounds.cx, loginBtnMatch.node.bounds.cy, 7000);
+        }
         continue;
       }
     }
-    const rawFullText = await ctx.ocr.recognizeBounds(png, makeCanonicalRect(0, 0, 900, 1600)),
+    const xmlText = xmlTextOf(tree);
+    const ocrFullText = await ctx.ocr.recognizeBounds(png, makeCanonicalRect(0, 0, 900, 1600)),
+      rawFullText = `${xmlText} ${ocrFullText}`.trim(),
       compact = rawFullText.replace(/\s+/g, '');
-    if (
-      credSubmitted &&
-      inputs.length === 0 &&
-      /what'?sonyourmind|分享新鲜事|createstory|创建快拍/i.test(compact)
-    )
+    lastStageNote = `${credSubmitted ? 'post_submit' : 'pre_submit'}_in${inputs.length}_totp${totpAttempts}`;
+    if (credSubmitted && inputs.length >= 2) {
+      postSubmitLoginFormSteps++;
+      if (postSubmitLoginFormSteps >= 3) {
+        await saveState('logged-out');
+        throw new ProductError(
+          'BLUESTACKS_LOGIN_REJECTED',
+          '提交后仍停留在登录页，请核对账号、密码或网络环境',
+          400,
+        );
+      }
+    } else {
+      postSubmitLoginFormSteps = 0;
+    }
+    if (credSubmitted && inputs.length === 0 && isHomeFeedScreenText(rawFullText)) {
       return finishLogin();
+    }
     if (!credSubmitted && inputs.length < 2) {
       const preBtns = flattenLiteNodes(tree)
           .filter((n) => n.clickable && n.bounds.w >= 90 && n.bounds.h >= 28 && n.bounds.h <= 150)
@@ -214,7 +346,7 @@ async function loginAccountDetailed(
             2600,
           ],
           [
-            /允许facebooklite|allowfacebooklite|拨打和管理电话|访问您的通讯录/i,
+            /允许facebooklite|allowfacebooklite|拨打和管理电话|访问您的通讯录|allownotifications|发送通知/i,
             /^拒绝$|^不允许$|^deny$|^don'tallow$|^允许$|^allow$/i,
             '正在处理系统权限弹窗…',
             2200,
@@ -240,30 +372,45 @@ async function loginAccountDetailed(
       if (handledPre) continue;
     }
     if (
-      /密码有误|密码不正确|incorrectpassword|wrongpassword|找不到你的账户|couldn'tfindyouraccount|invalidusernameorpassword/i.test(
+      /登录信息有误|登入資訊有誤|账号或密码无效|帐号或密码无效|账号或密码有误|帐号或密码有误|账号无效|帐号无效|密码无效|密码有误|密码不正确|您输入的密码有误|incorrectpassword|wrongpassword|wrongcredentials|invalidcredentials|invalidusername|thepasswordyouenteredisincorrect|找不到你?的账[户号]|couldn'tfindyouraccount|can'tfindaccount|noaccountfound|invalidusernameorpassword|incorrectemail|incorrectphonenumber/i.test(
         compact,
       )
     ) {
       await saveState('logged-out');
       throw new ProductError('BLUESTACKS_LOGIN_WRONG_CREDENTIALS', '账号或密码有误，登录失败', 400);
     }
-    const abnormal = classifyAbnormalScreenText(rawFullText);
-    if (abnormal === 'verification' || abnormal === 'restricted') {
-      if (!credSubmitted && existingPolicy === 'clear-and-relogin' && !clearedExisting) {
-        clearedExisting = true;
-        await launchFbLiteFresh(true);
-        continue;
-      }
-      await saveState(abnormal);
-      throwAbnormal(abnormal, abnormal === 'verification' ? '，需人工核验' : '');
+    if (/toomanyloginattempts|尝试次数过多|登录尝试过于频繁|tryagainlater/i.test(compact)) {
+      await saveState('logged-out');
+      throw new ProductError(
+        'BLUESTACKS_LOGIN_RATE_LIMITED',
+        '登录尝试次数过多或触发频率限制，请稍后再试',
+        429,
+      );
     }
     if (
-      inputs.length === 0 &&
-      /试试其他方式|尝试其他方式|tryanotherway|使用其他方式|选择身份验证方式|选择验证方式|查看通知|检查通知|待批准|身份验证应用|身份验证器|authenticationapp/i.test(
+      /nointernetconnection|networkerror|unabletoconnect|无网络连接|网络连接失败|无法连接网络/i.test(
         compact,
       )
     ) {
-      const btns = clickCands(tree, 220, 200, 40, 260),
+      throw new ProductError(
+        'BLUESTACKS_NETWORK_ERROR',
+        '模拟器网络异常或无法连接 Facebook，请检查网络设置',
+        503,
+      );
+    }
+    const abnormal = classifyAbnormalScreenText(rawFullText);
+    const is2faMethodScreen =
+      inputs.length === 0 &&
+      /试试其他方式|尝试其他方式|尝试另一种方式|tryanotherway|使用其他方式|选择身份验证方式|选择验证方式|选择确认.*方式|waitingforapproval|前往你的.*验证应用|查看通知|检查通知|checkyournotifications|待批准|身份验证应用|身份验证器|authenticationapp/i.test(
+        compact,
+      );
+    const is2faCodeScreen =
+      inputs.length === 1 &&
+      /验证|code|authenticator|双重|two-factor|安全码|6位数|验证码|登录代码|登录码|身份验证/i.test(
+        compact,
+      );
+    if (is2faMethodScreen) {
+      const btns = clickCands(tree, 110, 160, 26, 260),
         authApp = await findOcrNode(
           ctx.ocr,
           png,
@@ -271,28 +418,49 @@ async function loginAccountDetailed(
           /身份验证器|身份验证应用|authenticationapp|验证码生成器|验证码应用/i,
         );
       if (authApp) {
+        lastStageNote = '2fa_select_auth_app';
         onProgress?.('正在选择身份验证器 (2FA)…');
         await tapWait(authApp.node.bounds.cx, authApp.node.bounds.cy, 1600);
         const [selPng, selTree] = await snapAndDump();
-        await tapFirstBlue(selPng, clickCands(selTree, 360, 0, 42, 125), 5000);
+        await tapFirstBlue(selPng, clickCands(selTree, 320, 0, 38, 130), 5000);
         continue;
       }
       const otherWay = await findOcrNode(
         ctx.ocr,
         png,
         btns,
-        /试试其他方式|尝试其他方式|tryanotherway|使用其他方式/i,
+        /试试其他方式|尝试其他方式|尝试另一种方式|tryanotherway|使用其他方式/i,
       );
       if (otherWay) {
+        lastStageNote = '2fa_try_another_way';
         onProgress?.('正在切换为验证器验证码方式…');
         await tapWait(otherWay.node.bounds.cx, otherWay.node.bounds.cy, 4200);
         continue;
       }
     }
     if (
-      inputs.length === 1 &&
-      /验证|code|authenticator|双重|two-factor|安全码|6位数|验证码|身份验证/i.test(compact)
+      /验证码无效|验证码不正确|invalidcode|codeyoudidn'tenter|doesn'tmatch|incorrectcode/i.test(
+        compact,
+      )
     ) {
+      if (totpAttempts >= 2)
+        failError(
+          'BLUESTACKS_2FA_FAILED',
+          '2FA 动态验证码校验未通过，请确认 2FA 密钥正确且系统时间准确',
+          400,
+        );
+      const okBtn = await findOcrNode(
+        ctx.ocr,
+        png,
+        clickCands(tree, 100, 400, 30, 140),
+        /^确定$|^好$|^重试$|^ok$|^tryagain$/i,
+      );
+      if (okBtn) {
+        await tapWait(okBtn.node.bounds.cx, okBtn.node.bounds.cy, 1500);
+        continue;
+      }
+    }
+    if (is2faCodeScreen) {
       if (!credentials.totpSecret?.trim())
         failError(
           'BLUESTACKS_2FA_SECRET_REQUIRED',
@@ -307,10 +475,20 @@ async function loginAccountDetailed(
         );
       const codeInput = inputs[0];
       if (codeInput) {
+        lastStageNote = '2fa_enter_code';
         const secRem = 30 - (Math.floor(Date.now() / 1000) % 30);
         if (totpAttempts > 0 || secRem <= 5) await abortableWait((secRem + 1) * 1000, signal);
         totpAttempts++;
         onProgress?.(`正在填入 2FA 动态验证码 (第 ${totpAttempts} 次)…`);
+        await uiMedia.clearFocusedInput(
+          ctx,
+          serial,
+          codeInput.bounds.cx,
+          codeInput.bounds.cy,
+          sw,
+          sh,
+          signal,
+        );
         await uiMedia.typeAsciiAt900(
           ctx,
           serial,
@@ -321,23 +499,62 @@ async function loginAccountDetailed(
           sh,
           signal,
         );
-        const [afterPng, afterTree] = await snapAndDump(),
-          blueCands = clickCands(afterTree, 360, codeInput.bounds.y2 + 1, 42, 125);
-        if (!(await tapFirstBlue(afterPng, blueCands, 6500))) {
-          await uiMedia.keyevent(ctx, serial, 66, signal);
-          await abortableWait(6500, signal);
+        let [afterPng, afterTree] = await snapAndDump();
+        const trySubmit2fa = async (curPng: Buffer, curTree: LiteXmlNode | null) => {
+          const blueCands = clickCands(curTree, 320, codeInput.bounds.y2 + 1, 38, 130);
+          const submitMatch = await findOcrNode(
+            ctx.ocr,
+            curPng,
+            blueCands,
+            /^(?:继续|提交|确认|确定|下一步|continue|submit|next|ok)$/i,
+          );
+          if (submitMatch) {
+            await tapWait(submitMatch.node.bounds.cx, submitMatch.node.bounds.cy, 6500);
+            return true;
+          }
+          return await tapFirstBlue(curPng, blueCands, 6500);
+        };
+        if (!(await trySubmit2fa(afterPng, afterTree))) {
+          await uiMedia.keyevent(ctx, serial, 4, signal).catch(() => null);
+          await abortableWait(700, signal);
+          [afterPng, afterTree] = await snapAndDump();
+          if (!(await trySubmit2fa(afterPng, afterTree))) {
+            await uiMedia.keyevent(ctx, serial, 66, signal);
+            await abortableWait(6500, signal);
+          }
         }
         continue;
       }
     }
     if (credSubmitted) {
+      if (
+        /信任此设备|信任这台设备|记住此设备|始终确认这是|trustthisdevice|alwaysconfirm|savebrowser|recognizethisdevice/i.test(
+          compact,
+        )
+      ) {
+        const trustCands = clickCands(tree, 140, 260, 32, 160);
+        const trustBtn = await findOcrNode(
+          ctx.ocr,
+          png,
+          trustCands,
+          /^信任$|^信任此设备$|^信任这台设备$|^继续$|^确定$|^trust$|^trustthisdevice$|^continue$|^ok$/i,
+        );
+        lastStageNote = '2fa_trust_device';
+        onProgress?.('正在确认「信任此设备」…');
+        if (trustBtn) {
+          await tapWait(trustBtn.node.bounds.cx, trustBtn.node.bounds.cy, 4000);
+          continue;
+        }
+        if (await tapFirstBlue(png, trustCands, 4000)) continue;
+      }
       if (/设置语言|试用中文|try中文/i.test(compact)) {
-        const blueBtns = clickCands(tree, 360, 1100, 42, 999);
+        const blueBtns = clickCands(tree, 320, 1000, 40, 999);
         onProgress?.('正在确认语言设置…');
         if (await tapFirstBlue(png, blueBtns, 4000)) continue;
       }
-      if (/保存登录信息|savelogininfo|saveyourlogininfo/i.test(compact)) {
+      if (/保存登录信息|储存登录信息|儲存登入資訊|savelogininfo|saveyourlogininfo/i.test(compact)) {
         saveInfoAttempts++;
+        lastStageNote = 'post_save_login_info';
         onProgress?.('正在处理「保存登录信息」提示…');
         if (saveInfoAttempts >= 3) {
           await uiMedia.keyevent(ctx, serial, 4, signal).catch(() => null);
@@ -369,18 +586,142 @@ async function loginAccountDetailed(
         }
         continue;
       }
-      if (/添加好友.*可能认识|addfriends.*peopleyoumayknow/i.test(compact)) {
-        onProgress?.('正在跳过「添加好友」引导…');
+      if (isPostLoginOnboardingScreenText(compact)) {
+        const fp = compact.replace(/\d+/g, '').slice(0, 64);
+        sameOnboardingScreenCount = fp === lastOnboardingFp ? sameOnboardingScreenCount + 1 : 1;
+        lastOnboardingFp = fp;
+        totalOnboardingTaps++;
+        if (sameOnboardingScreenCount === 1) postLoginIdleSteps = 0;
+        lastStageNote = 'post_onboarding_prompt';
+        if (sameOnboardingScreenCount >= 3 || totalOnboardingTaps >= 10) {
+          onProgress?.('引导页多次未跳过，正在直跳 FB Lite 首页…');
+          await uiMedia.keyevent(ctx, serial, 4, signal).catch(() => null);
+          await abortableWait(700, signal);
+          await openHomeDeepLink(2800);
+          continue;
+        }
+        onProgress?.('正在跳过新装/登录后引导页…');
+        const skipRe =
+          /^跳过$|^以后再说$|^暂不$|^不用了$|^拒绝$|^不允许$|^skip$|^notnow$|^don'tallow$|^deny$/i;
+        const findAndTapOnboardingSkip = async (curPng: Buffer, curTree: LiteXmlNode | null) => {
+          const skipBtns = flattenLiteNodes(curTree).filter(
+            (n) => n.clickable && n.bounds.h >= 20 && n.bounds.h <= 140,
+          );
+          const sb = await findOcrNode(ctx.ocr, curPng, skipBtns, skipRe);
+          if (!sb) return false;
+          await tapWait(sb.node.bounds.cx, sb.node.bounds.cy, 3000);
+          return true;
+        };
+        if (await findAndTapOnboardingSkip(png, tree)) continue;
+        if (inputs.length >= 1) {
+          await uiMedia.keyevent(ctx, serial, 4, signal).catch(() => null);
+          await abortableWait(700, signal);
+          const [dismissedPng, dismissedTree] = await snapAndDump();
+          if (await findAndTapOnboardingSkip(dismissedPng, dismissedTree)) continue;
+          await openHomeDeepLink(2800);
+          continue;
+        }
         await tapWait(450, 1585, 2500);
         const [fPng, fTree] = await snapAndDump();
         if (detectHomeTabBar(fTree)) continue;
-        const skipBtns = flattenLiteNodes(fTree).filter(
-            (n) => n.clickable && n.bounds.y1 >= 1350 && n.bounds.h >= 20 && n.bounds.h <= 120,
+        const bottomSkip = flattenLiteNodes(fTree).filter(
+            (n) => n.clickable && n.bounds.y1 >= 1300 && n.bounds.h >= 20 && n.bounds.h <= 120,
           ),
-          sb = await findOcrNode(ctx.ocr, fPng, skipBtns, /跳过|skip|下一步|next/i);
-        if (sb) await tapWait(sb.node.bounds.cx, sb.node.bounds.cy, 3000);
+          bsm = await findOcrNode(
+            ctx.ocr,
+            fPng,
+            bottomSkip,
+            /跳过|skip|下一步|next|以后再说|notnow/i,
+          );
+        if (bsm) await tapWait(bsm.node.bounds.cx, bsm.node.bounds.cy, 3000);
         continue;
       }
+    }
+    if (abnormal === 'restricted') {
+      if (!credSubmitted && existingPolicy === 'clear-and-relogin' && !clearedExisting) {
+        clearedExisting = true;
+        await launchFbLiteFresh(true);
+        continue;
+      }
+      if (credSubmitted && restrictedVerifyAttempts === 0) {
+        restrictedVerifyAttempts++;
+        lastStageNote = 'verify_restricted_home';
+        const probe = await probeHomeAfterAuth('正在复核账号状态…');
+        if (probe === 'home') return finishLogin();
+        if (probe.abnormal !== 'restricted') continue;
+        await captureNonInputAbnormalEvidence(
+          'account-restricted',
+          '登录后复核仍显示账号停用/受限',
+          probe.png,
+          probe.tree,
+          probe.rawText,
+        );
+      } else {
+        await captureNonInputAbnormalEvidence(
+          'account-restricted',
+          '检测到账号停用/受限界面',
+          png,
+          tree,
+          rawFullText,
+        );
+      }
+      await saveState('restricted');
+      throwAbnormal('restricted', '');
+    }
+    if (
+      abnormal === 'verification' &&
+      !is2faMethodScreen &&
+      (!is2faCodeScreen || totpAttempts >= 2 || !credentials.totpSecret?.trim())
+    ) {
+      if (!credSubmitted && existingPolicy === 'clear-and-relogin' && !clearedExisting) {
+        clearedExisting = true;
+        await launchFbLiteFresh(true);
+        continue;
+      }
+      if (credSubmitted && checkpointVerifyAttempts < 2) {
+        checkpointVerifyAttempts++;
+        lastStageNote = `verify_checkpoint_${checkpointVerifyAttempts}`;
+        if (checkpointVerifyAttempts === 1) {
+          const safeBtns = flattenLiteNodes(tree).filter(
+            (n) => n.clickable && n.bounds.w >= 55 && n.bounds.h >= 22 && n.bounds.h <= 160,
+          );
+          const safeMatch = await findOcrNode(
+            ctx.ocr,
+            png,
+            safeBtns,
+            /^跳过$|^skip$|^以后再说$|^notnow$|^暂不$|^不用了$|^信任$|^信任此设备$|^信任这台设备$|^trust$|^trustthisdevice$|^保存$|^save$/i,
+          );
+          if (safeMatch) {
+            onProgress?.('正在尝试跳过登录后安全提示…');
+            await tapWait(safeMatch.node.bounds.cx, safeMatch.node.bounds.cy, 3500);
+            continue;
+          }
+          await abortableWait(1200, signal);
+        }
+        const probe = await probeHomeAfterAuth('正在核验登录态与首页状态…');
+        if (probe === 'home') return finishLogin();
+        if (probe.abnormal !== 'verification') continue;
+        if (checkpointVerifyAttempts < 2) continue;
+        await captureNonInputAbnormalEvidence(
+          'account-checkpoint',
+          '登录后直跳首页仍停留在安全验证 (Checkpoint)',
+          probe.png,
+          probe.tree,
+          probe.rawText,
+        );
+      } else {
+        await captureNonInputAbnormalEvidence(
+          'account-checkpoint',
+          '检测到安全验证 (Checkpoint) 页面',
+          png,
+          tree,
+          rawFullText,
+        );
+      }
+      await saveState('verification');
+      throwAbnormal('verification', '，需人工核验');
+    }
+    if (credSubmitted) {
       const allBtns = flattenLiteNodes(tree).filter(
           (n) => n.clickable && n.bounds.w >= 55 && n.bounds.h >= 22 && n.bounds.h <= 150,
         ),
@@ -394,23 +735,63 @@ async function loginAccountDetailed(
       }
       scored.sort((a, b) => a.prio - b.prio || b.y - a.y);
       if (scored[0]) {
+        const top = scored[0];
+        const screenFp = compact.replace(/\d+/g, '').slice(0, 48);
+        const tapKey = `${top.label}@${top.node.bounds.cx},${top.node.bounds.cy}|${screenFp}`;
+        sameSkipTapCount = tapKey === lastSkipTapKey ? sameSkipTapCount + 1 : 1;
+        lastSkipTapKey = tapKey;
+        genericSkipAttempts++;
+        if (sameSkipTapCount >= 2 || genericSkipAttempts >= 8) {
+          sameSkipTapCount = 0;
+          lastSkipTapKey = '';
+          postLoginIdleSteps = 0;
+          if (inputs.length >= 1) {
+            await uiMedia.keyevent(ctx, serial, 4, signal).catch(() => null);
+            await abortableWait(700, signal);
+          }
+          onProgress?.('正在跳转进入 FB Lite 首页…');
+          await openHomeDeepLink(2800);
+          continue;
+        }
         postLoginIdleSteps = 0;
-        onProgress?.(`正在跳过引导提示 (${scored[0].label})…`);
-        await tapWait(scored[0].node.bounds.cx, scored[0].node.bounds.cy, 3500);
+        onProgress?.(`正在跳过引导提示 (${top.label})…`);
+        await tapWait(top.node.bounds.cx, top.node.bounds.cy, 3500);
         continue;
       }
       postLoginIdleSteps++;
-      if (postLoginIdleSteps === 3 || postLoginIdleSteps === 6) {
+      if (
+        inputs.length <= 1 &&
+        !is2faCodeScreen &&
+        (postLoginIdleSteps === 2 || postLoginIdleSteps === 4 || postLoginIdleSteps === 6)
+      ) {
+        if (inputs.length === 1) {
+          await uiMedia.keyevent(ctx, serial, 4, signal).catch(() => null);
+          await abortableWait(600, signal);
+        }
         onProgress?.('正在跳转进入 FB Lite 首页…');
-        await openHomeDeepLink(2500);
+        await openHomeDeepLink(2800);
         continue;
       }
     }
     await abortableWait(3000, signal);
   }
+  if (credSubmitted) {
+    await uiMedia.keyevent(ctx, serial, 4, signal).catch(() => null);
+    await abortableWait(500, signal);
+    const finalProbe = await probeHomeAfterAuth('超时前最终复核是否已登录首页…');
+    if (finalProbe === 'home') return finishLogin();
+    await captureNonInputAbnormalEvidence(
+      'post-auth-timeout',
+      `自动登录超时（阶段：${lastStageNote}）`,
+      finalProbe.png,
+      finalProbe.tree,
+      finalProbe.rawText,
+    );
+  }
+  const safeStage = sanitizeEvidenceText(lastStageNote).slice(0, 60);
   failError(
     'BLUESTACKS_LOGIN_TIMEOUT',
-    '自动登录流程超时，未能进入 FB Lite 首页（请点击“显示窗口”查看模拟器当前界面）',
+    `自动登录流程超时（阶段：${safeStage}），未能进入 FB Lite 首页（请点击“显示窗口”查看模拟器当前界面）`,
     504,
   );
 }

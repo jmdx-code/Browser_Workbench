@@ -15,7 +15,7 @@ async function formatBsState(
     ok: true,
     ...M.pick(
       st,
-      'running statusText pageBumperRunning pageBumperStatusText launchingIds closingIds inspectingIds config bumperSettings pageBumperSettings activeRunning! activeStatusText= posterRunning! posterStatusText= inviterRunning! inviterStatusText= installingIds# loggingInIds# switchingIds# healthCheck? riskLimitSettings? dailyUsage?',
+      'running statusText pageBumperRunning pageBumperStatusText launchingIds closingIds inspectingIds config bumperSettings pageBumperSettings activeRunning! activeStatusText= posterRunning! posterStatusText= inviterRunning! inviterStatusText= installingIds# loggingInIds# switchingIds# batchLogin? loginAccounts? healthCheck? riskLimitSettings? dailyUsage?',
     ),
     totalBumpedAllTime: st.total,
     totalPageBumpedAllTime: st.pageTotal,
@@ -244,7 +244,7 @@ export function createBluestacksTools(deps: M.WorkbenchMcpDependencies): M.McpTo
       'wb_bluestacks_control',
       '控制与监控蓝蝶模拟器多开全功能。',
       M.sp(
-        `@groupIds|@pageIds|@autoAddMissingTargets|@settings|@comments|@consumeCommentOnUse|@includeComments|@search|@limit|action:e(${BS_ACTIONS}):操作类型|mode:e(group page):顶贴作用域|instanceIds:sa:实例标识列表|instanceId:s:单个实例标识|alias:u(string null):实例备注名|installDir:u(string null):蓝蝶安装目录|confPath:u(string null):conf路径|apkPath:u(string null):APK路径|columns:n(1,10):平铺列数|gap:n(0,40):平铺间距|targetName:s:目标身份名|targetType:e(personal page):身份类型|combinationId:s:活跃组合ID|quickStep:o:快捷单步|closeWindowOnFinish:b:完后关窗|materialIds:sa:发帖素材ID|maxGroupsPerInstance:n(1,50):单台发帖上限|postToTimeline:b:发到时间线|invitesPerGroup:n(1,50):每组邀请上限|bluestacksOnly:b:仅蓝蝶记录|maxConcurrency:n(1,10):体检并发|autoLaunch:b:自动拉起窗口|autoInstallApk:b:自动装包|closeOnFinish:b:体检后关窗|riskLimits:o:风控限额`,
+        `@groupIds|@pageIds|@autoAddMissingTargets|@settings|@comments|@consumeCommentOnUse|@includeComments|@search|@limit|action:e(${BS_ACTIONS}):操作类型|mode:e(group page):顶贴作用域|instanceIds:sa:实例标识列表|instanceId:s:单个实例标识|alias:u(string null):实例备注名|installDir:u(string null):蓝蝶安装目录|confPath:u(string null):conf路径|apkPath:u(string null):APK路径|columns:n(1,10):平铺列数|gap:n(0,40):平铺间距|targetName:s:目标身份名|targetType:e(personal page):身份类型|combinationId:s:活跃组合ID|quickStep:o:快捷单步|closeWindowOnFinish:b:完后关窗|materialIds:sa:发帖素材ID|maxGroupsPerInstance:n(1,50):单台发帖上限|postToTimeline:b:发到时间线|invitesPerGroup:n(1,200):每组邀请上限|bluestacksOnly:b:仅蓝蝶记录|maxConcurrency:n(1,10):体检并发|autoLaunch:b:自动拉起窗口|autoInstallApk:b:自动装包|closeOnFinish:b:体检后关窗|riskLimits:o:风控限额`,
       ),
       (args) => handleBluestacks(deps, args),
       { req: 'action' },

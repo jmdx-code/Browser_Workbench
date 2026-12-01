@@ -17,6 +17,7 @@ import {
 } from './bumper-core.js';
 import {
   type BumperPostCtx,
+  canAttemptBumperStoryShare,
   dismissFeatureOrJoinCSS,
   readBumperComposerText,
   revealBumperControlIfNeeded,
@@ -372,6 +373,22 @@ export async function runBumperPostStoryShare(
   } = ctx;
   if (!activePostState.wantShareToStory || activePostState.storyShareProgress !== 'NOT_SENT')
     return;
+  const shareGate = await canAttemptBumperStoryShare({ profileId, session, stats });
+  if (!shareGate.allowed) {
+    activePostState.storyShareProgress = 'SKIPPED';
+    diagBumperInfo(
+      profileId,
+      shareGate.reason === 'page_identity_unsupported'
+        ? 'BUMPER_STORY_SHARE_UNAVAILABLE'
+        : 'BUMPER_STORY_SHARE_DAILY_LIMIT_SKIP',
+      {
+        groupId: effectiveGroupId,
+        postId: post.postId,
+        reason: shareGate.detail ?? shareGate.reason,
+      },
+    );
+    return;
+  }
   if (doLike || activePostState.chosen)
     await session.paceWait(2500 + Math.floor(Math.random() * 2501));
   let sharePost = await checkPost();

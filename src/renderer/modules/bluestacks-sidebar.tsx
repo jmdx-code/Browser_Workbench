@@ -239,7 +239,15 @@ export function BluestacksSidebar(p: {
       : inst.fbLiteInstalled === false
         ? '缺APK'
         : '';
-    const accountLabel = [roleTag ? `[${roleTag}]` : '', inst.accountName]
+    const loginAcc = state?.loginAccounts?.[inst.id];
+    const hasLoginFailure =
+      inst.accountState !== 'logged-in' &&
+      (loginAcc?.lastLoginStatus === 'failed' || loginAcc?.lastLoginStatus === 'restricted');
+    const accountLabel = [
+      roleTag ? `[${roleTag}]` : '',
+      inst.accountName ||
+        (hasLoginFailure && loginAcc?.maskedAccount ? loginAcc.maskedAccount : ''),
+    ]
       .filter(Boolean)
       .join(' ');
     const subLine = [accountLabel, fbVerBadge].filter(Boolean).join(' · ');
@@ -247,17 +255,22 @@ export function BluestacksSidebar(p: {
     const isRiskSleeping = Boolean(dailyStat?.limitReached && !isRunning && !isActionBusy);
     const stateSummary = !portrait
       ? `横屏 ${inst.fbWidth}×${inst.fbHeight}`
-      : inst.accountState === 'missing-app' || inst.fbLiteInstalled === false
-        ? '缺 FB Lite APK'
-        : ((
-            {
-              verification: '需安全验证',
-              restricted: '账号受限',
-              'logged-out': '未登录',
-              unknown: inst.online ? '在线未检测' : '未启动 · 未检测',
-            } as Record<string, string>
-          )[inst.accountState] ?? (inst.online ? '在线就绪' : '未启动 · 已登录'));
-    const lastErrNote = inst.lastStatus?.trim() || '';
+      : hasLoginFailure
+        ? loginAcc?.lastLoginStatus === 'restricted'
+          ? '登录受限'
+          : '登录失败'
+        : inst.accountState === 'missing-app' || inst.fbLiteInstalled === false
+          ? '缺 FB Lite APK'
+          : ((
+              {
+                verification: '需安全验证',
+                restricted: '账号受限',
+                'logged-out': '未登录',
+                unknown: inst.online ? '在线未检测' : '未启动 · 未检测',
+              } as Record<string, string>
+            )[inst.accountState] ?? (inst.online ? '在线就绪' : '未启动 · 已登录'));
+    const lastErrNote =
+      (hasLoginFailure ? loginAcc?.lastLoginError?.trim() : '') || inst.lastStatus?.trim() || '';
     const idleSummary =
       lastErrNote && !lastErrNote.includes(stateSummary)
         ? inst.accountState === 'logged-in' && portrait && inst.fbLiteInstalled !== false
@@ -277,21 +290,27 @@ export function BluestacksSidebar(p: {
             isRiskSleeping,
             `风控休眠 · 今日 ${dailyStat?.totalActionsToday ?? 0}/${dailyStat?.effectiveLimits.dailyMaxTotalActions || '∞'}`,
           ],
+          [hasLoginFailure && !isRunning, idleSummary],
         ] as const
       ).find(([c]) => c)?.[1] ??
       stat?.status ??
       idleSummary;
     const hasIssue =
-      !portrait || inst.fbLiteInstalled === false || ISSUE_STATES.has(inst.accountState);
+      !portrait ||
+      inst.fbLiteInstalled === false ||
+      hasLoginFailure ||
+      ISSUE_STATES.has(inst.accountState);
     const rowTaskTone =
       isRunning || isActionBusy
         ? 'run'
         : isRiskSleeping
           ? 'warn'
           : hasIssue
-            ? inst.accountState === 'logged-out'
-              ? 'warn'
-              : 'err'
+            ? hasLoginFailure
+              ? 'err'
+              : inst.accountState === 'logged-out'
+                ? 'warn'
+                : 'err'
             : tone;
     const moveTargets = selected.has(inst.id) && selected.size > 1 ? selectedIds : [inst.id];
     const menuItems: MenuItem[] = [
@@ -412,7 +431,7 @@ export function BluestacksSidebar(p: {
       state?.batchLogin?.running
         ? `登录 ${state.batchLogin.completed}/${state.batchLogin.total}`
         : '批量登录',
-      '粘贴账号清单批量自动登录 FB Lite（支持 2FA、自动开机与自动装包）',
+      '打开可存盘、可编辑的蓝蝶账号与批量自动登录表格（支持 2FA、自动开机与自动装包）',
       undefined,
       state?.batchLogin?.running ? 'primary' : 'default',
     ],
@@ -593,6 +612,7 @@ export function BluestacksSidebar(p: {
               selected={selected}
               onSelect={onSelect}
               onChange={onChange}
+              onOpenConfig={() => setModal({ kind: 'config' })}
               onClose={() => setModal(null)}
             />
           )}

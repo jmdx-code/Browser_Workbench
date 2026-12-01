@@ -31,7 +31,7 @@ import {
   recordPostBumpFailure,
   sortTargetsOnlineFirst,
 } from '../module-worker-pool.js';
-import { Workboard, isWorkAbortError, sleepAbortable } from '../workboard.js';
+import { createTestWorkboard, isWorkAbortError, sleepAbortable } from '../workboard.js';
 export function createBumperRuntime(opts: {
   repo: CompatibleRepository<BumperRepository>;
   runner: BumperRunner;
@@ -67,7 +67,7 @@ export function createBumperRuntime(opts: {
     pageStatusText: '请选择账号和目标专页',
     featureExecution: undefined as FeatureExecutionRegistry | undefined,
     profileLifecycle: undefined as ProfileLifecyclePort | undefined,
-    workboard: new Workboard({ browserConcurrency: 100, bluestacksConcurrency: 50 }),
+    workboard: createTestWorkboard(),
     postBumpRecords: undefined as PostBumpRecordsPort | undefined,
     checkDailyRiskLimit: undefined as CheckDailyRiskLimitFn | undefined,
     profilesForMode: (mode: BumperMode) => (mode === 'page-bumper' ? rt.pageProfiles : rt.profiles),

@@ -97,14 +97,50 @@ export function GroupPosterPage(p: {
   const [groupRows, setGroupRows] = useState<DraftGroupEntry[]>(() => emptyDraftRows(8));
   const [chosenGroupIds, setChosenGroupIds] = useState<Set<string>>(new Set());
   const [selectedCardIds, setSelectedCardIds] = useState<Set<string>>(new Set());
-  const [bsMaxGroups, setBsMaxGroups] = useState(3);
-  const [bsPostTimeline, setBsPostTimeline] = useState(false);
-  const [bsCloseWindow, setBsCloseWindow] = useState(() =>
-    readStoredFlag(BS_POSTER_CLOSE_STORAGE_KEY),
+  const [bsMaxGroups, setBsMaxGroups] = useState(
+    () => bluestacksState?.posterSettings?.maxGroupsPerInstance ?? 3,
   );
+  const [bsPostTimeline, setBsPostTimeline] = useState(
+    () => bluestacksState?.posterSettings?.postToTimeline ?? false,
+  );
+  const [bsCloseWindow, setBsCloseWindow] = useState(
+    () =>
+      bluestacksState?.posterSettings?.closeWindowOnFinish ??
+      readStoredFlag(BS_POSTER_CLOSE_STORAGE_KEY),
+  );
+  const bsMaxGroupsDirtyRef = useRef(false);
+  const bsPosterInFlightRef = useRef(0);
+  const bsPosterSaveChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const saveBsPosterSettings = (patch: {
+    maxGroupsPerInstance?: number;
+    postToTimeline?: boolean;
+    closeWindowOnFinish?: boolean;
+  }) => {
+    bsPosterInFlightRef.current += 1;
+    const run = async () => {
+      try {
+        const next = await api.bluestacksAction('poster-settings', patch);
+        onBluestacksState?.(next);
+        return next;
+      } catch (e) {
+        reportErr(e);
+        return null;
+      } finally {
+        bsPosterInFlightRef.current = Math.max(0, bsPosterInFlightRef.current - 1);
+      }
+    };
+    const chained = bsPosterSaveChainRef.current.then(run, run);
+    bsPosterSaveChainRef.current = chained;
+    return chained;
+  };
+  const updateBsPostTimeline = (next: boolean) => {
+    setBsPostTimeline(next);
+    void saveBsPosterSettings({ postToTimeline: next });
+  };
   const updateBsCloseWindow = (next: boolean) => {
     setBsCloseWindow(next);
     writeStoredFlag(BS_POSTER_CLOSE_STORAGE_KEY, next);
+    void saveBsPosterSettings({ closeWindowOnFinish: next });
   };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -165,6 +201,17 @@ export function GroupPosterPage(p: {
       setSettings(state.settings);
     }
   }, [state?.settings]);
+  const bsPosterSettings = bluestacksState?.posterSettings;
+  useEffect(() => {
+    if (!bsPosterSettings || bsPosterInFlightRef.current > 0) return;
+    if (!bsMaxGroupsDirtyRef.current) setBsMaxGroups(bsPosterSettings.maxGroupsPerInstance);
+    setBsPostTimeline(bsPosterSettings.postToTimeline);
+    setBsCloseWindow(bsPosterSettings.closeWindowOnFinish);
+  }, [
+    bsPosterSettings?.maxGroupsPerInstance,
+    bsPosterSettings?.postToTimeline,
+    bsPosterSettings?.closeWindowOnFinish,
+  ]);
   useEffect(() => {
     if (!modal) return;
     const onKey = (e: KeyboardEvent) => {
@@ -398,7 +445,16 @@ export function GroupPosterPage(p: {
                     defaultValue={3}
                     disabled={busy || isRunning}
                     value={bsMaxGroups}
-                    onCommit={setBsMaxGroups}
+                    onChange={(val) => {
+                      bsMaxGroupsDirtyRef.current = true;
+                      setBsMaxGroups(val);
+                    }}
+                    onCommit={(val) => {
+                      bsMaxGroupsDirtyRef.current = false;
+                      setBsMaxGroups(val);
+                      if (val !== bsPosterSettings?.maxGroupsPerInstance)
+                        return saveBsPosterSettings({ maxGroupsPerInstance: val });
+                    }}
                   />
                   <span>组</span>
                 </label>
@@ -408,7 +464,7 @@ export function GroupPosterPage(p: {
                     label="同时发时间线"
                     checked={bsPostTimeline}
                     disabled={busy || isRunning}
-                    onCheckedChange={setBsPostTimeline}
+                    onCheckedChange={updateBsPostTimeline}
                   />
                 </span>
                 <span

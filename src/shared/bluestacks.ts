@@ -50,6 +50,47 @@ export const BluestacksBatchLoginItemStatus = z.enum([
   'stopped',
 ]);
 export type BluestacksBatchLoginItemStatus = z.infer<typeof BluestacksBatchLoginItemStatus>;
+export const BluestacksLoginAccountStatus = z.enum([
+  'idle',
+  'running',
+  'succeeded',
+  'skipped',
+  'verification',
+  'restricted',
+  'failed',
+  'stopped',
+]);
+export type BluestacksLoginAccountStatus = z.infer<typeof BluestacksLoginAccountStatus>;
+export interface BluestacksLoginAccountSummary {
+  instanceId: string;
+  hasAccount: boolean;
+  maskedAccount: string;
+  hasPassword: boolean;
+  hasTotp: boolean;
+  lastLoginStatus: BluestacksLoginAccountStatus;
+  lastLoginError: string | null;
+  lastAttemptAt: number | null;
+  updatedAt: number;
+}
+export interface BluestacksLoginAccountEditable extends BluestacksLoginAccountSummary {
+  account: string;
+  password: string;
+  totpSecret: string;
+  lastLoggedInAccount: string;
+}
+export const UpsertBluestacksLoginAccountsInput = strictObj({
+  items: z
+    .array(
+      strictObj({
+        instanceId: Id,
+        account: trimMax(200),
+        password: sMax(200),
+        totpSecret: OptTotpSecret,
+      }),
+    )
+    .min(1)
+    .max(200),
+});
 export const StartBluestacksBatchLoginInput = strictObj({
   items: z
     .array(
@@ -58,16 +99,18 @@ export const StartBluestacksBatchLoginInput = strictObj({
         account: trimReq(200),
         password: sReq(200),
         totpSecret: OptTotpSecret,
+        forceClearAndRelogin: boolF,
       }),
     )
     .min(1)
     .max(200),
-  maxConcurrency: intRange(1, 10).default(3),
+  maxConcurrency: intRange(1, 10).default(2),
   autoLaunch: boolT,
   autoInstallApk: boolT,
   ifAlreadyLoggedIn: BluestacksLoginExistingPolicy.default('skip'),
   saveLoginInfo: boolT,
   closeOnFinish: boolT,
+  keepOpenOnVerification: boolF,
 });
 export type StartBluestacksBatchLoginInput = z.infer<typeof StartBluestacksBatchLoginInput>;
 interface BluestacksRunBase<T> {
@@ -125,23 +168,33 @@ const ACCOUNT_LABEL_RE =
     /^(?:totp|2fa|二步验证|双重验证|双重验证码|验证密钥|密钥|验证码密钥|secret|otp|fa|2fa密钥|totp密钥)\s*[:：]\s*(.+)$/i;
 function splitDelimitedLine(line: string): string[] | null {
   for (const sep of ['\t', '----', '|', ';']) if (line.includes(sep)) return line.split(sep);
-  if (!line.includes(',')) return null;
-  const out: string[] = [];
-  let current = '',
-    inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        current += '"';
-        i++;
-      } else inQuotes = !inQuotes;
-    } else if (ch === ',' && !inQuotes) {
-      out.push(current);
-      current = '';
-    } else current += ch;
+  if (line.includes(',')) {
+    const out: string[] = [];
+    let current = '',
+      inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          current += '"';
+          i++;
+        } else inQuotes = !inQuotes;
+      } else if (ch === ',' && !inQuotes) {
+        out.push(current);
+        current = '';
+      } else current += ch;
+    }
+    return (out.push(current), out);
   }
-  return (out.push(current), out);
+  const ws = line.split(/\s+/).filter(Boolean);
+  if (ws.length >= 2 && (ws[0]?.includes('@') || /^\+?\d{6,}$/.test(ws[0] ?? ''))) {
+    if (ws.length === 2) return [ws[0] ?? '', ws[1] ?? ''];
+    const joinedTotp = ws.slice(2).join('');
+    if (ws.length === 3 || isValidTotpSecret(joinedTotp)) {
+      return [ws[0] ?? '', ws[1] ?? '', joinedTotp];
+    }
+  }
+  return null;
 }
 export function parseBatchLoginText(raw: string): {
   entries: Array<{ lineNumber: number; account: string; password: string; totpSecret: string }>;
@@ -242,6 +295,129 @@ export function parseBatchLoginText(raw: string): {
     pushEntry(lineNum, account, password, rawTotp, `第 3 列 ${TOTP_ERR_MSG}`);
   }
   return (flushBlock(), { entries, errors });
+}
+export type GridPasteColumn = 'account' | 'password' | 'totpSecret';
+export type GridPasteRowPatch = Partial<{ account: string; password: string; totpSecret: string }>;
+export type GridPasteResult =
+  | { kind: 'passthrough' }
+  | {
+      kind: 'matrix';
+      rows: GridPasteRowPatch[];
+      errors: Array<{ lineNumber: number; reason: string }>;
+    };
+export function parseGridPasteText(raw: string, startCol: GridPasteColumn): GridPasteResult {
+  const normalized = raw.replace(/\r\n?/g, '\n');
+  const trimmedEnd = normalized.replace(/\n+$/g, '');
+  if (!trimmedEnd.trim()) return { kind: 'passthrough' };
+  const isMultiLine = trimmedEnd.includes('\n');
+  if (!isMultiLine) {
+    const single = trimmedEnd.trim();
+    if (startCol === 'totpSecret') return { kind: 'passthrough' };
+    if (startCol === 'password') {
+      if (!trimmedEnd.includes('\t')) return { kind: 'passthrough' };
+      const [pw = '', totp = ''] = trimmedEnd.split('\t');
+      const totpClean = totp.trim();
+      const errors =
+        totpClean && !isValidTotpSecret(totpClean) ? [{ lineNumber: 1, reason: TOTP_ERR_MSG }] : [];
+      return {
+        kind: 'matrix',
+        rows: [
+          {
+            password: pw,
+            ...(totpClean && isValidTotpSecret(totpClean)
+              ? { totpSecret: normalizeTotpSecret(totpClean) }
+              : {}),
+          },
+        ],
+        errors,
+      };
+    }
+    const parsedSingle = parseBatchLoginText(single);
+    const e = parsedSingle.entries[0];
+    if (e && parsedSingle.entries.length === 1 && parsedSingle.errors.length === 0) {
+      return {
+        kind: 'matrix',
+        rows: [
+          {
+            account: e.account,
+            password: e.password,
+            ...(e.totpSecret ? { totpSecret: e.totpSecret } : {}),
+          },
+        ],
+        errors: [],
+      };
+    }
+    return { kind: 'passthrough' };
+  }
+  const nonEmptyLines = trimmedEnd
+    .split('\n')
+    .map((l) => l.replace(/\r$/, ''))
+    .filter((l) => l.trim().length > 0);
+  if (!nonEmptyLines.length) return { kind: 'passthrough' };
+  if (startCol === 'account') {
+    const parsed = parseBatchLoginText(trimmedEnd);
+    if (parsed.entries.length > 0 && parsed.errors.length === 0) {
+      return {
+        kind: 'matrix',
+        rows: parsed.entries.map((e) => ({
+          account: e.account,
+          password: e.password,
+          ...(e.totpSecret ? { totpSecret: e.totpSecret } : {}),
+        })),
+        errors: [],
+      };
+    }
+    const isPlainColumn = nonEmptyLines.every((l) => splitDelimitedLine(l.trim()) === null);
+    if (isPlainColumn && parsed.entries.length === 0) {
+      return {
+        kind: 'matrix',
+        rows: nonEmptyLines.map((l) => ({ account: l.trim() })),
+        errors: [],
+      };
+    }
+    return {
+      kind: 'matrix',
+      rows: parsed.entries.map((e) => ({
+        account: e.account,
+        password: e.password,
+        ...(e.totpSecret ? { totpSecret: e.totpSecret } : {}),
+      })),
+      errors: parsed.errors,
+    };
+  }
+  if (startCol === 'password') {
+    const rows: GridPasteRowPatch[] = [];
+    const errors: Array<{ lineNumber: number; reason: string }> = [];
+    nonEmptyLines.forEach((line, idx) => {
+      if (line.includes('\t')) {
+        const [pw = '', totp = ''] = line.split('\t');
+        const totpTrim = totp.trim();
+        if (totpTrim && !isValidTotpSecret(totpTrim)) {
+          errors.push({ lineNumber: idx + 1, reason: TOTP_ERR_MSG });
+        }
+        rows.push({
+          password: pw,
+          ...(totpTrim && isValidTotpSecret(totpTrim)
+            ? { totpSecret: normalizeTotpSecret(totpTrim) }
+            : {}),
+        });
+      } else {
+        rows.push({ password: line });
+      }
+    });
+    return { kind: 'matrix', rows, errors };
+  }
+  const rows: GridPasteRowPatch[] = [];
+  const errors: Array<{ lineNumber: number; reason: string }> = [];
+  nonEmptyLines.forEach((line, idx) => {
+    const rawTotp = line.trim();
+    if (!isValidTotpSecret(rawTotp)) {
+      errors.push({ lineNumber: idx + 1, reason: TOTP_ERR_MSG });
+    } else {
+      rows.push({ totpSecret: normalizeTotpSecret(rawTotp) });
+    }
+  });
+  return { kind: 'matrix', rows, errors };
 }
 export const BluestacksHealthCategory = z.enum([
   'healthy',
@@ -448,6 +624,14 @@ export const BluestacksFolderSchema = strictObj({
   sortOrder: z.number().int(),
 });
 export type BluestacksFolder = z.infer<typeof BluestacksFolderSchema>;
+export function normalizeLocalPathInput(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  let cur = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  while (cur.length > 0 && /^["'“”‘’]|["'“”‘’]$/.test(cur)) {
+    cur = cur.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
+  }
+  return cur || null;
+}
 const OptPath = trimMax(500).nullable(),
   OptApkPath = trimMax(600).nullable();
 export interface BluestacksRuntimeConfig {
@@ -459,6 +643,9 @@ export interface BluestacksRuntimeConfig {
   playerReady: boolean;
   apkPath?: string | null;
   detectedApkPath?: string | null;
+  effectiveApkPath?: string | null;
+  apkReady?: boolean;
+  apkPathInvalid?: boolean;
 }
 export const UpdateBluestacksPathsInput = strictObj({
   installDir: OptPath.optional(),
@@ -469,6 +656,7 @@ export type UpdateBluestacksPathsInput = z.infer<typeof UpdateBluestacksPathsInp
 const bsIds = z.array(Id).min(1).max(200),
   bsTargetIds = z.array(GroupIdString).min(1).max(500);
 export const BluestacksInstanceIdsInput = strictObj({ instanceIds: bsIds });
+export const DeleteBluestacksLoginAccountsInput = strictObj({ instanceIds: bsIds });
 export const BluestacksShowInstanceInput = strictObj({ instanceId: Id });
 export const BluestacksArrangeWindowsInput = strictObj({
   instanceIds: z.array(Id).max(200).optional(),
@@ -497,6 +685,8 @@ export const BluestacksLoginInput = strictObj({
   totpSecret: OptTotpSecret,
   saveLoginInfo: z.boolean().optional(),
   ifAlreadyLoggedIn: BluestacksLoginExistingPolicy.optional(),
+  autoInstallApk: boolT,
+  closeOnFinish: boolF,
 });
 export type BluestacksLoginInput = z.infer<typeof BluestacksLoginInput>;
 export const BluestacksQuickActiveStepType = z.enum([
@@ -543,10 +733,32 @@ export const StartBluestacksPosterInput = strictObj({
   closeWindowOnFinish: boolF,
 }).refine((v) => v.groupIds.length > 0 || v.postToTimeline, '请至少选择一个目标小组或开启发时间线');
 export type StartBluestacksPosterInput = z.infer<typeof StartBluestacksPosterInput>;
+export const BluestacksInviterSettings = strictObj({
+  invitesPerGroup: intRange(1, 200).default(50),
+  closeWindowOnFinish: boolF,
+});
+export type BluestacksInviterSettings = z.infer<typeof BluestacksInviterSettings>;
+export const BluestacksInviterSettingsPatch = strictObj({
+  invitesPerGroup: intRange(1, 200).optional(),
+  closeWindowOnFinish: optBool,
+});
+export type BluestacksInviterSettingsPatch = z.infer<typeof BluestacksInviterSettingsPatch>;
+export const BluestacksPosterSettings = strictObj({
+  maxGroupsPerInstance: intRange(1, 50).default(3),
+  postToTimeline: boolF,
+  closeWindowOnFinish: boolF,
+});
+export type BluestacksPosterSettings = z.infer<typeof BluestacksPosterSettings>;
+export const BluestacksPosterSettingsPatch = strictObj({
+  maxGroupsPerInstance: intRange(1, 50).optional(),
+  postToTimeline: optBool,
+  closeWindowOnFinish: optBool,
+});
+export type BluestacksPosterSettingsPatch = z.infer<typeof BluestacksPosterSettingsPatch>;
 export const StartBluestacksInviterInput = strictObj({
   instanceIds: bsIds,
   groupIds: bsTargetIds,
-  invitesPerGroup: intRange(1, 50).default(5),
+  invitesPerGroup: intRange(1, 200).default(50),
   closeWindowOnFinish: boolF,
 });
 export type StartBluestacksInviterInput = z.infer<typeof StartBluestacksInviterInput>;
@@ -598,6 +810,8 @@ export interface BluestacksState {
   config: BluestacksRuntimeConfig;
   bumperSettings: BumperSettings;
   pageBumperSettings: BumperSettings;
+  inviterSettings?: BluestacksInviterSettings;
+  posterSettings?: BluestacksPosterSettings;
   running: boolean;
   pageBumperRunning: boolean;
   activeRunning?: boolean;
@@ -622,6 +836,7 @@ export interface BluestacksState {
   total: number;
   pageTotal: number;
   batchLogin?: BluestacksBatchLoginState | null;
+  loginAccounts?: Record<string, BluestacksLoginAccountSummary>;
   healthCheck?: BluestacksHealthCheckState | null;
   riskLimitSettings?: BluestacksRiskLimitSettings;
   dailyUsage?: BluestacksDailyUsageOverview;

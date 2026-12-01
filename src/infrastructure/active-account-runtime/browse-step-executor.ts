@@ -1,31 +1,20 @@
 import { createHash } from 'node:crypto';
 import { sleepAbortable } from '../../application/workboard.js';
-import { FRIENDS_EXHAUSTED_CURSOR } from '../../domain/tasks.js';
-import type { Step } from '../../shared/contracts.js';
 import { devDiag } from '../../shared/dev-diagnostics.js';
 import {
   classifyFacebookAbnormalUrl,
   facebookBrowseSurfaceForStep,
   facebookFeedDetourEnabled,
-  facebookFeedDetourURL,
   facebookFriendsRouteMatches,
   facebookMarketplaceItemURL,
   facebookMarketplaceUnavailableURL,
-  facebookPageDirectURL,
   facebookPostStoryLandingURL,
-  facebookSearchPagesURL,
   FACEBOOK_BROWSE_DIALOG_DISMISS_CSS,
-  FACEBOOK_BROWSE_LIKE_CSS,
-  FACEBOOK_DETOUR_LINK_ATTR,
-  FACEBOOK_FRIEND_ADD_CSS,
-  FACEBOOK_FRIEND_CONFIRM_CSS,
-  FACEBOOK_GROUP_JOIN_CSS,
   FACEBOOK_REEL_NEXT_CSS,
   MARKETPLACE_HOME,
 } from '../../shared/facebook-browse-route.js';
 import type { Plan, Progress, StepInstance } from '../../shared/task-contracts.js';
 import type { BrowserSessionLease } from '../browser-session-lease.js';
-import type { BrowsePage } from '../facebook-browse-reader.js';
 import type { WorkspaceStorePort } from '../persistence-port.js';
 import {
   clickSelector,
@@ -34,6 +23,19 @@ import {
   navigateBrowseUrl,
   readBrowsePageSafely,
 } from './browse-dom-helpers.js';
+import {
+  handleBrowseLike,
+  handleFeedDetour,
+  handleFriendsSurface,
+  handleGroupsSurface,
+  handleMarketplaceSurface,
+  jitterCooldownMs,
+  safeUrlPath,
+  type BrowseIterationState,
+  type BrowseSurfaceStepContext,
+  type FeedDetourState,
+  type GroupsStepState,
+} from './browse-surface-handlers.js';
 import {
   createSessionNavContext,
   navigateViaFacebookUI,
@@ -50,56 +52,18 @@ import {
   humanHoverAndClick,
   humanSmoothScroll,
   peekFriendStory,
-  peekMarketplaceCategoryOrGallery,
   peekPostPhotoLightbox,
-  performMixedReactionLike,
   safeCloseTopDialog,
   scrollActiveMainFallback,
   toggleReelFollowingTab,
   trySharePostToStory,
 } from './human-motion-and-micro-actions.js';
 
-interface FeedDetourState {
-  phase: 'home' | 'search' | 'detour';
-  detourUrl?: string;
-  detourStartedAt?: number;
-  detourDurationMs?: number;
-  nextDetourCooldownMs: number;
-  lastDetourEndedAt: number;
-  searchTargetIndex: number;
-  searchEnteredAt?: number;
-  searchExhausted: boolean;
-  failedSearchIndices: Set<number>;
-  visitedUrls: Set<string>;
-  evaluatedHomeContentIds: Set<string>;
-}
-
-interface GroupsStepState {
-  mode: 'mixed' | 'feed_only' | 'my_groups' | 'discover';
-  phase: 'feed' | 'my_groups' | 'discover';
-  visitTarget: number;
-  maxJoins: number;
-  knownJoinedGroups: Map<string, { url: string; id: string; name: string }>;
-  visitedGroupIds: Set<string>;
-  checkedJoinsPage: boolean;
-  phaseStartedAt: number;
-  phaseDwellMs: number;
-  discoverAttempts: number;
-}
-
 const isTransientContextError = (err: unknown): boolean =>
   /Execution context was destroyed|Cannot find context|frame was detached/i.test(
     err instanceof Error ? err.message : String(err ?? ''),
   );
 const hashKey = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
-const jitterDetourMs = (baseSeconds?: number) => {
-  const baseMs = (baseSeconds ?? 25) * 1000;
-  return Math.max(8_000, Math.round(baseMs * (0.75 + Math.random() * 0.5)));
-};
-const jitterCooldownMs = (mode: string) =>
-  mode === 'home'
-    ? 16_000 + Math.floor(Math.random() * 18_000)
-    : 6_000 + Math.floor(Math.random() * 8_000);
 
 async function navigateSpaOrFallback(
   lease: BrowserSessionLease,
@@ -118,205 +82,6 @@ async function navigateSpaOrFallback(
     planId: plan.id,
     stepId,
   });
-}
-
-async function handleFeedDetour(
-  plan: Plan,
-  stepId: string,
-  spec: Extract<Step, { type: 'feed' }>,
-  lease: BrowserSessionLease,
-  page: BrowsePage,
-  detour: FeedDetourState,
-  sessionCtx: SessionNavContext,
-  humanization: 'standard' | 'light' | 'off',
-  contentId: string,
-  dwell: number,
-  dwellTargetMs: number,
-  now: number,
-): Promise<boolean> {
-  let parsedPath = '';
-  try {
-    parsedPath = new URL(page.url).pathname;
-  } catch {
-    return false;
-  }
-  const isSearchPages = /^\/search\/pages\/?$/i.test(parsedPath);
-  const isDetourTimeline = !isSearchPages && facebookFeedDetourURL(page.url);
-  const detourDurationMs = detour.detourDurationMs ?? jitterDetourMs(spec.detourDwellSeconds);
-
-  const openDetourUrl = async (url: string) => {
-    if (humanization !== 'off') {
-      const escaped = url.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-      await navigateSpaOrFallback(
-        lease,
-        plan,
-        stepId,
-        sessionCtx,
-        {
-          kind: 'selector',
-          selector: `a[${FACEBOOK_DETOUR_LINK_ATTR}="${escaped}"]`,
-          fallbackUrl: url,
-        },
-        url,
-      );
-    } else {
-      await navigateBrowseUrl(lease, url);
-    }
-  };
-
-  if (spec.feedMode === 'search_pages' && !detour.searchExhausted && spec.targetPages?.length) {
-    const targets = spec.targetPages;
-    const curIdx = detour.searchTargetIndex % targets.length;
-    const activeTarget = targets[curIdx];
-    const nextSearchTarget = async (skipCurrent: boolean) => {
-      for (let i = 1; i <= targets.length; i++) {
-        const nextIdx = (curIdx + i) % targets.length;
-        const t = targets[nextIdx];
-        if (!detour.failedSearchIndices.has(nextIdx) && t && (!skipCurrent || nextIdx !== curIdx)) {
-          detour.searchTargetIndex = nextIdx;
-          detour.phase = 'search';
-          detour.detourStartedAt = undefined;
-          detour.detourDurationMs = undefined;
-          const searched = await performNaturalSearch(
-            lease.execOp,
-            lease.page,
-            lease.guard,
-            lease.signal,
-            'global',
-            t.name,
-          ).catch(() => false);
-          const onSearchPages = (() => {
-            if (!searched || typeof lease.page.url !== 'function') return false;
-            try {
-              const u = new URL(lease.page.url());
-              return (
-                u.origin === 'https://www.facebook.com' &&
-                /^\/search\/pages\/?$/i.test(u.pathname) &&
-                Boolean(u.searchParams.get('q')?.trim())
-              );
-            } catch {
-              return false;
-            }
-          })();
-          if (!onSearchPages) {
-            await navigateBrowseUrl(lease, facebookSearchPagesURL(t.name));
-          }
-          return true;
-        }
-      }
-      return false;
-    };
-    const enterDetour = async (url: string) => {
-      detour.phase = 'detour';
-      detour.detourUrl = url;
-      detour.detourStartedAt = now;
-      detour.detourDurationMs = jitterDetourMs(spec.detourDwellSeconds);
-      await navigateBrowseUrl(lease, url);
-      return true;
-    };
-    if (isSearchPages && activeTarget) {
-      detour.searchEnteredAt ??= now;
-      const searchElapsed = now - detour.searchEnteredAt;
-      const matches = page.searchPageMatches ?? [];
-      const tName = activeTarget.name.trim().toLowerCase();
-      const tId = activeTarget.id?.trim().toLowerCase() ?? '';
-      const matched =
-        (tId ? matches.find((m) => m.id?.toLowerCase() === tId) : undefined) ??
-        matches.find((m) => m.name.trim().toLowerCase() === tName) ??
-        matches[0];
-      if (matched && searchElapsed >= 1500 + Math.floor(Math.random() * 900)) {
-        detour.searchEnteredAt = undefined;
-        return enterDetour(matched.url);
-      }
-      if (!matched && searchElapsed >= 4500 + Math.floor(Math.random() * 1400)) {
-        detour.searchEnteredAt = undefined;
-        const direct = activeTarget.id?.trim() ? facebookPageDirectURL(activeTarget.id) : '';
-        if (direct && facebookFeedDetourURL(direct)) return enterDetour(direct);
-        detour.failedSearchIndices.add(curIdx);
-        if (await nextSearchTarget(false)) return true;
-        detour.searchExhausted = true;
-        detour.phase = 'home';
-        await navigateSpaOrFallback(
-          lease,
-          plan,
-          stepId,
-          sessionCtx,
-          'home',
-          'https://www.facebook.com/',
-        );
-        return true;
-      }
-      return false;
-    }
-    if (isDetourTimeline) {
-      detour.detourStartedAt ??= now;
-      if (now - detour.detourStartedAt >= detourDurationMs && targets.length > 1)
-        return nextSearchTarget(true);
-      return false;
-    }
-  }
-  if (isDetourTimeline) {
-    detour.detourStartedAt ??= now;
-    if (now - detour.detourStartedAt >= detourDurationMs) {
-      detour.phase = 'home';
-      detour.detourUrl = undefined;
-      detour.detourStartedAt = undefined;
-      detour.detourDurationMs = undefined;
-      detour.lastDetourEndedAt = now;
-      detour.nextDetourCooldownMs = jitterCooldownMs(spec.feedMode ?? 'home');
-      await navigateSpaOrFallback(
-        lease,
-        plan,
-        stepId,
-        sessionCtx,
-        'home',
-        'https://www.facebook.com/',
-      );
-      return true;
-    }
-    return false;
-  }
-  if (
-    parsedPath === '/' &&
-    dwell >= Math.min(dwellTargetMs, 1800 + Math.floor(Math.random() * 1400)) &&
-    page.feedDetourTargets?.length &&
-    !detour.evaluatedHomeContentIds.has(contentId)
-  ) {
-    if (detour.evaluatedHomeContentIds.size >= 128) detour.evaluatedHomeContentIds.clear();
-    detour.evaluatedHomeContentIds.add(contentId);
-    const mode = spec.feedMode ?? 'home';
-    if (now - detour.lastDetourEndedAt < detour.nextDetourCooldownMs) return false;
-    const ownId = plan.accountId?.trim() ?? '';
-    const unvisited = page.feedDetourTargets.filter(
-      (t) =>
-        !detour.visitedUrls.has(t.url) &&
-        (!ownId || (!t.url.includes('id=' + ownId) && !t.url.endsWith('/' + ownId + '/'))),
-    );
-    const pick = <T>(arr: T[]) =>
-      arr.length ? arr[Math.floor(Math.random() * arr.length)] : undefined;
-    let picked: (typeof unvisited)[number] | undefined;
-    if (mode === 'random_profile') picked = pick(unvisited.filter((t) => t.kind === 'profile'));
-    else if (mode === 'random_page') picked = pick(unvisited.filter((t) => t.kind === 'page'));
-    else {
-      const profiles = unvisited.filter((t) => t.kind === 'profile');
-      const pagesList = unvisited.filter((t) => t.kind === 'page');
-      const pChance = (spec.randomProfileVisitChance ?? 0) / 100;
-      const gChance = (spec.randomPageVisitChance ?? 0) / 100;
-      if (profiles.length && pChance > 0 && Math.random() < pChance) picked = pick(profiles);
-      else if (pagesList.length && gChance > 0 && Math.random() < gChance) picked = pick(pagesList);
-    }
-    if (picked) {
-      detour.phase = 'detour';
-      detour.detourUrl = picked.url;
-      detour.detourStartedAt = now;
-      detour.detourDurationMs = jitterDetourMs(spec.detourDwellSeconds);
-      if (detour.visitedUrls.size >= 64) detour.visitedUrls.clear();
-      detour.visitedUrls.add(picked.url);
-      await openDetourUrl(picked.url);
-      return true;
-    }
-  }
-  return false;
 }
 
 export async function executeBrowseStep(
@@ -341,12 +106,6 @@ export async function executeBrowseStep(
       : 'standard';
 
   const targetDurationMs = spec.durationMinutes * 60_000;
-  let effectiveMs = step.progress.effectiveMilliseconds;
-  let likes = step.progress.likes;
-  let accepted = step.progress.accepted ?? 0;
-  let joinedGroups = step.progress.joinedGroups ?? 0;
-  let storyShares = step.progress.storyShares ?? 0;
-  let cursor = step.progress.cursor;
   let baseUrl = defaultBrowseUrl(spec);
   if (spec.type === 'marketplace' && spec.keyword.trim()) {
     const searchUrl = new URL('https://www.facebook.com/marketplace/search/');
@@ -354,21 +113,40 @@ export async function executeBrowseStep(
     baseUrl = searchUrl.href;
   }
 
+  let effectiveMs = step.progress.effectiveMilliseconds;
+  const state: BrowseIterationState = {
+    likes: step.progress.likes,
+    accepted: step.progress.accepted ?? 0,
+    joinedGroups: step.progress.joinedGroups ?? 0,
+    storyShares: step.progress.storyShares ?? 0,
+    cursor: step.progress.cursor,
+    dwellContentId: '',
+    browserLikeLimited: false,
+    lastLikeAt: -Infinity,
+    nextLikeGapMs: 6_500 + Math.floor(Math.random() * 5_500),
+    likeCooldownUntil: 0,
+    likeSkipCandidatesRemaining: 0,
+    consecutiveFailedLikes: 0,
+    consecutiveFailedFriends: 0,
+    gateLogsEmitted: 0,
+    evaluatedLikeIds: new Set<string>(),
+    evaluatedMicroIds: new Set<string>(),
+    viewedMarketplaceItems: new Set<string>(),
+  };
+  let toggledReelFollowing = false;
+
   const buildProgress = (): Progress => ({
     revision: step.progress.revision,
     effectiveMilliseconds: effectiveMs,
-    likes,
+    likes: state.likes,
     published: 0,
-    ...(spec.type === 'friends' ? { accepted } : {}),
-    ...(spec.type === 'groups' ? { joinedGroups } : {}),
-    ...(storyShares > 0 ? { storyShares } : {}),
-    cursor,
+    ...(spec.type === 'friends' ? { accepted: state.accepted } : {}),
+    ...(spec.type === 'groups' ? { joinedGroups: state.joinedGroups } : {}),
+    ...(state.storyShares > 0 ? { storyShares: state.storyShares } : {}),
+    cursor: state.cursor,
   });
 
-  const diag = (
-    event: string,
-    extra?: { level?: 'INFO' | 'WARN'; reason?: string; data?: Record<string, unknown> },
-  ) =>
+  const diag: BrowseSurfaceStepContext['diag'] = (event, extra) =>
     devDiag.record({
       level: extra?.level ?? 'INFO',
       category: 'TASK_RUNNER',
@@ -400,6 +178,20 @@ export async function executeBrowseStep(
     await safeNav(url);
     await sleepAbortable(ms, lease.signal);
   };
+  const navigateSpa = (
+    destination: FacebookSpaDestination,
+    fallbackUrl: string,
+    expectedUrlMatch?: RegExp,
+  ) =>
+    navigateSpaOrFallback(
+      lease,
+      plan,
+      step.id,
+      sessionCtx,
+      destination,
+      fallbackUrl,
+      expectedUrlMatch,
+    );
 
   const probeNavCapsSafely = async () => {
     try {
@@ -419,14 +211,7 @@ export async function executeBrowseStep(
   if (spec.type === 'feed' && spec.feedMode === 'search_pages' && spec.targetPages?.[0]) {
     await navAndSleep(baseUrl);
   } else {
-    const initialNav = await navigateSpaOrFallback(
-      lease,
-      plan,
-      step.id,
-      sessionCtx,
-      defaultSpaDestination(spec),
-      baseUrl,
-    );
+    const initialNav = await navigateSpa(defaultSpaDestination(spec), baseUrl);
     if (initialNav.status === 'unavailable') {
       diag('BROWSE_STEP_SKIPPED', { reason: initialNav.reason });
       return { kind: 'SKIPPED', reason: initialNav.reason };
@@ -460,49 +245,36 @@ export async function executeBrowseStep(
   let lastCheckpointAt = lastLoopAt;
   let lastProgressWrite = effectiveMs;
   let lastActivityFlushedMs = effectiveMs;
-  let lastActivityFlushedLikes = likes;
-  let lastActivityFlushedFriends = accepted;
-  let lastActivityFlushedGroupJoins = joinedGroups;
-  let browserLikeLimited = false;
+  let lastActivityFlushedLikes = state.likes;
+  let lastActivityFlushedFriends = state.accepted;
+  let lastActivityFlushedGroupJoins = state.joinedGroups;
   let stuckStartedAt = lastLoopAt;
   let totalStuckStartedAt = lastLoopAt;
   let recoverNavCount = 0;
   let blockedDismissAttempts = 0;
-  let dwellContentId = '';
   let dwellSince = lastLoopAt;
   let dwellTargetMs = 5_000;
   let dwellObservations = 0;
-  let lastLikeAt = -Infinity;
-  let nextLikeGapMs = 6_500 + Math.floor(Math.random() * 5_500);
-  let likeCooldownUntil = 0;
-  let likeSkipCandidatesRemaining = 0;
-  let consecutiveFailedLikes = 0;
-  let consecutiveFailedFriends = 0;
-  let gateLogsEmitted = 0;
   let lastReelScrollCheckKey = '';
   let lastReelScrollY = -1;
-  let toggledReelFollowing = false;
   let lastProgressSig = '';
   let stagnationSince = lastLoopAt;
   let lastStagnationRecoveryAt = 0;
   let stagnationRecoveryAttempt = 0;
-  const evaluatedLikeIds = new Set<string>();
-  const evaluatedMicroIds = new Set<string>();
-  const viewedMarketplaceItems = new Set<string>();
   const safeLeaseUrl = () => (typeof lease.page.url === 'function' ? lease.page.url() : '');
   const exitMarketplaceItem = async () => {
     await safeCloseTopDialog(lease);
     await sleepAbortable(450, lease.signal);
     if (facebookMarketplaceItemURL(safeLeaseUrl())) {
-      await navigateSpaOrFallback(lease, plan, step.id, sessionCtx, { kind: 'back' }, baseUrl);
+      await navigateSpa({ kind: 'back' }, baseUrl);
     }
     if (facebookMarketplaceItemURL(safeLeaseUrl())) {
-      await navigateSpaOrFallback(lease, plan, step.id, sessionCtx, 'marketplace', baseUrl);
+      await navigateSpa('marketplace', baseUrl);
     }
     if (facebookMarketplaceItemURL(safeLeaseUrl())) {
       await navAndSleep(baseUrl, 900);
     }
-    dwellContentId = '';
+    state.dwellContentId = '';
   };
 
   const feedDetour: FeedDetourState | null =
@@ -543,13 +315,15 @@ export async function executeBrowseStep(
 
   const flushProgress = async (force = false) => {
     const now = Date.now();
-    if (!force && now - lastCheckpointAt < 5_000 && effectiveMs === lastProgressWrite) return;
+    if (!force && now - lastCheckpointAt < 5_000 && effectiveMs === lastProgressWrite) {
+      return;
+    }
     lastCheckpointAt = now;
     lastProgressWrite = effectiveMs;
     const durDelta = Math.max(0, effectiveMs - lastActivityFlushedMs);
-    const likesDelta = Math.max(0, likes - lastActivityFlushedLikes);
-    const friendsDelta = Math.max(0, accepted - lastActivityFlushedFriends);
-    const groupJoinsDelta = Math.max(0, joinedGroups - lastActivityFlushedGroupJoins);
+    const likesDelta = Math.max(0, state.likes - lastActivityFlushedLikes);
+    const friendsDelta = Math.max(0, state.accepted - lastActivityFlushedFriends);
+    const groupJoinsDelta = Math.max(0, state.joinedGroups - lastActivityFlushedGroupJoins);
     if (durDelta > 0 || likesDelta > 0 || friendsDelta > 0 || groupJoinsDelta > 0) {
       try {
         await store.activityStats?.recordDailyActivity({
@@ -563,9 +337,9 @@ export async function executeBrowseStep(
           at: now,
         });
         lastActivityFlushedMs = effectiveMs;
-        lastActivityFlushedLikes = likes;
-        lastActivityFlushedFriends = accepted;
-        lastActivityFlushedGroupJoins = joinedGroups;
+        lastActivityFlushedLikes = state.likes;
+        lastActivityFlushedFriends = state.accepted;
+        lastActivityFlushedGroupJoins = state.joinedGroups;
       } catch {}
     }
     try {
@@ -582,12 +356,13 @@ export async function executeBrowseStep(
       const page = await readBrowsePageSafely(lease);
       if (!page) {
         if (now - totalStuckStartedAt > 90_000) throw Error('FACEBOOK_BROWSE_CONTEXT_STUCK');
-        if (contextRetryCount++ === 0 || contextRetryCount % 5 === 0)
+        if (contextRetryCount++ === 0 || contextRetryCount % 5 === 0) {
           diag('BROWSE_CONTEXT_RETRY', {
             level: 'INFO',
             reason: 'TRANSIENT_CONTEXT_LOST',
             data: { contextRetryCount },
           });
+        }
         await sleepAbortable(900, lease.signal);
         continue;
       }
@@ -603,14 +378,7 @@ export async function executeBrowseStep(
         return { kind: 'SKIPPED', reason: 'MARKETPLACE_UNAVAILABLE' };
       }
       if (facebookPostStoryLandingURL(page.url) && !page.blocked) {
-        await navigateSpaOrFallback(
-          lease,
-          plan,
-          step.id,
-          sessionCtx,
-          defaultSpaDestination(spec),
-          baseUrl,
-        );
+        await navigateSpa(defaultSpaDestination(spec), baseUrl);
         await sleepAbortable(900, lease.signal);
         continue;
       }
@@ -624,14 +392,7 @@ export async function executeBrowseStep(
         if (now - totalStuckStartedAt > 75_000) throw Error('FACEBOOK_BROWSE_ROUTE_TIMEOUT');
         const backoffMs = Math.min(30_000, 5_000 * Math.pow(2, recoverNavCount));
         if (now - stuckStartedAt >= backoffMs) {
-          const rec = await navigateSpaOrFallback(
-            lease,
-            plan,
-            step.id,
-            sessionCtx,
-            defaultSpaDestination(spec),
-            baseUrl,
-          );
+          const rec = await navigateSpa(defaultSpaDestination(spec), baseUrl);
           if (rec.status === 'unavailable') {
             diag('BROWSE_STEP_SKIPPED', { reason: rec.reason });
             return { kind: 'SKIPPED', reason: rec.reason };
@@ -667,14 +428,7 @@ export async function executeBrowseStep(
         const blockedBackoffMs = Math.min(30_000, 15_000 + recoverNavCount * 10_000);
         if (now - stuckStartedAt >= blockedBackoffMs) {
           await safeCloseTopDialog(lease);
-          const rec = await navigateSpaOrFallback(
-            lease,
-            plan,
-            step.id,
-            sessionCtx,
-            defaultSpaDestination(spec),
-            baseUrl,
-          );
+          const rec = await navigateSpa(defaultSpaDestination(spec), baseUrl);
           if (rec.status === 'navigated' && rec.method === 'already_there') {
             await navAndSleep(baseUrl, 900);
           }
@@ -715,8 +469,8 @@ export async function executeBrowseStep(
           ? page.contentKey || page.video?.source || page.url
           : page.contentKey || page.url + '|' + page.scrollY,
       );
-      if (contentId !== dwellContentId) {
-        dwellContentId = contentId;
+      if (contentId !== state.dwellContentId) {
+        state.dwellContentId = contentId;
         dwellSince = now;
         dwellObservations = 1;
         dwellTargetMs =
@@ -766,39 +520,24 @@ export async function executeBrowseStep(
         });
         if (attempt >= 2) {
           await safeCloseTopDialog(lease);
-          const isStuckMarketplaceSubroute = (() => {
-            if (spec.type !== 'marketplace') return false;
-            try {
-              return !/^\/marketplace\/?$/i.test(new URL(page.url).pathname);
-            } catch {
-              return false;
-            }
-          })();
+          const curPath = safeUrlPath(page.url);
+          const isStuckMarketplaceSubroute =
+            spec.type === 'marketplace' && Boolean(curPath) && !/^\/marketplace\/?$/i.test(curPath);
           if (isStuckMarketplaceSubroute) {
             baseUrl = MARKETPLACE_HOME;
-            const rec = await navigateSpaOrFallback(
-              lease,
-              plan,
-              step.id,
-              sessionCtx,
+            const rec = await navigateSpa(
               'marketplace',
               MARKETPLACE_HOME,
               /^https:\/\/www\.facebook\.com\/marketplace\/?(?:[?#].*)?$/i,
             );
-            if (rec.status === 'navigated' && rec.method === 'already_there') {
-              await navAndSleep(MARKETPLACE_HOME, 900);
-            } else if (safeLeaseUrl() === page.url) {
+            if (
+              (rec.status === 'navigated' && rec.method === 'already_there') ||
+              safeLeaseUrl() === page.url
+            ) {
               await navAndSleep(MARKETPLACE_HOME, 900);
             }
           } else {
-            const rec = await navigateSpaOrFallback(
-              lease,
-              plan,
-              step.id,
-              sessionCtx,
-              defaultSpaDestination(spec),
-              baseUrl,
-            );
+            const rec = await navigateSpa(defaultSpaDestination(spec), baseUrl);
             if (
               (rec.status === 'navigated' && rec.method === 'already_there') ||
               safeLeaseUrl() === page.url
@@ -809,7 +548,7 @@ export async function executeBrowseStep(
           stagnationSince = Date.now();
           lastStagnationRecoveryAt = 0;
           stagnationRecoveryAttempt = 0;
-          dwellContentId = '';
+          state.dwellContentId = '';
         } else {
           await safeCloseTopDialog(lease);
           if (facebookMarketplaceItemURL(safeLeaseUrl() || page.url)) {
@@ -832,451 +571,59 @@ export async function executeBrowseStep(
         continue;
       }
 
+      const ctx: BrowseSurfaceStepContext = {
+        store,
+        accountId: plan.accountId ?? '',
+        spec,
+        lease,
+        page,
+        humanization,
+        contentId,
+        dwell,
+        dwellTargetMs,
+        dwellObservations,
+        now,
+        state,
+        diag,
+        checkRisk,
+        flushProgress,
+        navigateSpa,
+        exitMarketplaceItem,
+      };
+
       if (spec.type === 'friends') {
-        const isAdd = spec.friendAction === 'add_suggested';
-        const btnCss = isAdd ? page.friendAddCSS : page.friendConfirmCSS;
-        const expectedCss = isAdd ? FACEBOOK_FRIEND_ADD_CSS : FACEBOOK_FRIEND_CONFIRM_CSS;
-        const beforeCount = isAdd
-          ? (page.friendSuggestedCount ?? 0)
-          : (page.friendPendingCount ?? 0);
-        if (
-          btnCss === expectedCss &&
-          dwell >= Math.min(dwellTargetMs, 2500) &&
-          consecutiveFailedFriends < 3
-        ) {
-          const risk = await checkRisk('active-friend');
-          if (!risk.allowed) {
-            diag('BROWSE_FRIEND_DAILY_LIMIT_SKIP', {
-              level: 'INFO',
-              reason: risk.reason ?? 'DAILY_RISK_LIMIT',
-              data: { friendAction: spec.friendAction },
-            });
-            await flushProgress(true);
-            return { kind: 'COMPLETED', progress: buildProgress() };
-          }
-          let friendClickOk = true;
-          const friendClick =
-            humanization === 'off'
-              ? clickSelector(lease, isAdd ? 'friend-add' : 'friend-confirm', expectedCss)
-              : humanHoverAndClick(lease, isAdd ? 'friend-add' : 'friend-confirm', expectedCss);
-          await friendClick.catch(() => {
-            friendClickOk = false;
-          });
-          let friendVerified = false;
-          if (friendClickOk) {
-            for (const waitMs of [900, 900]) {
-              await sleepAbortable(waitMs, lease.signal);
-              const afterFriend = await readBrowsePageSafely(lease);
-              if (!afterFriend) continue;
-              const afterBtnCss = isAdd ? afterFriend.friendAddCSS : afterFriend.friendConfirmCSS;
-              const afterCount = isAdd
-                ? (afterFriend.friendSuggestedCount ?? 0)
-                : (afterFriend.friendPendingCount ?? 0);
-              if (
-                afterFriend.contentKey !== page.contentKey ||
-                afterBtnCss !== expectedCss ||
-                afterCount < beforeCount
-              ) {
-                friendVerified = true;
-                break;
-              }
-            }
-          }
-          if (friendVerified) {
-            consecutiveFailedFriends = 0;
-            accepted =
-              spec.acceptMode === 'count' ? Math.min(spec.maxAccepts, accepted + 1) : accepted + 1;
-            await flushProgress(true);
-            if (spec.acceptMode === 'count' && accepted >= spec.maxAccepts)
-              return { kind: 'COMPLETED', progress: buildProgress() };
-          } else {
-            consecutiveFailedFriends += 1;
-            diag('BROWSE_FRIEND_ACTION_UNVERIFIED', {
-              level: 'WARN',
-              reason: friendClickOk ? 'POST_CLICK_STATE_UNCHANGED' : 'CLICK_FAILED',
-              data: { friendAction: spec.friendAction, beforeCount, consecutiveFailedFriends },
-            });
-            if (consecutiveFailedFriends >= 3) {
-              diag('BROWSE_FRIENDS_ENDED_EARLY', {
-                level: 'WARN',
-                reason: 'CONSECUTIVE_FRIEND_FAILURES',
-                data: { accepted, consecutiveFailedFriends },
-              });
-              await flushProgress(true);
-              return { kind: 'COMPLETED', progress: buildProgress() };
-            }
-            await humanSmoothScroll(lease, 260 + Math.floor(Math.random() * 140), {
-              allowBacktrack: false,
-            });
-          }
-          dwellContentId = '';
-          await sleepAbortable(900, lease.signal);
-          continue;
-        }
-        if (
-          (page.contentKey === 'FRIENDS_REQUESTS_EXHAUSTED' ||
-            page.contentKey === 'FRIENDS_SUGGESTIONS_EXHAUSTED') &&
-          dwell >= 6000 &&
-          dwellObservations >= 2
-        ) {
-          cursor = FRIENDS_EXHAUSTED_CURSOR;
-          await flushProgress(true);
+        if ((await handleFriendsSurface(ctx, spec)) === 'completed') {
           return { kind: 'COMPLETED', progress: buildProgress() };
         }
-        await sleepAbortable(1200, lease.signal);
         continue;
       }
-
       if (spec.type === 'groups' && groupsState) {
-        for (const g of page.joinedGroups ?? []) {
-          const k = g.id.toLowerCase();
-          if (!groupsState.knownJoinedGroups.has(k)) {
-            groupsState.knownJoinedGroups.set(k, g);
-          }
-        }
-        const curPath = (() => {
-          try {
-            return new URL(page.url).pathname;
-          } catch {
-            return '';
-          }
-        })();
-        const onDiscover = /^\/groups\/discover\/?$/i.test(curPath);
-        const onJoins = /^\/groups\/joins\/?$/i.test(curPath);
-        const phaseElapsed = now - groupsState.phaseStartedAt;
-
-        if (
-          groupsState.phase === 'feed' &&
-          groupsState.mode === 'mixed' &&
-          phaseElapsed >= groupsState.phaseDwellMs
-        ) {
-          if (groupsState.visitTarget > 0) {
-            groupsState.phase = 'my_groups';
-            groupsState.phaseStartedAt = now;
-            groupsState.phaseDwellMs = 16_000 + Math.floor(Math.random() * 14_000);
-          } else if (groupsState.maxJoins > 0 && joinedGroups < groupsState.maxJoins) {
-            groupsState.phase = 'discover';
-            groupsState.phaseStartedAt = now;
-            groupsState.phaseDwellMs = 30_000;
-            await navigateSpaOrFallback(
-              lease,
-              plan,
-              step.id,
-              sessionCtx,
-              'groups_discover',
-              'https://www.facebook.com/groups/discover/',
-            );
-            await sleepAbortable(1000, lease.signal);
-            continue;
-          }
-        }
-
-        if (groupsState.phase === 'my_groups') {
-          const needMoreGroups = groupsState.visitedGroupIds.size < groupsState.visitTarget;
-          const nextGroup = [...groupsState.knownJoinedGroups.values()].find(
-            (g) => !groupsState.visitedGroupIds.has(g.id.toLowerCase()),
-          );
-          const onSpecificGroup = /^\/groups\/(?!feed|discover|joins)[^/]+\/?$/i.test(curPath);
-          if (
-            needMoreGroups &&
-            nextGroup &&
-            (!onSpecificGroup || phaseElapsed >= groupsState.phaseDwellMs)
-          ) {
-            groupsState.visitedGroupIds.add(nextGroup.id.toLowerCase());
-            groupsState.phaseStartedAt = now;
-            groupsState.phaseDwellMs = 18_000 + Math.floor(Math.random() * 14_000);
-            await navigateSpaOrFallback(
-              lease,
-              plan,
-              step.id,
-              sessionCtx,
-              {
-                kind: 'group_target',
-                groupId: nextGroup.id,
-                groupName: nextGroup.name,
-                directUrl: nextGroup.url,
-              },
-              nextGroup.url,
-            );
-            dwellContentId = '';
-            await sleepAbortable(1100, lease.signal);
-            continue;
-          }
-          if (needMoreGroups && !nextGroup && !groupsState.checkedJoinsPage && !onJoins) {
-            groupsState.checkedJoinsPage = true;
-            await navigateSpaOrFallback(
-              lease,
-              plan,
-              step.id,
-              sessionCtx,
-              'groups_joins',
-              'https://www.facebook.com/groups/joins/',
-            );
-            await sleepAbortable(1100, lease.signal);
-            continue;
-          }
-          if (!needMoreGroups || !nextGroup) {
-            if (phaseElapsed >= groupsState.phaseDwellMs || !onSpecificGroup) {
-              if (
-                groupsState.mode === 'mixed' &&
-                groupsState.maxJoins > 0 &&
-                joinedGroups < groupsState.maxJoins
-              ) {
-                groupsState.phase = 'discover';
-                groupsState.phaseStartedAt = now;
-                groupsState.phaseDwellMs = 35_000;
-                await navigateSpaOrFallback(
-                  lease,
-                  plan,
-                  step.id,
-                  sessionCtx,
-                  'groups_discover',
-                  'https://www.facebook.com/groups/discover/',
-                );
-                await sleepAbortable(1000, lease.signal);
-                continue;
-              }
-              groupsState.phase = 'feed';
-              groupsState.phaseStartedAt = now;
-              groupsState.phaseDwellMs = 24_000;
-              await navigateSpaOrFallback(
-                lease,
-                plan,
-                step.id,
-                sessionCtx,
-                'groups',
-                'https://www.facebook.com/groups/feed/',
-              );
-              await sleepAbortable(1000, lease.signal);
-              continue;
-            }
-          }
-        }
-
-        if (groupsState.phase === 'discover') {
-          if (!onDiscover) {
-            await navigateSpaOrFallback(
-              lease,
-              plan,
-              step.id,
-              sessionCtx,
-              'groups_discover',
-              'https://www.facebook.com/groups/discover/',
-            );
-            await sleepAbortable(1000, lease.signal);
-            continue;
-          }
-          if (page.hasMembershipQuestionsDialog) {
-            await lease
-              .execOp('dismiss-group-questions', () => lease.page.keyboard.press('Escape'))
-              .catch(() => {});
-            await sleepAbortable(500, lease.signal);
-            continue;
-          }
-          if (
-            groupsState.maxJoins > 0 &&
-            joinedGroups < groupsState.maxJoins &&
-            groupsState.discoverAttempts < groupsState.maxJoins + 3 &&
-            page.groupJoinCSS === FACEBOOK_GROUP_JOIN_CSS &&
-            dwell >= 1500
-          ) {
-            const joinRisk = await checkRisk('group-join');
-            if (!joinRisk.allowed) {
-              diag('BROWSE_GROUP_JOIN_DAILY_LIMIT_SKIP', {
-                reason: joinRisk.reason ?? 'DAILY_RISK_LIMIT',
-              });
-              groupsState.discoverAttempts = groupsState.maxJoins + 3;
-            } else {
-              groupsState.discoverAttempts += 1;
-              let joinClickOk = true;
-              const joinClick =
-                humanization === 'off'
-                  ? clickSelector(lease, 'group-join', FACEBOOK_GROUP_JOIN_CSS)
-                  : humanHoverAndClick(lease, 'group-join', FACEBOOK_GROUP_JOIN_CSS);
-              await joinClick.catch(() => {
-                joinClickOk = false;
-              });
-              await sleepAbortable(1400, lease.signal);
-              const afterJoin = await readBrowsePageSafely(lease);
-              if (afterJoin?.hasMembershipQuestionsDialog || afterJoin?.blocked) {
-                if (afterJoin.dialogDismissCSS === FACEBOOK_BROWSE_DIALOG_DISMISS_CSS) {
-                  await clickSelector(
-                    lease,
-                    'dismiss-group-questions',
-                    FACEBOOK_BROWSE_DIALOG_DISMISS_CSS,
-                  ).catch(() => {});
-                }
-                await safeCloseTopDialog(lease);
-                diag('BROWSE_GROUP_JOIN_QUESTIONS_SKIPPED');
-                await sleepAbortable(600, lease.signal);
-              } else if (
-                joinClickOk &&
-                afterJoin &&
-                ((afterJoin.groupJoinCandidateCount ?? 0) < (page.groupJoinCandidateCount ?? 0) ||
-                  afterJoin.groupJoinCSS !== FACEBOOK_GROUP_JOIN_CSS ||
-                  afterJoin.contentKey !== page.contentKey)
-              ) {
-                joinedGroups += 1;
-                await flushProgress(true);
-                diag('BROWSE_GROUP_JOIN_CONFIRMED', {
-                  data: { joinedGroups, maxJoins: groupsState.maxJoins },
-                });
-              }
-              await humanSmoothScroll(lease, 340 + Math.floor(Math.random() * 220), {
-                allowBacktrack: false,
-              });
-              dwellContentId = '';
-              await sleepAbortable(1800 + Math.floor(Math.random() * 1200), lease.signal);
-              continue;
-            }
-          }
-          if (
-            groupsState.mode === 'mixed' &&
-            (joinedGroups >= groupsState.maxJoins ||
-              groupsState.discoverAttempts >= groupsState.maxJoins + 3 ||
-              phaseElapsed >= groupsState.phaseDwellMs)
-          ) {
-            groupsState.phase = 'feed';
-            groupsState.phaseStartedAt = now;
-            groupsState.phaseDwellMs = 30_000;
-            await navigateSpaOrFallback(
-              lease,
-              plan,
-              step.id,
-              sessionCtx,
-              'groups',
-              'https://www.facebook.com/groups/feed/',
-            );
-            await sleepAbortable(1000, lease.signal);
-            continue;
-          }
-        }
+        if ((await handleGroupsSurface(ctx, groupsState)) === 'continue') continue;
       }
-
       if (spec.type === 'feed' && feedDetour) {
-        if (
-          await handleFeedDetour(
-            plan,
-            step.id,
-            spec,
-            lease,
-            page,
-            feedDetour,
-            sessionCtx,
-            humanization,
-            contentId,
-            dwell,
-            dwellTargetMs,
-            now,
-          )
-        ) {
+        if (await handleFeedDetour(ctx, spec, feedDetour)) {
           await sleepAbortable(1200, lease.signal);
           continue;
         }
       }
-
       if (spec.type === 'marketplace') {
-        const detail = facebookMarketplaceItemURL(page.url);
-        if (detail) {
-          viewedMarketplaceItems.add(detail);
-          if (humanization !== 'off' && !evaluatedMicroIds.has(contentId)) {
-            evaluatedMicroIds.add(contentId);
-            if (Math.random() < (humanization === 'standard' ? 0.22 : 0.08)) {
-              await peekMarketplaceCategoryOrGallery(lease, 'gallery');
-            }
-          }
-          const itemDwellTarget =
-            page.recommendedDwellMs ?? 4_500 + Math.floor(Math.random() * 5_500);
-          if (dwell >= itemDwellTarget) {
-            await exitMarketplaceItem();
-            await sleepAbortable(850 + Math.floor(Math.random() * 700), lease.signal);
-            continue;
-          }
-        } else {
-          if (
-            humanization !== 'off' &&
-            !evaluatedMicroIds.has(contentId) &&
-            (page.marketplaceCategories?.length ?? 0) > 0
-          ) {
-            evaluatedMicroIds.add(contentId);
-            if (Math.random() < (humanization === 'standard' ? 0.14 : 0.05)) {
-              await peekMarketplaceCategoryOrGallery(lease, 'category');
-              await sleepAbortable(900, lease.signal);
-              continue;
-            }
-          }
-          const candidates = (page.marketplaceItems ?? []).filter(
-            (item) =>
-              facebookMarketplaceItemURL(item) === item && !viewedMarketplaceItems.has(item),
-          );
-          const listDwellTarget =
-            page.recommendedDwellMs ?? 3_500 + Math.floor(Math.random() * 4_000);
-          if (candidates.length === 0 && dwell >= Math.min(listDwellTarget, 2_500)) {
-            await humanSmoothScroll(lease, 460 + Math.floor(Math.random() * 220), {
-              allowBacktrack: false,
-            });
-            dwellContentId = '';
-            await sleepAbortable(850, lease.signal);
-            continue;
-          }
-          if (candidates.length > 0 && dwell >= listDwellTarget) {
-            const nextItem = candidates[Math.floor(Math.random() * candidates.length)];
-            if (nextItem) {
-              const itemPath = (() => {
-                try {
-                  return new URL(nextItem).pathname;
-                } catch {
-                  return '';
-                }
-              })();
-              await navigateSpaOrFallback(
-                lease,
-                plan,
-                step.id,
-                sessionCtx,
-                itemPath
-                  ? {
-                      kind: 'selector',
-                      selector: `a[href*="${itemPath}"]`,
-                      fallbackUrl: nextItem,
-                      expectedUrlMatch: /\/marketplace\/item\/\d+/,
-                    }
-                  : 'marketplace',
-                nextItem,
-              );
-              await sleepAbortable(900 + Math.floor(Math.random() * 700), lease.signal);
-              continue;
-            }
-          }
-        }
+        if ((await handleMarketplaceSurface(ctx)) === 'continue') continue;
       }
-
-      const curRoutePath = (() => {
-        try {
-          return new URL(page.url).pathname;
-        } catch {
-          return '';
-        }
-      })();
-      const isGroupsDiscoverRoute =
-        spec.type === 'groups' && /^\/groups\/discover\/?$/i.test(curRoutePath);
-      const isGroupsJoinsRoute =
-        spec.type === 'groups' && /^\/groups\/joins\/?$/i.test(curRoutePath);
 
       if (
         humanization !== 'off' &&
         (spec.type === 'feed' || spec.type === 'video' || spec.type === 'groups') &&
-        !isGroupsDiscoverRoute &&
-        !isGroupsJoinsRoute &&
+        !(
+          spec.type === 'groups' && /^\/groups\/(discover|joins)\/?$/i.test(safeUrlPath(page.url))
+        ) &&
         page.contentKey &&
-        !evaluatedMicroIds.has(contentId) &&
+        !state.evaluatedMicroIds.has(contentId) &&
         dwell >= 1200
       ) {
-        if (evaluatedMicroIds.size >= 256) evaluatedMicroIds.clear();
-        evaluatedMicroIds.add(contentId);
+        if (state.evaluatedMicroIds.size >= 256) state.evaluatedMicroIds.clear();
+        state.evaluatedMicroIds.add(contentId);
         const isStd = humanization === 'standard';
         const micro = page.microTargets;
-
         if (micro?.seeMoreCSS && Math.random() < (isStd ? 0.28 : 0.1)) {
           await expandSeeMore(lease, micro.seeMoreCSS);
         }
@@ -1331,184 +678,16 @@ export async function executeBrowseStep(
             diag,
           });
           if (shared) {
-            storyShares += 1;
+            state.storyShares += 1;
             await flushProgress(true);
           }
         }
       }
-
-      if (
-        !browserLikeLimited &&
-        (spec.type === 'feed' || spec.type === 'video' || spec.type === 'groups') &&
-        spec.maxLikes > 0 &&
-        likes < spec.maxLikes &&
-        dwell >=
-          Math.min(Math.round(dwellTargetMs * 0.5), 1400 + Math.floor(Math.random() * 600)) &&
-        (!page.contentKey || !evaluatedLikeIds.has(contentId))
-      ) {
-        if (evaluatedLikeIds.size >= 256) evaluatedLikeIds.clear();
-        if (page.contentKey) evaluatedLikeIds.add(contentId);
-        if (!page.contentKey || page.likeTarget?.css !== FACEBOOK_BROWSE_LIKE_CSS) {
-          if (gateLogsEmitted < 8) {
-            gateLogsEmitted += 1;
-            diag('BROWSE_LIKE_GATE', {
-              data: {
-                url: page.url,
-                hasContentKey: Boolean(page.contentKey),
-                hasLikeTargetCss: page.likeTarget?.css === FACEBOOK_BROWSE_LIKE_CSS,
-                liked: page.likeTarget?.liked ?? null,
-                likeCount: page.likeTarget?.likeCount ?? null,
-                sponsored: page.likeTarget?.sponsored ?? null,
-              },
-            });
-          }
-        } else {
-          if (likeSkipCandidatesRemaining > 0) likeSkipCandidatesRemaining -= 1;
-          else if (now >= likeCooldownUntil && now - lastLikeAt >= nextLikeGapMs) {
-            const target = page.likeTarget;
-            const sponsoredOk = !((spec.skipSponsored ?? true) && target.sponsored);
-            const countOk = target.likeCount >= spec.minLikeCount;
-            const textLower = target.text.toLowerCase();
-            const parseKw = (raw?: string) =>
-              (raw ?? '')
-                .split(/[,，\n]/)
-                .map((s) => s.trim().toLowerCase())
-                .filter(Boolean);
-            const includeList = parseKw(spec.includeKeywords);
-            const excludeList = parseKw(spec.excludeKeywords);
-            const includeOk =
-              includeList.length === 0 || includeList.some((kw) => textLower.includes(kw));
-            const excludeOk =
-              excludeList.length === 0 || !excludeList.some((kw) => textLower.includes(kw));
-            const notLiked =
-              !target.liked && !(await store.tasks.hasAccountLiked(lease.accountId, contentId));
-            const rolled = Math.random() < (spec.likeProbability ?? 35) / 100;
-            if (gateLogsEmitted < 8) {
-              gateLogsEmitted += 1;
-              diag('BROWSE_LIKE_GATE', {
-                data: {
-                  likes,
-                  maxLikes: spec.maxLikes,
-                  likeCount: target.likeCount,
-                  minLikeCount: spec.minLikeCount,
-                  liked: target.liked,
-                  sponsored: target.sponsored,
-                  sponsoredOk,
-                  countOk,
-                  includeOk,
-                  excludeOk,
-                  notLiked,
-                  rolled,
-                },
-              });
-            }
-            if (sponsoredOk && countOk && includeOk && excludeOk && notLiked && rolled) {
-              const cap = await checkRisk('active-like');
-              if (!cap.allowed) {
-                browserLikeLimited = true;
-                diag('BROWSE_LIKE_DAILY_LIMIT_SKIP', { reason: cap.reason ?? undefined });
-              } else {
-                lastLikeAt = now;
-                nextLikeGapMs = 6_500 + Math.floor(Math.random() * 5_500);
-                let clickErr: string | null = null;
-                let reactionUsed = 'like';
-                if (humanization === 'off') {
-                  await clickSelector(lease, 'browse-like', FACEBOOK_BROWSE_LIKE_CSS, {
-                    skipScrollIntoView: spec.type === 'video',
-                  }).catch((err) => {
-                    clickErr = err instanceof Error ? err.message : String(err ?? '');
-                  });
-                } else {
-                  const res = await performMixedReactionLike(
-                    lease,
-                    FACEBOOK_BROWSE_LIKE_CSS,
-                    spec.mixedReactions ?? true,
-                    { skipScrollIntoView: spec.type === 'video' },
-                  ).catch((err) => {
-                    clickErr = err instanceof Error ? err.message : String(err ?? '');
-                    return { clicked: false, usedReaction: 'like' };
-                  });
-                  reactionUsed = res.usedReaction;
-                }
-
-                let after: BrowsePage | null = null;
-                let verified = false;
-                if (!clickErr) {
-                  for (const pollMs of [900, 850, 850]) {
-                    await sleepAbortable(pollMs, lease.signal);
-                    after = await readBrowsePageSafely(lease);
-                    verified =
-                      after?.likeTarget?.liked === true ||
-                      Boolean(after?.likeTarget && after.likeTarget.likeCount > target.likeCount);
-                    if (verified) break;
-                  }
-                } else {
-                  await sleepAbortable(600, lease.signal);
-                  after = await readBrowsePageSafely(lease);
-                  verified =
-                    after?.likeTarget?.liked === true ||
-                    Boolean(after?.likeTarget && after.likeTarget.likeCount > target.likeCount);
-                }
-                if (verified) {
-                  await store.tasks.recordAccountLike(lease.accountId, contentId);
-                  likes += 1;
-                  consecutiveFailedLikes = 0;
-                  diag('BROWSE_LIKE_CONFIRMED', {
-                    data: {
-                      likes,
-                      maxLikes: spec.maxLikes,
-                      observedLikeCount: target.likeCount,
-                      reaction: reactionUsed,
-                    },
-                  });
-                  await flushProgress(true);
-                } else {
-                  consecutiveFailedLikes += 1;
-                  diag('BROWSE_LIKE_UNVERIFIED', {
-                    level: 'WARN',
-                    reason: clickErr ?? 'POST_CLICK_STATE_UNCHANGED',
-                    data: {
-                      beforeLiked: target.liked,
-                      beforeLikeCount: target.likeCount,
-                      afterLiked: after?.likeTarget?.liked ?? null,
-                      afterLikeCount: after?.likeTarget?.likeCount ?? null,
-                      afterHasLikeTarget: Boolean(after?.likeTarget),
-                      afterHasVideo: Boolean(after?.video),
-                      afterVisibleVideos: after?.structure?.visibleVideos ?? null,
-                      afterBlocked: after?.blocked ?? null,
-                      afterUrl: after?.url ?? null,
-                      afterContentKeySame: after ? after.contentKey === page.contentKey : null,
-                      consecutiveFailedLikes,
-                    },
-                  });
-                  if (consecutiveFailedLikes >= 3) {
-                    likeCooldownUntil = Date.now() + 60_000;
-                    likeSkipCandidatesRemaining = 2;
-                    consecutiveFailedLikes = 0;
-                    diag('BROWSE_LIKE_COOLDOWN', {
-                      level: 'WARN',
-                      reason: 'CONSECUTIVE_LIKE_FAILURES',
-                      data: { cooldownMs: 60_000, skipCandidates: 2 },
-                    });
-                  }
-                }
-                continue;
-              }
-            }
-          }
-        }
-      }
+      if ((await handleBrowseLike(ctx)) === 'continue') continue;
 
       if (spec.type === 'video' && page.video && (page.video.ended || dwell >= dwellTargetMs)) {
         if (page.scrollY >= 28_000) {
-          await navigateSpaOrFallback(
-            lease,
-            plan,
-            step.id,
-            sessionCtx,
-            'reels',
-            'https://www.facebook.com/reels/',
-          );
+          await navigateSpa('reels', 'https://www.facebook.com/reels/');
         } else if (page.nextReelCSS === FACEBOOK_REEL_NEXT_CSS) {
           const clickNext =
             humanization === 'off'
@@ -1545,7 +724,7 @@ export async function executeBrowseStep(
             }
           }
         }
-        dwellContentId = '';
+        state.dwellContentId = '';
         await sleepAbortable(900 + Math.floor(Math.random() * 600), lease.signal);
         continue;
       }
@@ -1569,17 +748,13 @@ export async function executeBrowseStep(
         } else {
           await humanSmoothScroll(lease, delta, { allowBacktrack: true });
         }
-        dwellContentId = '';
+        state.dwellContentId = '';
         await sleepAbortable(800 + Math.floor(Math.random() * 600), lease.signal);
         continue;
       }
 
       if (spec.type === 'video' && !page.video && page.videoEntry && page.videoEntry !== page.url) {
-        await navigateSpaOrFallback(
-          lease,
-          plan,
-          step.id,
-          sessionCtx,
+        await navigateSpa(
           {
             kind: 'selector',
             selector: `a[href*="/reel/"]`,

@@ -468,107 +468,126 @@ export async function dispatchPosterTask(
       await ctx.repo.saveTask?.(task);
     },
   });
-  for (const item of [...admitted.skippedBusy, ...admitted.skippedOffline]) {
-    const prev = ctx.profiles.get(item.profileId);
-    ctx.profiles.set(item.profileId, {
-      today: todayCounts[item.profileId] ?? prev?.today ?? 0,
-      session: prev?.session ?? 0,
-      status: launchFailureReasons.get(item.profileId) ?? item.reason,
-      running: false,
-    });
+  let admittedProfileIds: readonly string[] = admitted.admittedProfileIds;
+  const skippedBusy = [...admitted.skippedBusy];
+  let reservedProfileIds: string[] = [];
+  if (ctx.registry && admittedProfileIds.length) {
+    const reserved = await reserveAdmittedPosterProfiles(ctx, admittedProfileIds);
+    reservedProfileIds = reserved.reservedIds;
+    admittedProfileIds = reserved.reservedIds;
+    skippedBusy.push(...reserved.skippedBusy);
   }
-  const usableWorkerIds = [
-    ...new Set([...admitted.admittedProfileIds, ...admitted.alreadyRunningIds]),
-  ];
-  if (!usableWorkerIds.length) {
-    const firstLaunchFail = [...launchFailureReasons.values()][0];
-    const busyOnly = admitted.skippedBusy.length > 0 && !admitted.skippedOffline.length;
-    const failReason = busyOnly
-      ? (admitted.skippedBusy[0]?.reason ?? '所选浏览器正忙')
-      : firstLaunchFail
-        ? `失败 · ${firstLaunchFail.replace(/^跳过：\s*/, '')}`
-        : '失败 · 当前没有在线或可用的浏览器';
-    const nowMs = Date.now();
-    if (isScheduledTrigger && busyOnly && nowMs - task.createdAt < 30 * 60_000) {
-      return saveTaskPatch({
-        status: 'scheduled',
-        scheduledAt: nowMs + 60_000,
-        statusReason: `等待其他任务结束后自动重试（${failReason}）`,
+  let passedToLaunch = false;
+  try {
+    for (const item of [...skippedBusy, ...admitted.skippedOffline]) {
+      const prev = ctx.profiles.get(item.profileId);
+      ctx.profiles.set(item.profileId, {
+        today: todayCounts[item.profileId] ?? prev?.today ?? 0,
+        session: prev?.session ?? 0,
+        status: launchFailureReasons.get(item.profileId) ?? item.reason,
+        running: false,
       });
     }
-    return failTask(
-      failReason,
-      busyOnly
-        ? new ProductError('POSTER_PROFILES_BUSY', failReason, 409)
-        : new ProductError('POSTER_NO_READY_PROFILE', '所选浏览器不在线或正忙', 409),
-    );
-  }
-  if (!ctx.hasActiveExecution()) clearQueueAndPools(ctx, true);
-  else if (task.accountMode === 'all_online') ctx.allOnlineExcluded.clear();
-  if (preparedMaterial.localFilePath) ctx.sharedFiles.add(preparedMaterial.localFilePath);
-  for (const pid of admitted.alreadyRunningIds) {
-    const cur = ctx.profiles.get(pid);
-    if (cur) ctx.profiles.set(pid, { ...cur, session: 0 });
-  }
-  let effectiveTotalGroups = 0;
-  const allowedSet = task.accountMode === 'all_online' ? null : new Set(usableWorkerIds);
-  for (const gid of [...new Set(task.groupIds)]) {
-    const group = groupById.get(gid);
-    if (!group) continue;
-    if (await ctx.repo.hasGroupPostedMaterial(group.id, preparedMaterial.id)) {
-      task.skippedCount += 1;
-      continue;
-    }
-    const pairKey = `${group.id}::${preparedMaterial.id}`;
-    if (ctx.queuedKeys.has(pairKey)) {
-      const match = (item: { group: BumperTarget; material: PosterMaterial }) =>
-        item.group.id === group.id && item.material.id === preparedMaterial.id;
-      const existing = ctx.taskQueue.find(match) ?? [...ctx.inFlightByWorker.values()].find(match);
-      if (existing) {
-        (existing.taskIds ??= new Set()).add(task.id);
-        if (allowedSet === null || existing.allowedProfileIds === null)
-          existing.allowedProfileIds = null;
-        else if (existing.allowedProfileIds)
-          for (const pid of allowedSet) existing.allowedProfileIds.add(pid);
-        effectiveTotalGroups++;
+    const usableWorkerIds = [...new Set([...admittedProfileIds, ...admitted.alreadyRunningIds])];
+    if (!usableWorkerIds.length) {
+      const firstLaunchFail = [...launchFailureReasons.values()][0];
+      const busyOnly = skippedBusy.length > 0 && !admitted.skippedOffline.length;
+      const failReason = busyOnly
+        ? (skippedBusy[0]?.reason ?? '所选浏览器正忙')
+        : firstLaunchFail
+          ? `失败 · ${firstLaunchFail.replace(/^跳过：\s*/, '')}`
+          : '失败 · 当前没有在线或可用的浏览器';
+      const nowMs = Date.now();
+      if (isScheduledTrigger && busyOnly && nowMs - task.createdAt < 30 * 60_000) {
+        return saveTaskPatch({
+          status: 'scheduled',
+          scheduledAt: nowMs + 60_000,
+          statusReason: `等待其他任务结束后自动重试（${failReason}）`,
+        });
       }
-      continue;
+      return failTask(
+        failReason,
+        busyOnly
+          ? new ProductError('POSTER_PROFILES_BUSY', failReason, 409)
+          : new ProductError('POSTER_NO_READY_PROFILE', '所选浏览器不在线或正忙', 409),
+      );
     }
-    ctx.queuedKeys.add(pairKey);
-    ctx.taskQueue.push({
-      group,
-      material: preparedMaterial,
-      taskIds: new Set([task.id]),
-      allowedProfileIds: allowedSet ? new Set(allowedSet) : null,
-    });
-    effectiveTotalGroups++;
-  }
-  if (!effectiveTotalGroups) {
-    return saveTaskPatch({
-      status: 'completed',
-      totalGroups: 0,
-      statusReason: '已完成 · 所选小组均已发过该贴文，已自动跳过',
-      startedAt: Date.now(),
-      finishedAt: Date.now(),
-    });
-  }
-  ctx.runningTasks.set(task.id, task);
-  await saveTaskPatch(
-    {
-      status: 'running',
-      totalGroups: effectiveTotalGroups,
-      startedAt: Date.now(),
-      statusReason: `正在发送 (0/${effectiveTotalGroups})`,
-    },
-    `正在发帖 · 待发队列 ${ctx.taskQueue.length} 条`,
-  );
-  await launchPosterWorkers(ctx, admitted.admittedProfileIds, pendingLaunchSet, [
-    settings,
-    todayCounts,
-  ]);
-  if (pendingLaunchSet.size > 0) {
-    await Promise.resolve();
-    await Promise.resolve();
+    if (!ctx.hasActiveExecution()) clearQueueAndPools(ctx, true);
+    else if (task.accountMode === 'all_online') ctx.allOnlineExcluded.clear();
+    if (preparedMaterial.localFilePath) ctx.sharedFiles.add(preparedMaterial.localFilePath);
+    for (const pid of admitted.alreadyRunningIds) {
+      const cur = ctx.profiles.get(pid);
+      if (cur) ctx.profiles.set(pid, { ...cur, session: 0 });
+    }
+    let effectiveTotalGroups = 0;
+    const allowedSet = task.accountMode === 'all_online' ? null : new Set(usableWorkerIds);
+    for (const gid of [...new Set(task.groupIds)]) {
+      const group = groupById.get(gid);
+      if (!group) continue;
+      if (await ctx.repo.hasGroupPostedMaterial(group.id, preparedMaterial.id)) {
+        task.skippedCount += 1;
+        continue;
+      }
+      const pairKey = `${group.id}::${preparedMaterial.id}`;
+      if (ctx.queuedKeys.has(pairKey)) {
+        const match = (item: { group: BumperTarget; material: PosterMaterial }) =>
+          item.group.id === group.id && item.material.id === preparedMaterial.id;
+        const existing =
+          ctx.taskQueue.find(match) ?? [...ctx.inFlightByWorker.values()].find(match);
+        if (existing) {
+          (existing.taskIds ??= new Set()).add(task.id);
+          if (allowedSet === null || existing.allowedProfileIds === null)
+            existing.allowedProfileIds = null;
+          else if (existing.allowedProfileIds)
+            for (const pid of allowedSet) existing.allowedProfileIds.add(pid);
+          effectiveTotalGroups++;
+        }
+        continue;
+      }
+      ctx.queuedKeys.add(pairKey);
+      ctx.taskQueue.push({
+        group,
+        material: preparedMaterial,
+        taskIds: new Set([task.id]),
+        allowedProfileIds: allowedSet ? new Set(allowedSet) : null,
+      });
+      effectiveTotalGroups++;
+    }
+    if (!effectiveTotalGroups) {
+      return saveTaskPatch({
+        status: 'completed',
+        totalGroups: 0,
+        statusReason: '已完成 · 所选小组均已发过该贴文，已自动跳过',
+        startedAt: Date.now(),
+        finishedAt: Date.now(),
+      });
+    }
+    ctx.runningTasks.set(task.id, task);
+    await saveTaskPatch(
+      {
+        status: 'running',
+        totalGroups: effectiveTotalGroups,
+        startedAt: Date.now(),
+        statusReason: `正在发送 (0/${effectiveTotalGroups})`,
+      },
+      `正在发帖 · 待发队列 ${ctx.taskQueue.length} 条`,
+    );
+    passedToLaunch = true;
+    await launchPosterWorkers(
+      ctx,
+      admittedProfileIds,
+      pendingLaunchSet,
+      [settings, todayCounts],
+      reservedProfileIds,
+    );
+    if (pendingLaunchSet.size > 0) {
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+  } finally {
+    if (!passedToLaunch && reservedProfileIds.length) {
+      ctx.registry?.releaseReservation('group-poster', reservedProfileIds);
+    }
   }
 }
 export async function tickScheduledPosterTasks(
@@ -602,13 +621,58 @@ export async function tickScheduledPosterTasks(
           isAlreadyRunningInCurrentModule: (id) => ctx.isProfileRunning(id),
           isProfileBusyInRunner: (id) => ctx.runner.busy(id),
         });
-        if (admission.admittedProfileIds.length)
-          await launchPosterWorkers(ctx, admission.admittedProfileIds);
+        if (admission.admittedProfileIds.length) {
+          let toLaunch = admission.admittedProfileIds;
+          let reservedIds: string[] = [];
+          if (ctx.registry) {
+            const reserved = await reserveAdmittedPosterProfiles(ctx, toLaunch);
+            reservedIds = reserved.reservedIds;
+            toLaunch = reserved.reservedIds;
+            for (const item of reserved.skippedBusy) {
+              const prev = ctx.profiles.get(item.profileId);
+              ctx.profiles.set(item.profileId, {
+                today: prev?.today ?? 0,
+                session: prev?.session ?? 0,
+                status: item.reason,
+                running: false,
+              });
+            }
+          }
+          if (toLaunch.length) {
+            await launchPosterWorkers(ctx, toLaunch, undefined, undefined, reservedIds);
+          } else if (reservedIds.length) {
+            ctx.registry?.releaseReservation('group-poster', reservedIds);
+          }
+        }
       }
     }
   } finally {
     ctx.tickingSchedule = false;
   }
+}
+async function reserveAdmittedPosterProfiles(
+  ctx: PosterRuntimeContext,
+  profileIds: readonly string[],
+): Promise<{
+  reservedIds: string[];
+  skippedBusy: Array<{ profileId: string; reason: string; labels: string[] }>;
+}> {
+  if (!ctx.registry || !profileIds.length) {
+    return { reservedIds: [], skippedBusy: [] };
+  }
+  const { reservedIds, busyIds } = await ctx.registry.tryReserve('group-poster', profileIds);
+  const skippedBusy: Array<{ profileId: string; reason: string; labels: string[] }> = [];
+  for (const busyId of busyIds) {
+    const labels = await ctx.registry.busyModuleLabels([busyId], 'group-poster');
+    skippedBusy.push({
+      profileId: busyId,
+      reason: labels.length
+        ? `跳过：正在执行${labels.join(' / ')}任务`
+        : '跳过：当前浏览器正在执行其他任务',
+      labels,
+    });
+  }
+  return { reservedIds, skippedBusy };
 }
 async function launchPosterWorkers(
   ctx: PosterRuntimeContext,
@@ -618,13 +682,28 @@ async function launchPosterWorkers(
     Awaited<ReturnType<PosterRuntimeContext['repo']['settings']>>,
     Awaited<ReturnType<PosterRuntimeContext['repo']['todayCounts']>>,
   ],
+  reservedIds: readonly string[] = [],
 ) {
-  const [settings, todayCounts, ordered] = await Promise.all([
-    preset ? preset[0] : ctx.repo.settings(),
-    preset ? preset[1] : ctx.repo.todayCounts(),
-    sortTargetsOnlineFirst(ids, (id) => ctx.runner.ready(id)),
-  ]);
-  spawnPosterWorkers(ctx, ordered, settings, todayCounts, pendingLaunchSet);
+  let handedOff = false;
+  try {
+    const [settings, todayCounts, ordered] = await Promise.all([
+      preset ? preset[0] : ctx.repo.settings(),
+      preset ? preset[1] : ctx.repo.todayCounts(),
+      sortTargetsOnlineFirst(ids, (id) => ctx.runner.ready(id)),
+    ]);
+    spawnPosterWorkers(ctx, ordered, settings, todayCounts, pendingLaunchSet);
+    handedOff = true;
+    for (const pid of reservedIds) {
+      const workerPromise = ctx.workers.get(pid);
+      const release = () => ctx.registry?.releaseReservation('group-poster', [pid]);
+      if (workerPromise) void workerPromise.then(release, release);
+      else release();
+    }
+  } finally {
+    if (!handedOff && reservedIds.length) {
+      ctx.registry?.releaseReservation('group-poster', reservedIds);
+    }
+  }
 }
 export async function cancelPosterTask(ctx: PosterRuntimeContext, input: unknown): Promise<void> {
   ctx.assertAllowed();

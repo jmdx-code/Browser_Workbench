@@ -8,8 +8,6 @@ export type FeatureModuleId =
   | 'group-bumper'
   | 'page-bumper'
   | 'group-poster'
-  | 'sheets-groups'
-  | 'sheets-pages'
   | 'sheets-schedule'
   | 'sheets-records'
   | 'bluestacks-active'
@@ -19,8 +17,7 @@ export type FeatureModuleId =
   | 'bluestacks-group-inviter'
   | 'window-layout'
   | 'records';
-export type SheetsModuleId =
-  'sheets-schedule' | 'sheets-records' | 'sheets-groups' | 'sheets-pages';
+export type SheetsModuleId = 'sheets-schedule' | 'sheets-records';
 export type StepBudget = z.infer<typeof TaskStepBudget>;
 export interface ProfileActivityDescriptor {
   moduleId: FeatureModuleId;
@@ -70,8 +67,6 @@ export const BREADCRUMB_LABELS: Record<string, string> = {
   'group-bumper': '小组顶贴',
   'page-bumper': '专页顶贴',
   'group-poster': '小组发帖',
-  'sheets-groups': '云表协同 · 小组表',
-  'sheets-pages': '云表协同 · 专页表',
   'sheets-schedule': '云表协同 · 排贴表',
   'sheets-records': '云表协同 · 发帖记录',
   'bluestacks-active': '蓝蝶活跃账号',
@@ -198,7 +193,7 @@ export function buildFeatureNavItems(p: {
       id: p.activeSheetsModule ?? 'sheets-schedule',
       group: 'sheets',
       title: '云表协同',
-      tooltip: '云表协同 · 排贴表 / 发帖记录 / 小组表 / 专页表',
+      tooltip: '云表协同 · 排贴表 / 发帖记录',
       icon: 'sheets-schedule',
       runningCount: sheetsRun,
       ...(sheetsRun === 0 && sheetsEn > 0

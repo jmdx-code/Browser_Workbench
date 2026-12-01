@@ -11,6 +11,7 @@ import {
   type BluestacksManagedIdentity,
 } from '../../shared/bluestacks.js';
 import {
+  classifyAbnormalScreenText,
   cropToDataUrl,
   detectBottomSheetIdentityRows,
   detectHomeTabBar,
@@ -19,6 +20,8 @@ import {
   flattenLiteNodes,
   isBottomSheetOpen,
   isLikeButtonBlue,
+  isPostAuthDismissibleScreenText,
+  isPostLoginOnboardingScreenText,
   makeCanonicalRect,
   readPngDimensions,
   resolveProfileShareUrl,
@@ -616,6 +619,60 @@ export async function inspectAccount(
   if (abnormal) return await handleAbnormal(abnormal);
   if (!homeXml || homeXml.packageName !== 'com.facebook.lite')
     throw new Error('FB Lite 页面加载未就绪，请稍后重试');
+  if (!detectHomeTabBar(homeXml)) {
+    let tappedOnboarding = false;
+    let lastFp = '';
+    let sameFpCount = 0;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const fullText = await ctx.ocr
+        .recognizeBounds(homePng, makeCanonicalRect(0, 0, 900, 1600))
+        .catch(() => '');
+      if (classifyAbnormalScreenText(fullText)) break;
+      const fp = fullText.replace(/\s+/g, '').replace(/\d+/g, '').slice(0, 64);
+      sameFpCount = fp === lastFp ? sameFpCount + 1 : 1;
+      lastFp = fp;
+      if (sameFpCount >= 2) break;
+      const isKnownNux =
+        isPostLoginOnboardingScreenText(fullText) || isPostAuthDismissibleScreenText(fullText);
+      const skipBtns = flattenLiteNodes(homeXml).filter(
+        (n) => n.clickable && n.bounds.h >= 20 && n.bounds.h <= 160,
+      );
+      const skipMatch = await findOcrNode(
+        ctx.ocr,
+        homePng,
+        skipBtns,
+        isKnownNux
+          ? /^跳过$|^以后再说$|^暂不$|^不用了$|^skip$|^notnow$|^信任$|^信任此设备$|^trust$|^保存$|^save$/i
+          : /^跳过$|^以后再说$|^暂不$|^不用了$|^skip$|^notnow$/i,
+      );
+      if (!skipMatch) break;
+      tappedOnboarding = true;
+      await tap900(
+        ctx,
+        inst.serial,
+        skipMatch.node.bounds.cx,
+        skipMatch.node.bounds.cy,
+        liveSize.width,
+        liveSize.height,
+        signal,
+      );
+      await abortableWait(2500, signal);
+      [homeXml, homePng] = await readScreen();
+      if (detectHomeTabBar(homeXml)) break;
+    }
+    if (tappedOnboarding && !detectHomeTabBar(homeXml)) {
+      await openDeepLink(
+        ctx,
+        inst.serial,
+        'https://www.facebook.com/',
+        liveSize.width,
+        liveSize.height,
+        signal,
+      );
+      await abortableWait(1800, signal);
+      [homeXml, homePng] = await readScreen();
+    }
+  }
   let identityType: BluestacksIdentityType = detectHomeTabBar(homeXml)?.identityHint ?? 'unknown';
   let earlyReturn: BluestacksInstance | null = null;
   const { menuXml, cardNode } = await openLiteMenuProfileCard(

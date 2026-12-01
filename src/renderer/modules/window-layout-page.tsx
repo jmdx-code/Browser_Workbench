@@ -111,7 +111,21 @@ export function WindowLayoutPage(p: {
   const [error, setError] = useState('');
   const [presetName, setPresetName] = useState('');
   const [scopePulse, setScopePulse] = useState(false);
+  const [autoSaveStatus, setAutoSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>(
+    'idle',
+  );
   const scopeBarRef = useRef<HTMLDivElement>(null);
+  const loadedRef = useRef(false);
+  const displaysRef = useRef<
+    LayoutSettings['tileDisplays'] extends infer _ ? OverviewData['displays'] : never
+  >([]);
+  const latestSettingsRef = useRef<LayoutSettings>(settings);
+  latestSettingsRef.current = settings;
+  const lastSavedJsonRef = useRef('');
+  const dirtyRef = useRef(false);
+  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoSaveChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const mountedRef = useRef(true);
   useEffect(() => {
     saveStoredBsLayout({ scope: bsScope, columns: bsColumns, gap: bsGap, displayId: bsDisplayId });
   }, [bsScope, bsColumns, bsGap, bsDisplayId]);
@@ -140,13 +154,16 @@ export function WindowLayoutPage(p: {
       setBusy(false);
     }
   }
+  const cleanSaveFor = (disps: OverviewData['displays'], next: LayoutSettings): LayoutSettings => ({
+    ...next,
+    tileDisplays: normalizeTileConfigs(disps, next.tileDisplays),
+  });
   const loadSnapshot = () =>
     runBusy(async () => {
       const v = await api.windowLayout(),
         effMode = v.settings.mode ?? 'cascade',
         primaryId = v.displays.find((d) => d.primary)?.id ?? v.displays[0]?.id ?? null;
-      setOverview(v);
-      setSettings({
+      const normalizedSettings: LayoutSettings = {
         ...v.settings,
         displayId:
           effMode === 'tile' ? (v.settings.displayId ?? null) : (v.settings.displayId ?? primaryId),
@@ -156,11 +173,32 @@ export function WindowLayoutPage(p: {
         applyScope: v.settings.applyScope ?? 'selected',
         applySort: v.settings.applySort ?? 'list',
         tileDisplays: normalizeTileConfigs(v.displays, v.settings.tileDisplays),
-      });
+      };
+      displaysRef.current = v.displays;
+      lastSavedJsonRef.current = JSON.stringify(cleanSaveFor(v.displays, normalizedSettings));
+      dirtyRef.current = false;
+      loadedRef.current = true;
+      setOverview(v);
+      setSettings(normalizedSettings);
+      setAutoSaveStatus('idle');
       if (v.error) setError(windowLayoutMessage(v.error));
     });
   useEffect(() => {
+    mountedRef.current = true;
     void loadSnapshot();
+    return () => {
+      mountedRef.current = false;
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+        if (loadedRef.current && dirtyRef.current) {
+          const cleaned = cleanSaveFor(displaysRef.current, latestSettingsRef.current);
+          if (JSON.stringify(cleaned) !== lastSavedJsonRef.current) {
+            void api.windowLayout({ action: 'configure', settings: cleaned }).catch(() => {});
+          }
+        }
+      }
+    };
   }, []);
   const displays = overview?.displays ?? [],
     mode = settings.mode ?? 'cascade',
@@ -235,18 +273,71 @@ export function WindowLayoutPage(p: {
       ...pr,
       tileDisplays: tileConfigs.map((i) => (i.displayId === displayId ? { ...i, ...patch } : i)),
     }));
-  const cleanSave = (next: LayoutSettings): LayoutSettings => ({
-    ...next,
-    tileDisplays: normalizeTileConfigs(displays, next.tileDisplays),
-  });
+  const cleanSave = (next: LayoutSettings): LayoutSettings => cleanSaveFor(displays, next);
+  const persistLayoutAuto = (snapshot: LayoutSettings, snapshotJson: string) => {
+    const run = async () => {
+      try {
+        const u = await api.windowLayout({ action: 'configure', settings: snapshot });
+        lastSavedJsonRef.current = snapshotJson;
+        if (!mountedRef.current) return;
+        displaysRef.current = u.displays;
+        setOverview(u);
+        const curJson = JSON.stringify(
+          cleanSaveFor(displaysRef.current, latestSettingsRef.current),
+        );
+        if (curJson === snapshotJson) {
+          dirtyRef.current = false;
+          setAutoSaveStatus('saved');
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const m = errMsg(err, String(err));
+        setAutoSaveStatus('error');
+        setError(m);
+        emitMsg(m);
+      }
+    };
+    const chained = autoSaveChainRef.current.then(run, run);
+    autoSaveChainRef.current = chained;
+    return chained;
+  };
+  useEffect(() => {
+    if (!loadedRef.current) return;
+    const cleaned = cleanSaveFor(displaysRef.current, settings);
+    const json = JSON.stringify(cleaned);
+    if (json === lastSavedJsonRef.current) {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      dirtyRef.current = false;
+      return;
+    }
+    dirtyRef.current = true;
+    setAutoSaveStatus('saving');
+    if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
+    autoSaveTimerRef.current = setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      void persistLayoutAuto(cleaned, json);
+    }, 450);
+  }, [settings]);
   const handleSave = (nextOverride?: LayoutSettings, msg = '窗口排版配置已保存') =>
     runBusy(async () => {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      const cleaned = cleanSave(nextOverride ?? settings);
       const u = await api.windowLayout({
         action: 'configure',
-        settings: cleanSave(nextOverride ?? settings),
+        settings: cleaned,
       });
+      lastSavedJsonRef.current = JSON.stringify(cleaned);
+      dirtyRef.current = false;
+      displaysRef.current = u.displays;
       setOverview(u);
       setSettings(u.settings);
+      setAutoSaveStatus('saved');
       emitMsg(msg);
     });
   const emptySelectionMsg = () =>
@@ -258,7 +349,14 @@ export function WindowLayoutPage(p: {
   const handleApply = (override?: { mode?: 'tile' | 'cascade'; targetDisplayId?: string }) => {
     if (targetIds.length === 0) return emitMsg(emptySelectionMsg());
     return runBusy(async () => {
-      await api.windowLayout({ action: 'configure', settings: cleanSave(settings) });
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      const cleaned = cleanSave(settings);
+      await api.windowLayout({ action: 'configure', settings: cleaned });
+      lastSavedJsonRef.current = JSON.stringify(cleaned);
+      dirtyRef.current = false;
       const u = await api.windowLayout({
         action: 'apply',
         profileIds: targetIds,
@@ -266,6 +364,7 @@ export function WindowLayoutPage(p: {
         ...(override?.targetDisplayId ? { targetDisplayId: override.targetDisplayId } : {}),
       });
       setOverview(u);
+      setAutoSaveStatus('saved');
       const c = u.movedCount ?? targetIds.length,
         failCount = u.failedProfiles?.length ?? 0;
       emitMsg(
@@ -464,9 +563,6 @@ export function WindowLayoutPage(p: {
                     移到副屏
                   </Btn>
                 )}
-                <Btn sm={false} disabled={busy} onClick={() => void handleSave()}>
-                  保存配置
-                </Btn>
               </>
             )}
           </div>
@@ -582,6 +678,23 @@ export function WindowLayoutPage(p: {
                 label="自动整理新启动窗口"
                 onCheckedChange={(checked) => setSettings((pr) => ({ ...pr, enabled: checked }))}
               />
+              {autoSaveStatus !== 'idle' && (
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                    autoSaveStatus === 'saving'
+                      ? 'bg-blue-50 text-blue-700'
+                      : autoSaveStatus === 'saved'
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : 'bg-rose-50 text-rose-700'
+                  }`}
+                >
+                  {autoSaveStatus === 'saving'
+                    ? '自动保存中…'
+                    : autoSaveStatus === 'saved'
+                      ? '已自动保存'
+                      : '保存失败'}
+                </span>
+              )}
             </div>
             <div className={UI_ROW}>
               {(settings.presets ?? []).map((preset) => (

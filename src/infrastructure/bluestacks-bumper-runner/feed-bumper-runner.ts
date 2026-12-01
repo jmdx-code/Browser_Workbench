@@ -33,6 +33,7 @@ import {
 } from '../bluestacks-vision.js';
 import {
   buildGroupUrl,
+  checkBumperRiskLimit,
   emitBumperCommentSkipped,
   enterAndVerifyGroup,
   enterAndVerifyPage,
@@ -47,6 +48,7 @@ import {
   syncVideoSpeakerIfVisible,
   type BluestacksBumperContext,
 } from '../bluestacks-bumper-runner.js';
+import type { StoryShareState } from '../bluestacks-device/story-share-helper.js';
 interface FeedScanCtx {
   ctx: BluestacksBumperContext;
   ops: ScreenOps;
@@ -77,6 +79,7 @@ interface FeedScanCtx {
     bumped: number;
   };
   syncStreamSound: () => Promise<boolean>;
+  shareState: StoryShareState;
   signal: AbortSignal;
   callbacks: { status(text: string, today?: number): void; added(today: number): void };
 }
@@ -414,7 +417,14 @@ async function processBumperCard(
       reservedCommentId = chosenComment.id;
       ctx.commentClaims.add(chosenComment.id);
     }
-    if (!doLike && !chosenComment) {
+    const shareProb = settings.shareToStoryProbability ?? 0;
+    const wantStoryShare =
+      inst.identityType !== 'page' &&
+      !sc.shareState.limitHit &&
+      Boolean(workingActionBar.shareBounds) &&
+      shareProb > 0 &&
+      Math.random() * 100 < shareProb;
+    if (!doLike && !chosenComment && !wantStoryShare) {
       if (alreadyLiked) stats.alreadyLikedSkips++;
       return cont();
     }
@@ -464,7 +474,7 @@ async function processBumperCard(
       callbacks.status(`正在观看视频 · ${actionTargetLabel}`, q.today);
       await ops.wait(liveWantSound ? 2800 : 1100);
     }
-    const { didLike, didComment, commentSkippedReason } = await executeBarActions(
+    const { didLike, didComment, commentSkippedReason, didStoryShare } = await executeBarActions(
       ops,
       workingActionBar,
       settings,
@@ -474,9 +484,20 @@ async function processBumperCard(
         callbacks.status(
           mode === 'like'
             ? `${settings.useLongPressReaction ? '正在长按表情互动' : '正在点赞'} · ${actionTargetLabel}`
-            : `正在留言 · ${actionTargetLabel}`,
+            : mode === 'story-share'
+              ? `正在分享快拍 · ${actionTargetLabel}`
+              : `正在留言 · ${actionTargetLabel}`,
           q.today,
         ),
+      wantStoryShare
+        ? {
+            inst,
+            wantStoryShare: true,
+            shareState: sc.shareState,
+            checkRiskLimit: (kind) => checkBumperRiskLimit(ctx.repo, sc.instanceId, kind),
+            onStatus: (text) => callbacks.status(text, q.today),
+          }
+        : undefined,
     );
     if (chosenComment && !didComment)
       emitBumperCommentSkipped(commentSkippedReason, {
@@ -494,7 +515,11 @@ async function processBumperCard(
       record.commentText = didComment;
       await persistRecord(chosenComment.id);
     }
-    if (didLike || (didComment && chosenComment)) stats.bumped++;
+    if (didStoryShare) {
+      record.storyShared = true;
+      await persistRecord(undefined);
+    }
+    if (didLike || (didComment && chosenComment) || didStoryShare) stats.bumped++;
   } finally {
     if (reservedCommentId) ctx.commentClaims.delete(reservedCommentId);
     ctx.postClaims.delete(postId);
@@ -554,6 +579,11 @@ export async function runFeedBumperFlow(
       updatedAt: 0,
     },
     outerGroups: readonly BumperTarget[] = isPageMode ? [pageRoot] : groups;
+  const shareState: StoryShareState = {
+    enabled: inst.identityType !== 'page' && (settings.shareToStoryProbability ?? 0) > 0,
+    probability: settings.shareToStoryProbability ?? 0,
+    limitHit: false,
+  };
   const checkDailyQuota = async (): Promise<number | null> => {
     const q = await ctx.repo.eligibility(accountId, instanceId, '', Date.now(), sourceMode);
     if (q.today < settings.dailyMaxLikesPerAccount) return q.today;
@@ -656,6 +686,7 @@ export async function runFeedBumperFlow(
           bumped: 0,
         },
         syncStreamSound,
+        shareState,
         signal,
         callbacks,
       };

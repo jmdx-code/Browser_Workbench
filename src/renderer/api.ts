@@ -1,6 +1,10 @@
 import { ActivityStatsResponseSchema, type ActivityStatsQuery } from '../shared/activity-stats.js';
 import type { AutoSchedulerState } from '../shared/auto-scheduler.js';
-import type { BluestacksEvidenceListResponse, BluestacksState } from '../shared/bluestacks.js';
+import type {
+  BluestacksEvidenceListResponse,
+  BluestacksLoginAccountEditable,
+  BluestacksState,
+} from '../shared/bluestacks.js';
 import {
   BridgeConnectionHealth,
   BridgeConnectionRecoveryResult,
@@ -366,6 +370,23 @@ export const api = {
     j<BluestacksState>('/bluestacks/state' + (refresh ? '?refresh=1' : ''), undefined, 15_000, sig),
   bluestacksAction: (act: string, b: unknown = {}) =>
     j<BluestacksState>('/bluestacks/' + act, b, 90_000),
+  bluestacksLoginAccounts: (sig?: Sig) =>
+    j<{ items: BluestacksLoginAccountEditable[] }>(
+      '/bluestacks/login-accounts',
+      undefined,
+      15_000,
+      sig,
+    ),
+  saveBluestacksLoginAccounts: (
+    items: Array<{ instanceId: string; account: string; password: string; totpSecret?: string }>,
+  ) =>
+    j<{ items: BluestacksLoginAccountEditable[]; state: BluestacksState }>(
+      '/bluestacks/login-accounts/save',
+      { items },
+      15_000,
+    ),
+  deleteBluestacksLoginAccounts: (instanceIds: string[]) =>
+    j<BluestacksState>('/bluestacks/login-accounts/delete', { instanceIds }, 15_000),
   bluestacksEvidence: (sig?: Sig) =>
     j<BluestacksEvidenceListResponse>('/bluestacks/evidence', undefined, 10_000, sig),
   clearBluestacksEvidence: () => j<{ cleared: number }>('/bluestacks/evidence/clear', {}, 10_000),
@@ -601,8 +622,8 @@ export const api = {
     ),
   googleSheetsImportLibrary: (id: string, mode: 'incremental' | 'overwrite') =>
     gs<LibrarySyncSummary>('/links/import-library', { id, mode }, 60_000),
-  googleSheetsSyncLibrary: (id: string) =>
-    gs<LibrarySyncSummary>('/links/sync-library', { id }, 180_000),
+  googleSheetsSyncLibrary: (id: string, mode: 'append' | 'overwrite' = 'overwrite') =>
+    gs<LibrarySyncSummary>('/links/sync-library', { id, mode }, 180_000),
   googleSheetsPollSchedule: (id: string) =>
     gs<{ summary: string }>('/links/poll-schedule', { id }, 180_000),
   googleSheetsPollRecords: (id: string) =>

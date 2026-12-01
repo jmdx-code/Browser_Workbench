@@ -506,8 +506,8 @@ test('W9-Stage1: groups schema, humanization/entryMode compatibility, TaskProgre
     assert.equal(isSurfaceUnavailableSkip('groups', 'SKIPPED', groupsSkip), true);
     assert.equal(isSuccessfulTaskStep('groups', 'SKIPPED', groupsSkip), true);
 
-    // 1.4 dailyMaxStoryShares default = 2 in evaluateDailyRiskQuota + computeTotalDailyActions
-    assert.equal(DEFAULT_DAILY_RISK_LIMIT_SETTINGS.dailyMaxStoryShares, 2);
+    // 1.4 dailyMaxStoryShares default = 5 in evaluateDailyRiskQuota + computeTotalDailyActions
+    assert.equal(DEFAULT_DAILY_RISK_LIMIT_SETTINGS.dailyMaxStoryShares, 5);
     const legacySettingsInput = {
       enabled: true,
       dailyMaxTotalActions: 60,
@@ -532,9 +532,9 @@ test('W9-Stage1: groups schema, humanization/entryMode compatibility, TaskProgre
       'story-share',
     );
     assert.equal(allow1.allowed, true);
-    assert.equal(allow1.effectiveLimits.dailyMaxStoryShares, 2);
+    assert.equal(allow1.effectiveLimits.dailyMaxStoryShares, 5);
 
-    const blockAt2 = evaluateDailyRiskQuota(
+    const blockAtCap = evaluateDailyRiskQuota(
       legacySettingsInput,
       {},
       'p1',
@@ -544,13 +544,13 @@ test('W9-Stage1: groups schema, humanization/entryMode compatibility, TaskProgre
         postsToday: 0,
         invitesToday: 0,
         activeLikesToday: 0,
-        activeActionsToday: 2,
-        storySharesToday: 2,
+        activeActionsToday: 5,
+        storySharesToday: 5,
       },
       'story-share',
     );
-    assert.equal(blockAt2.allowed, false);
-    assert.match(blockAt2.reason ?? '', /分享快拍/);
+    assert.equal(blockAtCap.allowed, false);
+    assert.match(blockAtCap.reason ?? '', /分享快拍/);
     assert.equal(
       computeTotalDailyActions({
         groupBumpsToday: 1,
@@ -650,7 +650,7 @@ test('W9-Stage1: groups schema, humanization/entryMode compatibility, TaskProgre
       carrier: 'browser',
       profileId: browserProfileId,
       accountId: '1000777888',
-      storySharesDelta: 1,
+      storySharesDelta: 4,
       at: now,
     });
     const browserLimitCheck = statsRepo.checkBrowserRiskLimit(browserProfileId, 'story-share', now);
@@ -667,7 +667,7 @@ test('W9-Stage1: groups schema, humanization/entryMode compatibility, TaskProgre
     assert.equal(bsOverview.perInstance[bsInstId]?.groupJoinsToday, 1);
 
     const statsSummary = statsRepo.queryStats({ carrier: 'all' });
-    assert.equal(statsSummary.totals.storyShares, 4);
+    assert.equal(statsSummary.totals.storyShares, 7);
     assert.equal(statsSummary.totals.groupJoins, 2);
     await store.close();
   }));
@@ -1264,6 +1264,10 @@ test('W9-Chrome-SPA: probeFacebookNavCapabilities, 4-tier navigateViaFacebookUI,
     // 3.5 trySharePostToStory: personal succeeds, Page skipped, Sponsored skipped, daily cap=2 blocks 3rd
     const dbPath = path.join(dir, 'story-cap.sqlite');
     const store = await WorkspaceStore.open(dbPath);
+    store.activityStats.saveBrowserRiskLimits({
+      ...store.activityStats.getBrowserRiskLimits(),
+      dailyMaxStoryShares: 2,
+    });
     const profileId = uid();
     store.ensureProfileOrders([profileId]);
     store.updateProfileAccountCache(profileId, {

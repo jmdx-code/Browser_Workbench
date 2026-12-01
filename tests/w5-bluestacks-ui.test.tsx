@@ -7,6 +7,7 @@ import { GroupBumperPage } from '../src/renderer/group-bumper-page.js';
 import { GroupPosterPage } from '../src/renderer/group-poster-page.js';
 import { InviterWorkspacePage } from '../src/renderer/inviter-workspace-page.js';
 import { BluestacksBatchLoginModal } from '../src/renderer/modules/bluestacks-batch-login-modal.js';
+import { BluestacksSidebarDialogs } from '../src/renderer/modules/bluestacks-config-dialog.js';
 import { BluestacksHealthCheckModal } from '../src/renderer/modules/bluestacks-health-check-modal.js';
 import { BluestacksSidebar } from '../src/renderer/modules/bluestacks-sidebar.js';
 import type { BluestacksInstance, BluestacksState } from '../src/shared/bluestacks.js';
@@ -19,6 +20,9 @@ vi.mock('../src/renderer/api.js', () => ({
     targetFolders: vi.fn(),
     bluestacksAction: vi.fn(),
     bluestacksState: vi.fn(),
+    bluestacksLoginAccounts: vi.fn(),
+    saveBluestacksLoginAccounts: vi.fn(),
+    deleteBluestacksLoginAccounts: vi.fn(),
     posterAction: vi.fn(),
     posterState: vi.fn(),
     posterLogs: vi.fn(),
@@ -41,6 +45,7 @@ beforeEach(() => {
   root = createRoot(host);
   vi.mocked(api.targetFolders).mockResolvedValue([]);
   vi.mocked(api.posterLogs).mockResolvedValue([]);
+  vi.mocked(api.bluestacksLoginAccounts).mockResolvedValue({ items: [] });
 });
 
 afterEach(async () => {
@@ -626,7 +631,7 @@ describe('W5 BlueStacks Renderer UI Suite', () => {
       expect.objectContaining({
         instanceIds: ['bs-1'],
         groupIds: ['99001'],
-        invitesPerGroup: 5,
+        invitesPerGroup: 50,
         closeWindowOnFinish: true,
       }),
     );
@@ -704,5 +709,307 @@ describe('W5 BlueStacks Renderer UI Suite', () => {
       searchInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(host.querySelectorAll('.profile-row').length).toBe(2);
+  });
+
+  it('BluestacksBatchLoginModal renders persistent editable table without report tab, supports single-row 重登, keepOpenOnVerification, and sidebar failure markers', async () => {
+    const inst1 = makeBsInstance(1, {
+      online: false,
+      accountState: 'missing-app',
+      fbLiteInstalled: false,
+      accountName: '',
+    });
+    const inst2 = makeBsInstance(2, {
+      online: false,
+      accountState: 'verification',
+      accountName: '',
+    });
+    const bsState = makeBsState({
+      instances: [inst1, inst2],
+      config: {
+        installDir: 'C:\\Program Files\\BlueStacks_nxt',
+        confPath: 'D:\\BlueStacks_nxt\\bluestacks.conf',
+        detectedInstallDir: null,
+        detectedConfPath: null,
+        adbReady: true,
+        playerReady: true,
+        apkPath: 'D:\\missing.apk',
+        detectedApkPath: null,
+        apkReady: false,
+        apkPathInvalid: true,
+      },
+      profileCounts: {
+        'bs-1': { running: false, status: '未启动', session: 0, today: 0 },
+      },
+      batchLogin: {
+        runId: 'run-prev',
+        running: false,
+        startedAt: 900,
+        finishedAt: 1000,
+        total: 1,
+        completed: 1,
+        succeeded: 0,
+        skipped: 0,
+        verification: 0,
+        restricted: 0,
+        failed: 1,
+        stopped: 0,
+        statusText: '批量登录已结束 (1/1 · 失败 1)',
+        items: [
+          {
+            instanceId: 'bs-1',
+            instanceName: '蓝蝶-1',
+            maskedAccount: 'fo***o@example.com',
+            hasTotp: false,
+            status: 'failed',
+            stepText: '账号或密码有误',
+            error: '账号或密码有误',
+            finishedAt: 1000,
+          },
+        ],
+      },
+      loginAccounts: {
+        'bs-1': {
+          instanceId: 'bs-1',
+          hasAccount: true,
+          maskedAccount: 'fo***o@example.com',
+          hasPassword: true,
+          hasTotp: false,
+          lastLoginStatus: 'failed',
+          lastLoginError: '账号或密码有误，登录失败',
+          lastAttemptAt: 1000,
+          updatedAt: 1000,
+        },
+        'bs-2': {
+          instanceId: 'bs-2',
+          hasAccount: true,
+          maskedAccount: 'ch***k@example.com',
+          hasPassword: true,
+          hasTotp: true,
+          lastLoginStatus: 'verification',
+          lastLoginError: '触发 Checkpoint',
+          lastAttemptAt: 1000,
+          updatedAt: 1000,
+        },
+      },
+    });
+    vi.mocked(api.bluestacksLoginAccounts).mockResolvedValue({
+      items: [
+        {
+          ...bsState.loginAccounts!['bs-1']!,
+          account: 'foo@example.com',
+          password: 'PlainPassword123',
+          totpSecret: '',
+          lastLoggedInAccount: '',
+        },
+        {
+          ...bsState.loginAccounts!['bs-2']!,
+          account: 'check@example.com',
+          password: 'PassCheck99',
+          totpSecret: 'JBSWY3DPEHPK3PXP',
+          lastLoggedInAccount: '',
+        },
+      ],
+    });
+    vi.mocked(api.saveBluestacksLoginAccounts).mockImplementation(async (items) => {
+      const nextSummary = {
+        instanceId: items[0]?.instanceId ?? 'bs-1',
+        hasAccount: true,
+        maskedAccount: items[0]?.account ?? '',
+        hasPassword: true,
+        hasTotp: Boolean(items[0]?.totpSecret),
+        lastLoginStatus: 'idle' as const,
+        lastLoginError: null,
+        lastAttemptAt: null,
+        updatedAt: 2000,
+      };
+      return {
+        items: items.map((x) => ({
+          instanceId: x.instanceId,
+          hasAccount: true,
+          maskedAccount: x.account,
+          hasPassword: true,
+          hasTotp: Boolean(x.totpSecret),
+          lastLoginStatus: 'idle',
+          lastLoginError: null,
+          lastAttemptAt: null,
+          updatedAt: 2000,
+          account: x.account,
+          password: x.password,
+          totpSecret: x.totpSecret ?? '',
+          lastLoggedInAccount: '',
+        })),
+        state: {
+          ...bsState,
+          loginAccounts: {
+            ...bsState.loginAccounts,
+            [nextSummary.instanceId]: nextSummary,
+          },
+        },
+      };
+    });
+    vi.mocked(api.bluestacksAction).mockResolvedValue(bsState);
+
+    // Sidebar surfaces login failure marker and masked account
+    await act(async () =>
+      root.render(
+        <BluestacksSidebar
+          state={bsState}
+          onChange={() => {}}
+          selected={new Set(['bs-1'])}
+          onSelect={() => {}}
+          onError={() => {}}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain('登录失败');
+    expect(host.textContent).toContain('fo***o@example.com');
+
+    // Modal renders editable table directly (NO 战报 tab)
+    let latestState = bsState;
+    function ModalHarness() {
+      const [s, setS] = React.useState(bsState);
+      return (
+        <BluestacksBatchLoginModal
+          state={s}
+          selected={new Set(['bs-1'])}
+          onSelect={() => {}}
+          onChange={(next) => {
+            latestState = next;
+            setS(next);
+          }}
+          onOpenConfig={() => {}}
+          onClose={() => {}}
+        />
+      );
+    }
+    await act(async () => {
+      root.render(<ModalHarness />);
+    });
+    // Allow useEffect load promise to settle
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(document.body.textContent).not.toContain('上次战报');
+    expect(document.body.textContent).toContain('APK 路径无效或文件不存在');
+    expect(document.body.textContent).toContain('启动待验证窗口 (1)');
+
+    const acctInput = document.body.querySelector(
+      'input[aria-label="蓝蝶-1 账号"]',
+    ) as HTMLInputElement;
+    const passInput = document.body.querySelector(
+      'input[aria-label="蓝蝶-1 密码"]',
+    ) as HTMLInputElement;
+    expect(acctInput.value).toBe('foo@example.com');
+    expect(passInput.value).toBe('PlainPassword123');
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      setter?.call(acctInput, 'new-user@example.com');
+      acctInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    // Saving edited account clears superseded stale batchLogin failed pill -> 待登录
+    await act(async () => {
+      acctInput.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(latestState.loginAccounts?.['bs-1']?.lastLoginStatus).toBe('idle');
+    const firstRow = document.body.querySelectorAll('tbody tr')[0];
+    expect(firstRow?.textContent).toContain('待登录');
+
+    // Click single-row 登录 (or 重登) on row 1 -> starts with forceClearAndRelogin: true
+    const reloginBtn = [...(firstRow?.querySelectorAll('button') ?? [])].find((b) =>
+      /^(?:登录|重登)$/.test(b.textContent?.trim() ?? ''),
+    );
+    expect(reloginBtn).toBeTruthy();
+    await click(reloginBtn);
+    expect(api.saveBluestacksLoginAccounts).toHaveBeenCalled();
+    expect(api.bluestacksAction).toHaveBeenCalledWith(
+      'batch-login/start',
+      expect.objectContaining({
+        items: [
+          expect.objectContaining({
+            instanceId: 'bs-1',
+            account: 'new-user@example.com',
+            forceClearAndRelogin: true,
+          }),
+        ],
+        closeOnFinish: true,
+        keepOpenOnVerification: false,
+      }),
+    );
+
+    // Direct spreadsheet multi-row TSV paste into row 1 account cell populates BOTH rows & saves in 1 batched call!
+    vi.mocked(api.saveBluestacksLoginAccounts).mockClear();
+    await act(async () => {
+      const pasteEvt = new Event('paste', { bubbles: true, cancelable: true }) as Event & {
+        clipboardData: { getData: (t: string) => string };
+      };
+      pasteEvt.clipboardData = {
+        getData: () =>
+          'u1@example.com\tPass,1\tJBSWY3DPEHPK3PXP\nu2@example.com\tPass+2\tMFRGGZDFMZTWQ2LK',
+      };
+      acctInput.dispatchEvent(pasteEvt);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(api.saveBluestacksLoginAccounts).toHaveBeenCalledWith([
+      {
+        instanceId: 'bs-1',
+        account: 'u1@example.com',
+        password: 'Pass,1',
+        totpSecret: 'JBSWY3DPEHPK3PXP',
+      },
+      {
+        instanceId: 'bs-2',
+        account: 'u2@example.com',
+        password: 'Pass+2',
+        totpSecret: 'MFRGGZDFMZTWQ2LK',
+      },
+    ]);
+    expect(acctInput.value).toBe('u1@example.com');
+    const acctInput2 = document.body.querySelector(
+      'input[aria-label="蓝蝶-2 账号"]',
+    ) as HTMLInputElement;
+    expect(acctInput2.value).toBe('u2@example.com');
+
+    // Vertical multi-row password paste updates passwords on both rows while keeping accounts intact
+    vi.mocked(api.saveBluestacksLoginAccounts).mockClear();
+    await act(async () => {
+      const pwPasteEvt = new Event('paste', { bubbles: true, cancelable: true }) as Event & {
+        clipboardData: { getData: (t: string) => string };
+      };
+      pwPasteEvt.clipboardData = { getData: () => 'NewPass,A\nNewPass+B' };
+      passInput.dispatchEvent(pwPasteEvt);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(api.saveBluestacksLoginAccounts).toHaveBeenCalledWith([
+      expect.objectContaining({
+        instanceId: 'bs-1',
+        account: 'u1@example.com',
+        password: 'NewPass,A',
+      }),
+      expect.objectContaining({
+        instanceId: 'bs-2',
+        account: 'u2@example.com',
+        password: 'NewPass+B',
+      }),
+    ]);
+
+    // Config dialog shows APK status warning
+    const onChangeCfg = vi.fn();
+    await act(async () => {
+      root.render(
+        <BluestacksSidebarDialogs
+          dialog={{ kind: 'config' }}
+          state={bsState}
+          selected={new Set()}
+          onSelect={() => {}}
+          onChange={onChangeCfg}
+          onClose={() => {}}
+        />,
+      );
+    });
+    expect(document.body.textContent).toContain('FB Lite APK 路径无效');
+    expect(document.body.textContent).toContain('当前配置的 FB Lite APK 路径不存在');
   });
 });

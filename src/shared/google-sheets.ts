@@ -12,7 +12,7 @@ import {
   trimMax,
   trimReq,
 } from './contracts.js';
-import { BumperSettings } from './group-bumper.js';
+import { BumperSettings, BumperSettingsPatch } from './group-bumper.js';
 import { extractFacebookGroupId } from './facebook-target-id.js';
 export * from './google-sheets-metrics.js';
 export const GoogleSheetKind = z.enum([
@@ -99,6 +99,15 @@ export function maskGyazoToken(token: string): string | null {
 }
 export const ScheduleExecutionCarrier = z.enum(['browser', 'bluestacks', 'auto']);
 export type ScheduleExecutionCarrier = z.infer<typeof ScheduleExecutionCarrier>;
+export const SheetGroupBumpMode = z.enum([
+  'time_sort',
+  'page_group_feed',
+  'random_browse',
+  'direct',
+]);
+export type SheetGroupBumpMode = z.infer<typeof SheetGroupBumpMode>;
+export const SheetPageBumpMode = z.enum(['page_timeline', 'direct']);
+export type SheetPageBumpMode = z.infer<typeof SheetPageBumpMode>;
 export const PostScheduleSheetConfig = strictObj({
   enabled: boolF,
   pollIntervalMinutes: intRange(1, 60).default(2),
@@ -112,6 +121,19 @@ export const PostScheduleSheetConfig = strictObj({
   closeBluestacksOnFinish: boolT,
 });
 export type PostScheduleSheetConfig = z.infer<typeof PostScheduleSheetConfig>;
+export const PostScheduleSheetConfigPatch = strictObj({
+  enabled: optBool,
+  pollIntervalMinutes: intRange(1, 60).optional(),
+  targetRecordLinkId: trimMax(120).nullable().optional(),
+  autoWakeBumper: optBool,
+  executionCarrier: ScheduleExecutionCarrier.optional(),
+  bluestacksFolderIds: StrArr.max(100).optional(),
+  bluestacksInstanceIds: StrArr.max(500).optional(),
+  selectedInstanceIds: StrArr.max(500).optional(),
+  includeUngrouped: optBool,
+  closeBluestacksOnFinish: optBool,
+});
+export type PostScheduleSheetConfigPatch = z.infer<typeof PostScheduleSheetConfigPatch>;
 export const PostRecordsSheetConfig = strictObj({
   enabled: boolF,
   machineName: trimReq(60).default('电脑1号'),
@@ -122,13 +144,46 @@ export const PostRecordsSheetConfig = strictObj({
   selectedInstanceIds: StrArr.max(500).optional(),
   includeUngrouped: optBool,
   bumperSettings: BumperSettings.default(() => BumperSettings.parse({})),
+  groupBumpMode: SheetGroupBumpMode.default('time_sort'),
+  groupFallbackToDirect: boolT,
+  pageBumperSettings: BumperSettings.default(() =>
+    BumperSettings.parse({ maxPostsPerPage: 3, maxLikesPerPost: 50, shareToStoryProbability: 10 }),
+  ),
+  pageBumpMode: SheetPageBumpMode.default('page_timeline'),
+  pageFallbackToDirect: boolT,
   commentPool: z.array(trimReq(1000)).max(2000).default([]),
+  useSeparatePageComments: boolF,
+  pageCommentPool: z.array(trimReq(1000)).max(2000).default([]),
   collectMetricsOnThisPc: boolF,
   activePollMinutes: intRange(1, 30).default(2),
   semiActivePollMinutes: intRange(2, 120).default(10),
   semiActiveAfterIdlePolls: intRange(1, 30).default(5),
 });
 export type PostRecordsSheetConfig = z.infer<typeof PostRecordsSheetConfig>;
+export const PostRecordsSheetConfigPatch = strictObj({
+  enabled: optBool,
+  machineName: trimReq(60).optional(),
+  bumperProfileGroupIds: StrArr.max(100).optional(),
+  bumperProfileIds: StrArr.max(500).optional(),
+  bumperBluestacksFolderIds: StrArr.max(100).optional(),
+  bumperBluestacksIds: StrArr.max(500).optional(),
+  selectedInstanceIds: StrArr.max(500).optional(),
+  includeUngrouped: optBool,
+  bumperSettings: BumperSettingsPatch.optional(),
+  groupBumpMode: SheetGroupBumpMode.optional(),
+  groupFallbackToDirect: optBool,
+  pageBumperSettings: BumperSettingsPatch.optional(),
+  pageBumpMode: SheetPageBumpMode.optional(),
+  pageFallbackToDirect: optBool,
+  commentPool: z.array(trimReq(1000)).max(2000).optional(),
+  useSeparatePageComments: optBool,
+  pageCommentPool: z.array(trimReq(1000)).max(2000).optional(),
+  collectMetricsOnThisPc: optBool,
+  activePollMinutes: intRange(1, 30).optional(),
+  semiActivePollMinutes: intRange(2, 120).optional(),
+  semiActiveAfterIdlePolls: intRange(1, 30).optional(),
+});
+export type PostRecordsSheetConfigPatch = z.infer<typeof PostRecordsSheetConfigPatch>;
 export const sheetScheduleRetryFields = {
   attemptCount: NonNegInt.optional(),
   nextRetryAt: NumNull.optional(),
@@ -173,8 +228,8 @@ export type GoogleSheetLink = z.infer<typeof GoogleSheetLink>;
 const sheetConfigFields = {
   sheetName: trimReq(200).optional(),
   sheetId: NonNegInt.optional(),
-  scheduleConfig: PostScheduleSheetConfig.partial().optional(),
-  recordsConfig: PostRecordsSheetConfig.partial().optional(),
+  scheduleConfig: PostScheduleSheetConfigPatch.optional(),
+  recordsConfig: PostRecordsSheetConfigPatch.optional(),
 };
 export const CreateSheetLinkInput = strictObj({
   kind: GoogleSheetKind,
@@ -250,9 +305,11 @@ export const GoogleSheetsOverview = z.object({
 export type GoogleSheetsOverview = z.infer<typeof GoogleSheetsOverview>;
 export const LibraryImportMode = z.enum(['incremental', 'overwrite']);
 export type LibraryImportMode = z.infer<typeof LibraryImportMode>;
+export const LibraryExportMode = z.enum(['append', 'overwrite']);
+export type LibraryExportMode = z.infer<typeof LibraryExportMode>;
 export interface LibrarySyncSummary {
   direction: 'sheet_to_local' | 'local_to_sheet';
-  mode: LibraryImportMode | 'diff';
+  mode: LibraryImportMode | LibraryExportMode | 'diff';
   added: number;
   updated: number;
   deleted: number;

@@ -37,7 +37,7 @@ import {
   runTargetAvatarRefresh,
   sleepMs,
 } from './module-worker-pool.js';
-import { Workboard } from './workboard.js';
+import { Workboard, createTestWorkboard } from './workboard.js';
 type InviteEntryInput = {
   profileId: string;
   accountId: string;
@@ -165,7 +165,7 @@ export class GroupInviterService {
       startGeneration: 0,
       scheduledRunningProfiles: new Set(),
       scheduledCancelledProfiles: new Set(),
-      workboard: new Workboard({ browserConcurrency: 100, bluestacksConcurrency: 50 }),
+      workboard: createTestWorkboard(),
       workerPromises: new Map(),
       isProfileRunning: (pid) => this.isProfileRunning(pid),
     };

@@ -3,6 +3,7 @@ import type { BumperRunner } from '../application/group-bumper-service.js';
 import { runConcurrentQueue } from '../application/module-worker-pool.js';
 import type { Core, Peer } from '../bridge/core.js';
 import type { CompatibleRepository } from '../domain/persistence.js';
+import type { CheckDailyRiskLimitFn } from '../shared/daily-risk-limits.js';
 import { devDiag } from '../shared/dev-diagnostics.js';
 import type { BumperScope, BumperSettings, BumperTarget } from '../shared/group-bumper.js';
 import {
@@ -48,6 +49,7 @@ import {
   enterBumperGroupSurface,
 } from './group-bumper/bumper-group-setup.js';
 import {
+  attachBumperDailyRiskChecker,
   centerBumperControl,
   closeBumperPostDialog,
   executeBumperOperation,
@@ -113,6 +115,7 @@ export class GroupBumperBrowserAdapter implements BumperRunner {
     private readonly paceScale = 1,
     private onAccountAbnormal?: GlobalAccountAbnormalReporter,
     private readonly clock?: { now?: () => number; sleep?: (ms: number) => Promise<void> },
+    private readonly checkDailyRiskLimit?: CheckDailyRiskLimitFn,
   ) {}
   isReadingProfile(id: string) {
     return this.metadataProfiles.has(id);
@@ -269,6 +272,7 @@ export class GroupBumperBrowserAdapter implements BumperRunner {
         commentRestrictedInSession: false,
         consecutiveUnconfirmed: 0,
       };
+    if (this.checkDailyRiskLimit) attachBumperDailyRiskChecker(stats, this.checkDailyRiskLimit);
     try {
       pages = pages.map((p) => ({ ...p }));
       const resolvedRedirects = new Array<string | null>(pages.length).fill(null);

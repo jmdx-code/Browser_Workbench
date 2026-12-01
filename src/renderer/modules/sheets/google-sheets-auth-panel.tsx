@@ -110,7 +110,6 @@ export function GoogleSheetsAuthPanel({ onChanged }: { onChanged?: () => void })
   const [testUrl, setTestUrl] = useState<string | null>(null);
   const [cfmKey, setCfmKey] = useState<'revoke' | 'clear-token' | null>(null);
   const refs = useRef({
-    poll: false,
     init: false,
     mounted: true,
     saved: null as Draft | null,
@@ -210,13 +209,17 @@ export function GoogleSheetsAuthPanel({ onChanged }: { onChanged?: () => void })
   const authUrl = auth?.pendingAuthUrl ?? null;
   useEffect(() => {
     if (!authUrl || auth?.authorized) return;
-    const t = setInterval(() => {
-      if (refs.current.poll) return;
-      refs.current.poll = true;
+    const controller = new AbortController();
+    let polling = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const isHidden = () => typeof document !== 'undefined' && document.hidden;
+    const check = () => {
+      if (polling || controller.signal.aborted || isHidden()) return;
+      polling = true;
       void api
-        .googleSheetsOverview()
+        .googleSheetsOverview(AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]))
         .then((ov) => {
-          if (!refs.current.mounted) return;
+          if (controller.signal.aborted || !refs.current.mounted) return;
           setAuth(ov.auth);
           setHostStat(ov.imageHost);
           if (ov.auth.authorized) {
@@ -227,10 +230,31 @@ export function GoogleSheetsAuthPanel({ onChanged }: { onChanged?: () => void })
         })
         .catch(() => {})
         .finally(() => {
-          refs.current.poll = false;
+          polling = false;
         });
-    }, 2500);
-    return () => clearInterval(t);
+    };
+    const schedule = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (!isHidden()) timer = setInterval(check, 2500);
+    };
+    const onVisibilityChange = () => {
+      schedule();
+      if (!isHidden()) check();
+    };
+    schedule();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    return () => {
+      controller.abort();
+      if (timer) clearInterval(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
   }, [authUrl, auth?.authorized, ok, onChanged]);
   const runBusy = async (work: () => Promise<void>, def: string) => {
     setUi((s) => ({ ...s, busy: true }));

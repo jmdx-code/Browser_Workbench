@@ -301,6 +301,8 @@ export function buildServerAppRoutes({
       refs.getInspection()?.syncExternalObservation(profileId, toAcctPatch(patch)),
   });
   refs.setAccountAbnormalReporter(accountAbnormalReporter);
+  const checkBrowserRiskLimit = (profileId: string, actionKind: DailyRiskActionKind) =>
+    repository.activityStats.checkBrowserRiskLimit(profileId, actionKind);
   const getKernel = () => refs.getMainKernel(),
     bumperAdapter = new GroupBumperBrowserAdapter(
       repository.groupBumper,
@@ -309,6 +311,8 @@ export function buildServerAppRoutes({
       (id) => featureExecution.isProfileBusy(id, ['group-bumper', 'page-bumper']),
       1,
       accountAbnormalReporter,
+      undefined,
+      checkBrowserRiskLimit,
     );
   const targetMetadataRefresh = new TargetMetadataRefreshService(bumperAdapter);
   const groupInviterService = new GroupInviterService(
@@ -571,7 +575,6 @@ export function buildServerAppRoutes({
       groupPosterService.syncMaxConcurrency(browserConcurrency),
       groupBumperService.syncMaxConcurrency(browserConcurrency),
       groupInviterService.syncMaxConcurrency(browserConcurrency),
-      googleSheetsService?.syncMaxConcurrency(browserConcurrency, bluestacksConcurrency),
       bluestacksService.syncMaxConcurrency(bluestacksConcurrency),
     ]);
   };
@@ -590,8 +593,6 @@ export function buildServerAppRoutes({
       syncConcurrency(next.browserConcurrency, next.bluestacksConcurrency),
   });
   refs.setAutoSchedulerService(autoSchedulerService);
-  const checkBrowserRiskLimit = (profileId: string, actionKind: DailyRiskActionKind) =>
-    repository.activityStats.checkBrowserRiskLimit(profileId, actionKind);
   const googleOAuthManager = new GoogleOAuthManager(repository.googleSheets);
   const googleSheetsService = new GoogleSheetsService(repository.googleSheets, {
     workspace: workspaceService,
@@ -607,6 +608,8 @@ export function buildServerAppRoutes({
       posterMediaPreparer,
       repository.groupBumper,
       googleOAuthManager,
+      undefined,
+      checkBrowserRiskLimit,
     ),
     prepareMaterialMedia: async (mediaSource) => {
       const prep = await posterMediaPreparer.prepareWithOAuthFallback(mediaSource, () =>

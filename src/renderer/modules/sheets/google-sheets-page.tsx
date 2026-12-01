@@ -2,82 +2,135 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BluestacksState } from '../../../shared/bluestacks.js';
 import type { Group, Profile } from '../../../shared/contracts.js';
 import type {
-  GoogleSheetKind,
   GoogleSheetLink,
   GoogleSheetsOverview,
   PostRecordsSheetConfig,
+  PostRecordsSheetConfigPatch,
   PostScheduleSheetConfig,
+  PostScheduleSheetConfigPatch,
   SheetGridSnapshot,
 } from '../../../shared/google-sheets.js';
 import { api } from '../../api.js';
 import { ConfirmDialog } from '../../confirm-dialog.js';
-import { UI_BETWEEN, UI_ROW, UiSegmented } from '../../ui/primitives.js';
-import { BackdropModal, Btn, errMsg, ModalHeading } from '../shared/module-ui.js';
+import { UI_ROW, UiSegmented } from '../../ui/primitives.js';
+import { Btn, errMsg } from '../shared/module-ui.js';
 import { GoogleSheetsTopbar } from './google-sheets-topbar.js';
 import { SheetBottomTabs } from './sheet-bottom-tabs.js';
 import { RecordsBumpConfigModal, RecordsFrequencyModal } from './sheet-config-modal.js';
 import { SheetConnectModal } from './sheet-connect-modal.js';
 import { SheetDataGrid } from './sheet-data-grid.js';
-const KIND_ORDER: readonly GoogleSheetKind[] = [
-  'post_schedule',
-  'post_records',
-  'group_library',
-  'page_library',
-];
-const KIND_META: Record<GoogleSheetKind, [string, boolean, string, string]> = {
-  group_library: [
-    '小组表',
-    false,
-    '连接小组表',
-    '连接 Google 表格中的「小组表」工作表后，可一键导入或同步小组库。',
-  ],
-  page_library: [
-    '专页表',
-    false,
-    '连接专页表',
-    '连接 Google 表格中的「专页表」工作表后，可双向同步专页 ID、分类、名称与头像。',
-  ],
+
+export type SheetsPageKind = 'post_schedule' | 'post_records';
+
+const KIND_ORDER: readonly SheetsPageKind[] = ['post_schedule', 'post_records'];
+const KIND_META: Record<SheetsPageKind, [string, string, string]> = {
   post_schedule: [
     '排贴表',
-    true,
     '连接排贴表',
     '连接排贴表后，可在顶部直接选择发帖记录表与执行方式并开启自动发帖。',
   ],
   post_records: [
     '发帖记录',
-    true,
     '连接发帖记录表',
     '连接发帖记录表后，可在顶部选择顶贴账号组、编辑本机名并开启自动顶贴。',
   ],
 };
+
+function mergeScheduleCfg(
+  base: PostScheduleSheetConfig | undefined,
+  patch: PostScheduleSheetConfigPatch,
+): PostScheduleSheetConfig | undefined {
+  if (!base) return undefined;
+  return { ...base, ...patch };
+}
+
+function mergeRecordsCfg(
+  base: PostRecordsSheetConfig | undefined,
+  patch: PostRecordsSheetConfigPatch,
+): PostRecordsSheetConfig | undefined {
+  if (!base) return undefined;
+  return {
+    ...base,
+    ...patch,
+    bumperSettings: patch.bumperSettings
+      ? { ...base.bumperSettings, ...patch.bumperSettings }
+      : base.bumperSettings,
+    pageBumperSettings: patch.pageBumperSettings
+      ? { ...base.pageBumperSettings, ...patch.pageBumperSettings }
+      : base.pageBumperSettings,
+  };
+}
+
 const clientGridCache = new Map<string, { snapshot: SheetGridSnapshot; cachedAt: number }>();
 export function clearGoogleSheetsGridCache(linkId?: string): void {
   if (linkId) clientGridCache.delete(linkId);
   else clientGridCache.clear();
 }
+
 export function GoogleSheetsPage(p: {
-  kind: GoogleSheetKind;
+  kind: SheetsPageKind;
   overview: GoogleSheetsOverview | null;
   onOverview: (next: GoogleSheetsOverview) => void;
   profileGroups: readonly Group[];
   profiles: readonly Profile[];
   bluestacksState?: BluestacksState | null;
   globalMaxConcurrency?: number | null;
-  onSelectKind?: (kind: GoogleSheetKind) => void;
+  onSelectKind?: (kind: SheetsPageKind) => void;
   onOpenAuthMenu: () => void;
-  onAfterLibrarySync: () => void;
+  onAfterLibrarySync?: () => void;
   onNotify: (msg: string) => void;
 }) {
-  const { kind, overview, onOverview, onOpenAuthMenu, onAfterLibrarySync, onNotify } = p;
-  const [title, multi, addLabel, emptyHint] = KIND_META[kind];
+  const { kind, overview, onOverview, onOpenAuthMenu, onNotify } = p;
+  const [title, addLabel, emptyHint] = KIND_META[kind];
+
+  const patchQueueByLinkRef = useRef<Map<string, Promise<void>>>(new Map());
+  const inFlightPatchLinksRef = useRef<Map<string, number>>(new Map());
+  const localCommittedCfgRef = useRef<
+    Map<
+      string,
+      {
+        scheduleConfig?: PostScheduleSheetConfig;
+        recordsConfig?: PostRecordsSheetConfig;
+      }
+    >
+  >(new Map());
+  const [patchingConfig, setPatchingConfig] = useState(false);
+
+  const effectiveOverview = useMemo(() => {
+    if (!overview) return null;
+    const inFlight = inFlightPatchLinksRef.current;
+    if (inFlight.size === 0) return overview;
+    let changed = false;
+    const links = overview.links.map((l) => {
+      if ((inFlight.get(l.id) ?? 0) <= 0) return l;
+      const committed = localCommittedCfgRef.current.get(l.id);
+      if (!committed) return l;
+      changed = true;
+      return {
+        ...l,
+        ...(committed.scheduleConfig ? { scheduleConfig: committed.scheduleConfig } : {}),
+        ...(committed.recordsConfig ? { recordsConfig: committed.recordsConfig } : {}),
+      };
+    });
+    return changed ? { ...overview, links } : overview;
+  }, [overview, patchingConfig]);
+
+  const overviewRef = useRef(effectiveOverview);
+  const prevOverviewPropRef = useRef(overview);
+  if (prevOverviewPropRef.current !== overview) {
+    prevOverviewPropRef.current = overview;
+    overviewRef.current = effectiveOverview;
+  }
+
   const linksOfKind = useMemo(
-    () => (overview?.links ?? []).filter((l) => l.kind === kind),
-    [overview?.links, kind],
+    () => (effectiveOverview?.links ?? []).filter((l) => l.kind === kind),
+    [effectiveOverview?.links, kind],
   );
   const allRecordLinks = useMemo(
-    () => (overview?.links ?? []).filter((l) => l.kind === 'post_records'),
-    [overview?.links],
+    () => (effectiveOverview?.links ?? []).filter((l) => l.kind === 'post_records'),
+    [effectiveOverview?.links],
   );
+
   const [activeLinkId, setActiveLinkId] = useState<string | null>(null),
     [gridByLink, setGridByLink] = useState<Record<string, SheetGridSnapshot>>(() =>
       Object.fromEntries([...clientGridCache.entries()].map(([id, e]) => [id, e.snapshot])),
@@ -86,16 +139,13 @@ export function GoogleSheetsPage(p: {
     [busyAction, setBusyAction] = useState<string | null>(null),
     [stoppingLink, setStoppingLink] = useState(false),
     [connectTarget, setConnectTarget] = useState<{
-      kind: GoogleSheetKind;
+      kind: 'post_schedule' | 'post_records';
       bindScheduleId?: string;
     } | null>(null),
-    [modal, setModal] = useState<'bump' | 'freq' | 'import' | null>(null),
+    [modal, setModal] = useState<'bump' | 'freq' | null>(null),
     [logsExpanded, setLogsExpanded] = useState(false),
-    [confirmDlg, setConfirmDlg] = useState<{
-      kind: 'disconnect' | 'overwrite';
-      link: GoogleSheetLink;
-    } | null>(null),
-    [patchingConfig, setPatchingConfig] = useState(false);
+    [confirmDisconnect, setConfirmDisconnect] = useState<GoogleSheetLink | null>(null);
+
   const activeLink = useMemo(
     () =>
       (activeLinkId && linksOfKind.find((l) => l.id === activeLinkId)) || linksOfKind[0] || null,
@@ -105,11 +155,13 @@ export function GoogleSheetsPage(p: {
     if (activeLink && activeLink.id !== activeLinkId) setActiveLinkId(activeLink.id);
     else if (!activeLink && activeLinkId !== null) setActiveLinkId(null);
   }, [activeLink, activeLinkId]);
+
   const refreshOverview = useCallback(async () => {
     const next = await api.googleSheetsOverview();
     onOverview(next);
     return next;
   }, [onOverview]);
+
   const [machineNameDraft, setMachineNameDraft] = useState('');
   const machineTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null),
     machineSavedRef = useRef<{ linkId: string; value: string } | null>(null),
@@ -180,21 +232,23 @@ export function GoogleSheetsPage(p: {
     },
     [],
   );
-  const configPatchChainRef = useRef<Promise<void>>(Promise.resolve()),
-    failedGridLinksRef = useRef<Set<string>>(new Set()),
+
+  const failedGridLinksRef = useRef<Set<string>>(new Set()),
     activeGridReqSeqRef = useRef(0),
     activeLinkIdRef = useRef<string | null>(activeLink?.id ?? null);
   activeLinkIdRef.current = activeLink?.id ?? null;
-  const isAuthorized = Boolean(overview?.auth.authorized);
+
+  const isAuthorized = Boolean(effectiveOverview?.auth.authorized);
   const prevAuthorizedRef = useRef<boolean>(isAuthorized);
   useEffect(() => {
     const wasAuthorized = prevAuthorizedRef.current;
     prevAuthorizedRef.current = isAuthorized;
     if (!wasAuthorized && isAuthorized) failedGridLinksRef.current.clear();
   }, [isAuthorized]);
+
   const loadGrid = useCallback(
     async (linkId: string, manual = false, silent = false) => {
-      if (!overview?.auth.authorized) return;
+      if (!effectiveOverview?.auth.authorized) return;
       if (manual) failedGridLinksRef.current.delete(linkId);
       const reqSeq = silent ? activeGridReqSeqRef.current : ++activeGridReqSeqRef.current;
       if (!silent) setGridLoading(true);
@@ -211,13 +265,14 @@ export function GoogleSheetsPage(p: {
         if (!silent && activeGridReqSeqRef.current === reqSeq) setGridLoading(false);
       }
     },
-    [overview?.auth.authorized, onNotify],
+    [effectiveOverview?.auth.authorized, onNotify],
   );
+
   const activeLinkIdResolved = activeLink?.id ?? null;
   useEffect(() => {
     if (
       !activeLinkIdResolved ||
-      !overview?.auth.authorized ||
+      !effectiveOverview?.auth.authorized ||
       failedGridLinksRef.current.has(activeLinkIdResolved)
     )
       return;
@@ -229,14 +284,16 @@ export function GoogleSheetsPage(p: {
         : { ...prev, [activeLinkIdResolved]: cached.snapshot },
     );
     if (Date.now() - cached.cachedAt > 60_000) void loadGrid(activeLinkIdResolved, false, true);
-  }, [activeLinkIdResolved, overview?.auth.authorized, loadGrid]);
+  }, [activeLinkIdResolved, effectiveOverview?.auth.authorized, loadGrid]);
+
   const activeGrid = activeLink ? (gridByLink[activeLink.id] ?? null) : null;
   const activeLogs = useMemo(() => {
-    const logs = overview?.logs ?? [];
+    const logs = effectiveOverview?.logs ?? [];
     return activeLink
       ? logs.filter((i) => i.linkId === activeLink.id || i.linkId === null).slice(0, 30)
       : logs.slice(0, 20);
-  }, [overview?.logs, activeLink]);
+  }, [effectiveOverview?.logs, activeLink]);
+
   async function runAction(
     label: string,
     work: () => Promise<string | void>,
@@ -255,6 +312,7 @@ export function GoogleSheetsPage(p: {
       setBusyAction(null);
     }
   }
+
   async function stopActiveLink(linkId: string) {
     if (stoppingLink) return;
     setStoppingLink(true);
@@ -268,59 +326,120 @@ export function GoogleSheetsPage(p: {
       setStoppingLink(false);
     }
   }
-  function enqueueConfigPatch(work: () => Promise<void>) {
-    setPatchingConfig(true);
-    const next = configPatchChainRef.current.then(work, work).finally(() => {
-      if (configPatchChainRef.current === next) setPatchingConfig(false);
-    });
-    configPatchChainRef.current = next;
-    return next;
-  }
-  const overviewRef = useRef(overview);
-  overviewRef.current = overview;
+
+  const syncPatchingIndicator = () => {
+    let anyPending = false;
+    for (const count of inFlightPatchLinksRef.current.values()) {
+      if (count > 0) {
+        anyPending = true;
+        break;
+      }
+    }
+    setPatchingConfig(anyPending);
+  };
+
   function patchLinkCfg<K extends 'scheduleConfig' | 'recordsConfig'>(
     key: K,
     linkId: string,
-    patch: K extends 'scheduleConfig'
-      ? Partial<PostScheduleSheetConfig>
-      : Partial<PostRecordsSheetConfig>,
-    toast?: string,
-  ) {
+    patch: K extends 'scheduleConfig' ? PostScheduleSheetConfigPatch : PostRecordsSheetConfigPatch,
+    options?: { toast?: string; rethrow?: boolean },
+  ): Promise<void> {
+    inFlightPatchLinksRef.current.set(linkId, (inFlightPatchLinksRef.current.get(linkId) ?? 0) + 1);
+    syncPatchingIndicator();
+
     const cur = overviewRef.current;
-    if (cur)
-      onOverview({
+    const prevCommitted = localCommittedCfgRef.current.get(linkId);
+    const curLink = cur?.links.find((l) => l.id === linkId);
+    const nextSched =
+      key === 'scheduleConfig'
+        ? mergeScheduleCfg(
+            prevCommitted?.scheduleConfig ?? curLink?.scheduleConfig,
+            patch as PostScheduleSheetConfigPatch,
+          )
+        : (prevCommitted?.scheduleConfig ?? curLink?.scheduleConfig);
+    const nextRec =
+      key === 'recordsConfig'
+        ? mergeRecordsCfg(
+            prevCommitted?.recordsConfig ?? curLink?.recordsConfig,
+            patch as PostRecordsSheetConfigPatch,
+          )
+        : (prevCommitted?.recordsConfig ?? curLink?.recordsConfig);
+
+    localCommittedCfgRef.current.set(linkId, {
+      ...(nextSched ? { scheduleConfig: nextSched } : {}),
+      ...(nextRec ? { recordsConfig: nextRec } : {}),
+    });
+
+    if (cur) {
+      const nextOverview: GoogleSheetsOverview = {
         ...cur,
         links: cur.links.map((l) =>
-          l.id === linkId && l[key] ? { ...l, [key]: { ...l[key], ...patch } } : l,
+          l.id === linkId
+            ? {
+                ...l,
+                ...(nextSched ? { scheduleConfig: nextSched } : {}),
+                ...(nextRec ? { recordsConfig: nextRec } : {}),
+              }
+            : l,
         ),
-      });
-    return enqueueConfigPatch(async () => {
+      };
+      overviewRef.current = nextOverview;
+      onOverview(nextOverview);
+    }
+
+    const prevQueue = patchQueueByLinkRef.current.get(linkId) ?? Promise.resolve();
+    const runTask = async () => {
       try {
         const updated = await api.googleSheetsUpdateLink({ id: linkId, [key]: patch });
-        const latest = overviewRef.current;
-        if (latest)
-          onOverview({
-            ...latest,
-            links: latest.links.map((l) => (l.id === updated.id ? updated : l)),
-          });
-        else await refreshOverview();
-        if (toast) onNotify(toast);
+        const remaining = (inFlightPatchLinksRef.current.get(linkId) ?? 1) - 1;
+        if (remaining <= 0) {
+          inFlightPatchLinksRef.current.delete(linkId);
+          localCommittedCfgRef.current.delete(linkId);
+          const latest = overviewRef.current;
+          if (latest) {
+            const committedOverview: GoogleSheetsOverview = {
+              ...latest,
+              links: latest.links.map((l) => (l.id === updated.id ? updated : l)),
+            };
+            overviewRef.current = committedOverview;
+            onOverview(committedOverview);
+          } else {
+            await refreshOverview();
+          }
+        } else {
+          inFlightPatchLinksRef.current.set(linkId, remaining);
+        }
+        syncPatchingIndicator();
+        if (options?.toast) onNotify(options.toast);
       } catch (err) {
-        await refreshOverview();
+        const remaining = (inFlightPatchLinksRef.current.get(linkId) ?? 1) - 1;
+        if (remaining <= 0) {
+          inFlightPatchLinksRef.current.delete(linkId);
+          localCommittedCfgRef.current.delete(linkId);
+          await refreshOverview().catch(() => {});
+        } else {
+          inFlightPatchLinksRef.current.set(linkId, remaining);
+        }
+        syncPatchingIndicator();
         onNotify(errMsg(err, '保存设置失败'));
+        if (options?.rethrow) throw err;
       }
+    };
+
+    const nextQueue = prevQueue.then(runTask, runTask);
+    const settledQueue = nextQueue.catch(() => {});
+    patchQueueByLinkRef.current.set(linkId, settledQueue);
+    void settledQueue.finally(() => {
+      if (patchQueueByLinkRef.current.get(linkId) === settledQueue)
+        patchQueueByLinkRef.current.delete(linkId);
     });
+    return nextQueue;
   }
-  const saveModalRecordsPatch = (recordsConfig: Record<string, unknown>, msg: string) =>
-    enqueueConfigPatch(async () => {
-      if (!activeLink) return;
-      await api.googleSheetsUpdateLink({ id: activeLink.id, recordsConfig });
-      await refreshOverview();
-      onNotify(msg);
-    });
+
   const isRunning = Boolean(activeLink && activeLink.runtime.activeRunningCount > 0);
   const overviewGlobalConcurrency =
-    (overview as { globalMaxConcurrency?: number | null } | null)?.globalMaxConcurrency ?? null;
+    (effectiveOverview as { globalMaxConcurrency?: number | null } | null)?.globalMaxConcurrency ??
+    null;
   const effectiveGlobalConcurrency = p.globalMaxConcurrency ?? overviewGlobalConcurrency;
   const isAutoEnabled =
     activeLink?.kind === 'post_schedule'
@@ -328,45 +447,20 @@ export function GoogleSheetsPage(p: {
       : activeLink?.kind === 'post_records'
         ? Boolean(activeLink.recordsConfig?.enabled)
         : false;
+
   const kindOptions = useMemo(() => {
-    const links = overview?.links ?? [];
+    const links = effectiveOverview?.links ?? [];
     return KIND_ORDER.map((value) => {
       const c = links.filter((l) => l.kind === value).length;
       return { value, label: KIND_META[value][0], ...(c > 0 ? { count: c } : {}) };
     });
-  }, [overview?.links]);
-  const importOptions = activeLink
-    ? ([
-        {
-          cls: 'border-emerald-300 bg-emerald-50/50 hover:bg-emerald-50',
-          title: '增量导入（推荐）',
-          badgeCls: 'bg-emerald-100 text-emerald-800',
-          badge: '安全不删旧数据',
-          desc: '新增表格里的新 ID，并按表格「类别」更新对应分组；软件里原有但表格里没有的条目会继续保留。',
-          onClick: () => {
-            setModal(null);
-            void runAction('增量导入', async () => {
-              const res = await api.googleSheetsImportLibrary(activeLink.id, 'incremental');
-              onAfterLibrarySync();
-              return res.summary;
-            });
-          },
-        },
-        {
-          cls: 'border-amber-300 bg-amber-50/40 hover:bg-amber-50',
-          title: '覆盖导入（与表格完全对齐）',
-          badgeCls: 'bg-amber-100 text-amber-800',
-          badge: '会删除多余条目',
-          desc: '以当前 Google 表格为准：新增新 ID、更新分类，并移除软件里多余的不在表格中的条目。',
-          onClick: () => setConfirmDlg({ kind: 'overwrite', link: activeLink }),
-        },
-      ] as const)
-    : [];
+  }, [effectiveOverview?.links]);
+
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col gap-2 overflow-hidden bg-[var(--bg)] p-3">
       {p.onSelectKind && (
         <div className="flex shrink-0 items-center pt-0.5">
-          <UiSegmented<GoogleSheetKind>
+          <UiSegmented<SheetsPageKind>
             ariaLabel="切换云表类型"
             value={kind}
             options={kindOptions}
@@ -378,10 +472,12 @@ export function GoogleSheetsPage(p: {
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
           <div className={UI_ROW}>
             <strong>
-              {overview?.auth.lastError ? 'Google 表格授权已失效' : '尚未完成 Google 表格授权'}
+              {effectiveOverview?.auth.lastError
+                ? 'Google 表格授权已失效'
+                : '尚未完成 Google 表格授权'}
             </strong>
             <span className="text-xs text-amber-800">
-              {overview?.auth.lastError || '请先前往授权与图床设置完成 Google 授权。'}
+              {effectiveOverview?.auth.lastError || '请先前往授权与图床设置完成 Google 授权。'}
             </span>
           </div>
           <Btn v="primary" onClick={onOpenAuthMenu}>
@@ -409,17 +505,15 @@ export function GoogleSheetsPage(p: {
         onOpenConnectRecordForSchedule={(id) =>
           setConnectTarget({ kind: 'post_records', bindScheduleId: id })
         }
-        onOpenImportModal={() => setModal('import')}
         onOpenBumpModal={() => setModal('bump')}
         onOpenFreqModal={() => setModal('freq')}
-        onConfirmDisconnect={(link) => setConfirmDlg({ kind: 'disconnect', link })}
         onRunAction={(l, w) => void runAction(l, w)}
         onStopActiveLink={(id) => void stopActiveLink(id)}
         onPatchScheduleConfig={(id, patch, toast) =>
-          void patchLinkCfg('scheduleConfig', id, patch, toast)
+          void patchLinkCfg('scheduleConfig', id, patch, toast ? { toast } : undefined)
         }
         onPatchRecordsConfig={(id, patch, toast) =>
-          void patchLinkCfg('recordsConfig', id, patch, toast)
+          void patchLinkCfg('recordsConfig', id, patch, toast ? { toast } : undefined)
         }
         onMachineNameChange={(linkId, val) => {
           setMachineNameDraft(val);
@@ -441,7 +535,7 @@ export function GoogleSheetsPage(p: {
           emptyTitle={activeLink ? '表格暂无数据' : `尚未连接${title}`}
           emptyHint={emptyHint}
           showToolbar={true}
-          enableStatusFilter={kind === 'post_schedule' || kind === 'post_records'}
+          enableStatusFilter={true}
           onResetStuckRows={
             kind === 'post_schedule' && activeLink && isAuthorized
               ? () =>
@@ -497,14 +591,14 @@ export function GoogleSheetsPage(p: {
           )}
         </div>
       )}
-      {multi && linksOfKind.length > 0 && (
+      {linksOfKind.length > 0 && (
         <SheetBottomTabs
           links={linksOfKind}
           activeLinkId={activeLink?.id ?? null}
           addLabel={addLabel}
           onSelect={setActiveLinkId}
           onAdd={() => (!isAuthorized ? onOpenAuthMenu() : setConnectTarget({ kind }))}
-          onDelete={(link) => setConfirmDlg({ kind: 'disconnect', link })}
+          onDelete={(link) => setConfirmDisconnect(link)}
           onRename={async (id, nextTitle) => {
             try {
               await api.googleSheetsUpdateLink({ id, title: nextTitle });
@@ -523,7 +617,7 @@ export function GoogleSheetsPage(p: {
           sameDocSuggestionLabel={
             connectTarget.bindScheduleId ? '填入当前排贴表所属文档并读取' : undefined
           }
-          existingLinks={overview?.links ?? []}
+          existingLinks={effectiveOverview?.links ?? []}
           onClose={() => setConnectTarget(null)}
           onConnected={(id) => {
             const bindId = connectTarget.bindScheduleId;
@@ -533,7 +627,7 @@ export function GoogleSheetsPage(p: {
                 'scheduleConfig',
                 bindId,
                 { targetRecordLinkId: id },
-                '已连接发帖记录表并自动绑定',
+                { toast: '已连接发帖记录表并自动绑定' },
               );
             else {
               setActiveLinkId(id);
@@ -547,22 +641,8 @@ export function GoogleSheetsPage(p: {
         <RecordsBumpConfigModal
           link={activeLink}
           onClose={() => setModal(null)}
-          onSave={(patch) =>
-            saveModalRecordsPatch(
-              {
-                commentPool: patch.commentPool,
-                bumperSettings: {
-                  ...(activeLink.recordsConfig?.bumperSettings ?? {}),
-                  likeProbability: patch.likeProbability,
-                  commentProbability: patch.commentProbability,
-                  consumeCommentOnUse: patch.consumeCommentOnUse,
-                  enableSound: patch.enableSound,
-                  useLongPressReaction: patch.useLongPressReaction,
-                  reactionTypes: patch.reactionTypes,
-                },
-              },
-              '顶贴配置已保存',
-            )
+          onAutoSavePatch={(patch) =>
+            patchLinkCfg('recordsConfig', activeLink.id, patch, { rethrow: true })
           }
         />
       )}
@@ -571,86 +651,20 @@ export function GoogleSheetsPage(p: {
           link={activeLink}
           globalMaxConcurrency={effectiveGlobalConcurrency}
           onClose={() => setModal(null)}
-          onSave={(patch) =>
-            saveModalRecordsPatch(
-              {
-                activePollMinutes: patch.activePollMinutes,
-                semiActiveAfterIdlePolls: patch.semiActiveAfterIdlePolls,
-                semiActivePollMinutes: patch.semiActivePollMinutes,
-                bumperSettings: {
-                  ...(activeLink.recordsConfig?.bumperSettings ?? {}),
-                  maxLikesPerPost: patch.maxLikesPerPost,
-                  dailyMaxLikesPerAccount: patch.dailyMaxLikesPerAccount,
-                  maxPostAgeHours: patch.maxPostAgeHours,
-                },
-              },
-              '频率限制已保存',
-            )
+          onAutoSavePatch={(patch) =>
+            patchLinkCfg('recordsConfig', activeLink.id, patch, { rethrow: true })
           }
         />
       )}
-      {modal === 'import' && activeLink && (
-        <BackdropModal
-          label="选择导入方式"
-          modalClass="contents"
-          blockEscape={confirmDlg?.kind === 'overwrite'}
-          onClose={() => setModal(null)}
-        >
-          <div className="modal flex w-[min(540px,92vw)] flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-white text-[var(--text)] shadow-2xl">
-            <ModalHeading
-              title={`从${title}导入软件库`}
-              subtitle="请选择如何将表格中的 ID 与类别同步到本机软件库："
-              onClose={() => setModal(null)}
-            />
-            <div className="flex flex-col gap-2.5 p-4">
-              {importOptions.map((opt) => (
-                <button
-                  key={opt.title}
-                  type="button"
-                  className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border p-3.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${opt.cls}`}
-                  disabled={Boolean(busyAction)}
-                  onClick={opt.onClick}
-                >
-                  <div className={UI_BETWEEN}>
-                    <strong className="text-sm font-semibold text-slate-900">{opt.title}</strong>
-                    <span
-                      className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${opt.badgeCls}`}
-                    >
-                      {opt.badge}
-                    </span>
-                  </div>
-                  <p className="m-0 text-xs leading-relaxed text-[var(--text-2)]">{opt.desc}</p>
-                </button>
-              ))}
-            </div>
-          </div>
-        </BackdropModal>
-      )}
-      {confirmDlg && (
+      {confirmDisconnect && (
         <ConfirmDialog
-          title={
-            confirmDlg.kind === 'disconnect'
-              ? `确认移除「${confirmDlg.link.title}」`
-              : '确认覆盖导入软件库'
-          }
-          description={
-            confirmDlg.kind === 'disconnect'
-              ? '移除连接后工作台将停止读写此工作表（不会删除或修改 Google 云端表格文件）。'
-              : `确定要执行「覆盖导入」吗？软件内存在但云端${title}里没有的条目将被从软件库删除（已有本地头像不会被清空）。`
-          }
-          label={confirmDlg.kind === 'disconnect' ? '确认移除' : '确认覆盖导入'}
-          onClose={() => setConfirmDlg(null)}
+          title={`确认移除「${confirmDisconnect.title}」`}
+          description="移除连接后工作台将停止读写此工作表（不会删除或修改 Google 云端表格文件）。"
+          label="确认移除"
+          onClose={() => setConfirmDisconnect(null)}
           onConfirm={async () => {
-            const { kind: dlgKind, link } = confirmDlg;
-            setConfirmDlg(null);
-            if (dlgKind === 'overwrite') {
-              setModal(null);
-              return void (await runAction('覆盖导入', async () => {
-                const res = await api.googleSheetsImportLibrary(link.id, 'overwrite');
-                onAfterLibrarySync();
-                return res.summary;
-              }));
-            }
+            const link = confirmDisconnect;
+            setConfirmDisconnect(null);
             const idx = linksOfKind.findIndex((i) => i.id === link.id),
               fallback = linksOfKind[idx + 1]?.id ?? linksOfKind[idx - 1]?.id ?? null;
             await runAction(

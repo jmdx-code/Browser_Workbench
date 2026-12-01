@@ -806,6 +806,7 @@ describe('GoogleSheetsService end-to-end orchestration (M1–M4)', () => {
         bumperProfileGroupIds: ['grp-bumper'],
         collectMetricsOnThisPc: true,
         bumperSettings: { maxPostAgeHours: 120 },
+        pageBumperSettings: { maxPostAgeHours: 120 },
       },
     });
     const schedLink = await service.createLink({

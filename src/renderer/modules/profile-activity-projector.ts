@@ -490,12 +490,7 @@ export function buildWorkbenchProjection(p: WorkbenchProjectionParams) {
   const bsCount = (flag: boolean | undefined, counts: RunFlags | undefined) =>
     flag ? Math.max(1, countRunning(counts)) : 0;
   const activeSheetsModule =
-    viewKind === 'sheets-schedule' ||
-    viewKind === 'sheets-records' ||
-    viewKind === 'sheets-groups' ||
-    viewKind === 'sheets-pages'
-      ? viewKind
-      : undefined;
+    viewKind === 'sheets-schedule' || viewKind === 'sheets-records' ? viewKind : undefined;
   const navItems = buildFeatureNavItems({
     carrier: carrier ?? (viewKind.startsWith('bluestacks-') ? 'bluestacks' : 'browser'),
     ...(activeSheetsModule ? { activeSheetsModule } : {}),

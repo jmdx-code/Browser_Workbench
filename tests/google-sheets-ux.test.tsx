@@ -604,7 +604,7 @@ describe('Google Sheets streamlined UX (auth one-step, multi-token auto-save, em
       recordsConfig: { collectMetricsOnThisPc: true },
     });
 
-    // 4. 顶贴配置 modal contains 3 text/number inputs plus full bumper switches & reaction pills
+    // 4. 顶贴配置 modal contains Group/Page tabs, 8 controls (mode select, 6 numbers, comment pool), auto-save switches & reaction pills
     const bumpBtn = Array.from(host.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === '顶贴配置',
     );
@@ -614,17 +614,23 @@ describe('Google Sheets streamlined UX (auth one-step, multi-token auto-save, em
     });
     const bumpDialog = host.querySelector('[role="dialog"][aria-label="顶贴配置"]') as HTMLElement;
     expect(bumpDialog).toBeTruthy();
-    expect(bumpDialog.querySelectorAll('input, textarea, select').length).toBe(3);
-    for (const swLabel of ['留言后移除', '开启声音', '长按选表情']) {
+    expect(bumpDialog.querySelectorAll('input, textarea, select').length).toBe(8);
+    expect(bumpDialog.textContent).toContain('小组贴参数');
+    expect(bumpDialog.textContent).toContain('专页贴参数');
+    for (const swLabel of ['留言用完自动移除', '开启声音', '使用长按表情']) {
       expect(bumpDialog.querySelector(`[role="switch"][aria-label="${swLabel}"]`)).toBeTruthy();
     }
     const longPressSwitch = bumpDialog.querySelector(
-      '[role="switch"][aria-label="长按选表情"]',
+      '[role="switch"][aria-label="使用长按表情"]',
     ) as HTMLButtonElement;
     await act(async () => {
       longPressSwitch.click();
     });
     expect(bumpDialog.querySelector('[role="group"][aria-label="表情类型选择"]')).toBeTruthy();
+    expect(api.googleSheetsUpdateLink).toHaveBeenCalledWith({
+      id: 'rec-1',
+      recordsConfig: { bumperSettings: { useLongPressReaction: true } },
+    });
     expect(bumpDialog.textContent).not.toContain('本机');
     expect(bumpDialog.textContent).not.toContain('积极监听');
     const closeBump = Array.from(bumpDialog.querySelectorAll('button')).find(

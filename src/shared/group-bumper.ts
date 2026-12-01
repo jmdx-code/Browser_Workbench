@@ -28,13 +28,31 @@ export const BumperSettings = strictObj({
   maxLikesPerPost: max500.default(50),
   likeProbability: pct.default(100),
   commentProbability: pct.default(30),
-  shareToStoryProbability: pct.default(0),
+  shareToStoryProbability: pct.default(10),
   consumeCommentOnUse: z.boolean().default(false),
   enableSound: z.boolean().default(false),
   useLongPressReaction: z.boolean().default(false),
   reactionTypes: z.array(BumperReactionType).min(1).max(7).default(['care', 'love', 'like']),
   closeBrowserOnFinish: z.boolean().default(false),
 });
+export const BumperSettingsPatch = strictObj({
+  searchMode: z.enum(['time_sort', 'page_group_feed', 'random_browse']).optional(),
+  maxPostAgeHours: intRange(1, 720).optional(),
+  maxPostsPerGroupPage: max50.optional(),
+  maxPostsPerPage: max50.optional(),
+  maxConcurrentProfiles: max50.optional(),
+  dailyMaxLikesPerAccount: max500.optional(),
+  maxLikesPerPost: max500.optional(),
+  likeProbability: pct.optional(),
+  commentProbability: pct.optional(),
+  shareToStoryProbability: pct.optional(),
+  consumeCommentOnUse: optBool,
+  enableSound: optBool,
+  useLongPressReaction: optBool,
+  reactionTypes: z.array(BumperReactionType).min(1).max(7).optional(),
+  closeBrowserOnFinish: optBool,
+});
+export type BumperSettingsPatch = z.infer<typeof BumperSettingsPatch>;
 export type BumperSettings = Omit<
   z.infer<typeof BumperSettings>,
   | 'shareToStoryProbability'

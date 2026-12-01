@@ -334,24 +334,49 @@ describe('W6 Google Sheets UI full config parity, toolbar, reset-stuck, and re-a
     const profiles: Profile[] = Array.from({ length: 65 }, (_, i) =>
       makeProfile(i + 1, i < 5 ? 'grp-1' : null),
     );
+    let liveLink = recLink;
     const overview = makeOverview([recLink], true, { globalMaxConcurrency: 12 });
     vi.mocked(api.googleSheetsOverview).mockResolvedValue(overview);
-    vi.mocked(api.googleSheetsUpdateLink).mockResolvedValue(recLink);
+    vi.mocked(api.googleSheetsUpdateLink).mockImplementation(async (patch) => {
+      const rcPatch = (patch as { recordsConfig?: Record<string, unknown> }).recordsConfig;
+      if (rcPatch && liveLink.recordsConfig) {
+        const nextBumper = rcPatch.bumperSettings
+          ? {
+              ...liveLink.recordsConfig.bumperSettings,
+              ...(rcPatch.bumperSettings as Record<string, unknown>),
+            }
+          : liveLink.recordsConfig.bumperSettings;
+        liveLink = {
+          ...liveLink,
+          recordsConfig: {
+            ...liveLink.recordsConfig,
+            ...(rcPatch as Partial<typeof liveLink.recordsConfig>),
+            bumperSettings: nextBumper,
+          },
+        };
+      }
+      return liveLink;
+    });
 
-    await act(async () => {
-      root.render(
+    function StatefulSheets() {
+      const [ov, setOv] = React.useState(overview);
+      return (
         <GoogleSheetsPage
           kind="post_records"
-          overview={overview}
-          onOverview={() => {}}
+          overview={ov}
+          onOverview={setOv}
           profileGroups={groups}
           profiles={profiles}
           bluestacksState={makeBsState(65)}
           onOpenAuthMenu={() => {}}
           onAfterLibrarySync={() => {}}
           onNotify={() => {}}
-        />,
+        />
       );
+    }
+
+    await act(async () => {
+      root.render(<StatefulSheets />);
     });
     await flush();
 
@@ -425,7 +450,7 @@ describe('W6 Google Sheets UI full config parity, toolbar, reset-stuck, and re-a
       }),
     );
 
-    // 2. 顶贴配置 modal exposes consumeCommentOnUse, enableSound, useLongPressReaction, reactionTypes
+    // 2. 顶贴配置 modal exposes consumeCommentOnUse, enableSound, useLongPressReaction, reactionTypes with immediate auto-save
     const bumpBtn = Array.from(host.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === '顶贴配置',
     ) as HTMLButtonElement;
@@ -435,9 +460,9 @@ describe('W6 Google Sheets UI full config parity, toolbar, reset-stuck, and re-a
     const bumpDlg = host.querySelector('[role="dialog"][aria-label="顶贴配置"]') as HTMLElement;
     expect(bumpDlg).toBeTruthy();
     await act(async () => {
-      (bumpDlg.querySelector('button[aria-label="留言后移除"]') as HTMLButtonElement).click();
+      (bumpDlg.querySelector('button[aria-label="留言用完自动移除"]') as HTMLButtonElement).click();
       (bumpDlg.querySelector('button[aria-label="开启声音"]') as HTMLButtonElement).click();
-      (bumpDlg.querySelector('button[aria-label="长按选表情"]') as HTMLButtonElement).click();
+      (bumpDlg.querySelector('button[aria-label="使用长按表情"]') as HTMLButtonElement).click();
     });
     const hahaBtn = Array.from(bumpDlg.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('哈'),
@@ -446,12 +471,6 @@ describe('W6 Google Sheets UI full config parity, toolbar, reset-stuck, and re-a
     await act(async () => {
       hahaBtn.click();
     });
-    const saveBumpBtn = Array.from(bumpDlg.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '保存',
-    ) as HTMLButtonElement;
-    await act(async () => {
-      saveBumpBtn.click();
-    });
     await flush();
     expect(api.googleSheetsUpdateLink).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -459,13 +478,46 @@ describe('W6 Google Sheets UI full config parity, toolbar, reset-stuck, and re-a
         recordsConfig: expect.objectContaining({
           bumperSettings: expect.objectContaining({
             consumeCommentOnUse: true,
+          }),
+        }),
+      }),
+    );
+    expect(api.googleSheetsUpdateLink).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'rec-1',
+        recordsConfig: expect.objectContaining({
+          bumperSettings: expect.objectContaining({
             enableSound: true,
+          }),
+        }),
+      }),
+    );
+    expect(api.googleSheetsUpdateLink).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'rec-1',
+        recordsConfig: expect.objectContaining({
+          bumperSettings: expect.objectContaining({
             useLongPressReaction: true,
+          }),
+        }),
+      }),
+    );
+    expect(api.googleSheetsUpdateLink).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'rec-1',
+        recordsConfig: expect.objectContaining({
+          bumperSettings: expect.objectContaining({
             reactionTypes: ['care', 'love', 'like', 'haha'],
           }),
         }),
       }),
     );
+    const closeBumpBtn = bumpDlg.querySelector(
+      'button[aria-label="关闭弹窗"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      closeBumpBtn.click();
+    });
 
     // 3. 频率限制 modal displays inherited globalMaxConcurrency cleanly
     const freqBtn = Array.from(host.querySelectorAll('button')).find(

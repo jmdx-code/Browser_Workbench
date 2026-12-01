@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_BLUESTACKS_RISK_LIMIT_SETTINGS,
   type BluestacksState,
@@ -16,11 +16,15 @@ import {
 import { api } from '../api.js';
 import { UI_HINT, UI_INPUT_SM, UI_ROW_BT, UiSwitch } from '../ui/primitives.js';
 import {
+  ControlledNumberInput,
+  type ControlledNumberInputHandle,
+} from './shared/controlled-number-input.js';
+import {
   BackdropModal,
   Btn,
   Chk,
-  CtrlNum,
   DataTbl,
+  Fld,
   InFld,
   ModalHeading,
   NoticeBanner,
@@ -32,12 +36,12 @@ export type DailyRiskTargetItem = { id: string; title: string; subtitle?: string
 const RULE_SPECS: ReadonlyArray<
   readonly [string, string, string, keyof DailyRiskLimitRule, number, number]
 > = [
-  ['总', '每日总动作上限', '总动作上限', 'dailyMaxTotalActions', 2000, 60],
-  ['顶', '每日顶贴上限', '顶贴上限', 'dailyMaxBumps', 500, 30],
-  ['帖', '每日发帖上限', '发帖上限', 'dailyMaxPosts', 200, 10],
-  ['邀', '每日邀人上限', '邀人上限', 'dailyMaxInvites', 300, 20],
-  ['赞', '每日活跃点赞上限', '点赞上限', 'dailyMaxActiveLikes', 300, 25],
-  ['快', '每日分享快拍上限', '快拍上限', 'dailyMaxStoryShares', 50, 2],
+  ['总', '每日总动作上限', '总动作上限', 'dailyMaxTotalActions', 2000, 200],
+  ['顶', '每日顶贴上限', '顶贴上限', 'dailyMaxBumps', 500, 50],
+  ['帖', '每日发帖上限', '发帖上限', 'dailyMaxPosts', 200, 50],
+  ['邀', '每日邀人上限', '邀人上限', 'dailyMaxInvites', 1000, 300],
+  ['赞', '每日活跃点赞上限', '点赞上限', 'dailyMaxActiveLikes', 300, 50],
+  ['快', '每日分享快拍上限', '快拍上限', 'dailyMaxStoryShares', 50, 5],
 ];
 const emptyUsage = (targetId: string, rules: DailyRiskLimitRule): TargetDailyUsage => ({
   targetId,
@@ -83,6 +87,28 @@ export function DailyRiskLimitModal(p: {
         }
       : DEFAULT_DAILY_RISK_LIMIT_SETTINGS,
   );
+  const [autoSaveStatus, setAutoSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>(
+    'idle',
+  );
+  const [autoSaveError, setAutoSaveError] = useState('');
+  const latestCfgRef = useRef<DailyRiskLimitSettings>(cfg);
+  const dirtyGlobalRef = useRef(false);
+  const inFlightGlobalRef = useRef(0);
+  const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
+  const mountedRef = useRef(true);
+  const ruleInputRefs = useRef<
+    Partial<Record<keyof DailyRiskLimitRule, ControlledNumberInputHandle | null>>
+  >({});
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (dirtyGlobalRef.current) {
+        dirtyGlobalRef.current = false;
+        void enqueuePersist(latestCfgRef.current.perTargetOverrides, false);
+      }
+    };
+  }, []);
   useEffect(() => {
     if (isBs) return;
     const ctrl = new AbortController();
@@ -92,7 +118,10 @@ export function DailyRiskLimitModal(p: {
       (res) => {
         if (ctrl.signal.aborted) return;
         setBrowserData(res);
+        latestCfgRef.current = res.settings;
         setCfg(res.settings);
+        dirtyGlobalRef.current = false;
+        setAutoSaveStatus('idle');
         setLoadingBrowser(false);
       },
       (e) => {
@@ -134,33 +163,88 @@ export function DailyRiskLimitModal(p: {
             a.target.title.localeCompare(b.target.title),
       );
   }, [p.targets, usageById, cfg, search, onlyRisky]);
-  const persist = async (nextOverrides = cfg.perTargetOverrides) => {
-    setNotice('');
-    return run(async () => {
-      if (isBs) {
-        const { perTargetOverrides: _, ...rules } = cfg;
-        const nextBs = await api.bluestacksAction('risk-limits', {
-          ...rules,
-          perInstanceOverrides: nextOverrides,
-        });
-        setCfg((prev) => ({ ...prev, perTargetOverrides: nextOverrides }));
-        p.onBluestacksChange?.(nextBs);
-      } else {
-        const next = await api.saveBrowserRiskLimits({ ...cfg, perTargetOverrides: nextOverrides });
-        setBrowserData(next);
-        setCfg(next.settings);
-        p.onBrowserSaved?.(next);
-      }
+  const executeSave = async (
+    nextOverrides: Record<string, DailyRiskLimitOverride>,
+    showNotice: boolean,
+  ): Promise<boolean> => {
+    const snap = { ...latestCfgRef.current, perTargetOverrides: nextOverrides };
+    if (isBs) {
+      const { perTargetOverrides: _, ...rules } = snap;
+      const nextBs = await api.bluestacksAction('risk-limits', {
+        ...rules,
+        perInstanceOverrides: nextOverrides,
+      });
+      latestCfgRef.current = snap;
+      if (mountedRef.current && !dirtyGlobalRef.current) setCfg(snap);
+      p.onBluestacksChange?.(nextBs);
+    } else {
+      const next = await api.saveBrowserRiskLimits(snap);
+      if (mountedRef.current) setBrowserData(next);
+      latestCfgRef.current = next.settings;
+      if (mountedRef.current && !dirtyGlobalRef.current) setCfg(next.settings);
+      p.onBrowserSaved?.(next);
+    }
+    if (showNotice) {
       const okMsg = `已保存${isBs ? '蓝蝶' : '浏览器'}每日安全限额设置`;
-      setNotice(okMsg);
+      if (mountedRef.current) setNotice(okMsg);
       p.onNotify?.(okMsg);
+    }
+    return true;
+  };
+  const enqueuePersist = (
+    nextOverrides = latestCfgRef.current.perTargetOverrides,
+    showNotice = false,
+  ): Promise<boolean> => {
+    inFlightGlobalRef.current += 1;
+    if (mountedRef.current) {
+      setAutoSaveStatus('saving');
+      setAutoSaveError('');
+      if (showNotice) setNotice('');
+    }
+    const task = async (): Promise<boolean> => {
+      try {
+        await executeSave(nextOverrides, showNotice);
+        if (mountedRef.current && !dirtyGlobalRef.current) setAutoSaveStatus('saved');
+        return true;
+      } catch (e) {
+        if (mountedRef.current) {
+          setAutoSaveStatus('error');
+          setAutoSaveError(errMsg(e, '保存日限额设置失败'));
+        }
+        return false;
+      } finally {
+        inFlightGlobalRef.current = Math.max(0, inFlightGlobalRef.current - 1);
+      }
+    };
+    const chained = saveChainRef.current.then(task, task);
+    saveChainRef.current = chained;
+    return chained;
+  };
+  const flushGlobalInputsSync = () => {
+    for (const [, , , key] of RULE_SPECS) void ruleInputRefs.current[key]?.flush();
+  };
+  const handleClose = () => {
+    flushGlobalInputsSync();
+    if (dirtyGlobalRef.current) {
+      dirtyGlobalRef.current = false;
+      void enqueuePersist(latestCfgRef.current.perTargetOverrides, false);
+    }
+    p.onClose();
+  };
+  const persistManual = async (nextOverrides = latestCfgRef.current.perTargetOverrides) => {
+    setNotice('');
+    flushGlobalInputsSync();
+    dirtyGlobalRef.current = false;
+    return run(async () => {
+      const ok = await enqueuePersist(nextOverrides, true);
+      if (!ok) throw new Error('保存日限额设置失败');
     }, '保存日限额设置失败');
   };
   const applyOverride = async (id: string, nextVal: DailyRiskLimitOverride | null) => {
-    const nextOverrides = { ...cfg.perTargetOverrides };
+    const nextOverrides = { ...latestCfgRef.current.perTargetOverrides };
     if (nextVal) nextOverrides[id] = nextVal;
     else delete nextOverrides[id];
-    if (await persist(nextOverrides)) setEditingId(null);
+    if (await persistManual(nextOverrides)) setEditingId(null);
   };
   const reachedCount = [...usageById.values()].filter((u) => u.limitReached).length;
   const overrideCount = Object.keys(cfg.perTargetOverrides).length;
@@ -172,19 +256,21 @@ export function DailyRiskLimitModal(p: {
       label="单号日限额设置"
       modalClass="w-[min(880px,95vw)]"
       busy={busy}
-      onClose={p.onClose}
+      onClose={handleClose}
     >
       <ModalHeading
         title={`每日安全限额设置（${isBs ? '蓝蝶模拟器' : 'Chrome 浏览器'}）`}
         className="px-0 pt-0 pb-1"
         disabled={busy}
-        onClose={p.onClose}
+        onClose={handleClose}
       />
       <p className="m-0 text-xs text-[var(--text-3)]">
         默认按全局日限额执行，超限账号将自动休眠跳过（不误判封号）。可在下方为单个窗口设置单独覆盖限额；填
         0 表示该单项不限制。
       </p>
-      {(loadErr || error) && <NoticeBanner tone="err">{loadErr || error}</NoticeBanner>}
+      {(loadErr || error || autoSaveError) && (
+        <NoticeBanner tone="err">{loadErr || error || autoSaveError}</NoticeBanner>
+      )}
       {notice && <NoticeBanner tone="ok">{notice}</NoticeBanner>}
       <div className="rounded-xl border border-[var(--line)] bg-slate-50/70 p-3">
         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -193,7 +279,13 @@ export function DailyRiskLimitModal(p: {
               checked={cfg.enabled}
               disabled={busy || loadingBrowser}
               label="开启日限额保护"
-              onCheckedChange={(enabled) => setCfg((prev) => ({ ...prev, enabled }))}
+              onCheckedChange={(enabled) => {
+                const next = { ...latestCfgRef.current, enabled };
+                latestCfgRef.current = next;
+                dirtyGlobalRef.current = false;
+                setCfg(next);
+                void enqueuePersist(next.perTargetOverrides, false);
+              }}
             />
             {reachedCount > 0 && (
               <TonePill label={`今日已休眠 ${reachedCount} 个`} color="#c53030" bg="#fff5f5" />
@@ -206,28 +298,55 @@ export function DailyRiskLimitModal(p: {
               color={totalStoryShares > 0 ? '#6d28d9' : '#475569'}
               bg={totalStoryShares > 0 ? '#f5f3ff' : '#f1f5f9'}
             />
+            {autoSaveStatus === 'saving' && (
+              <TonePill label="保存中…" color="#255fd6" bg="#e9f0fe" />
+            )}
+            {autoSaveStatus === 'saved' && (
+              <TonePill label="已自动保存" color="#1f9d55" bg="#e5f5ec" />
+            )}
+            {autoSaveStatus === 'error' && (
+              <TonePill label="自动保存失败" color="#c53030" bg="#fff5f5" />
+            )}
           </div>
           <Btn
             v="primary"
             disabled={busy || loadingBrowser}
-            onClick={() => void persist(cfg.perTargetOverrides)}
+            onClick={() => void persistManual(latestCfgRef.current.perTargetOverrides)}
           >
             {busy ? '保存中…' : '保存全局限额'}
           </Btn>
         </div>
         <div className="grid grid-cols-6 gap-2 max-[860px]:grid-cols-3 max-[560px]:grid-cols-2">
           {RULE_SPECS.map(([, label, short, key, max, def]) => (
-            <CtrlNum
-              key={key}
-              label={label}
-              aria={short}
-              val={cfg[key]}
-              min={0}
-              max={max}
-              def={def}
-              disabled={busy || loadingBrowser}
-              onChange={(n) => setCfg((prev) => ({ ...prev, [key]: n }))}
-            />
+            <Fld key={key} label={label}>
+              <ControlledNumberInput
+                ref={(el) => {
+                  ruleInputRefs.current[key] = el;
+                }}
+                ariaLabel={short}
+                value={cfg[key]}
+                min={0}
+                max={max}
+                defaultValue={def}
+                disabled={busy || loadingBrowser}
+                debounceMs={350}
+                onChange={(n) => {
+                  const next = { ...latestCfgRef.current, [key]: n };
+                  latestCfgRef.current = next;
+                  dirtyGlobalRef.current = true;
+                  setCfg(next);
+                  setAutoSaveStatus('saving');
+                  setAutoSaveError('');
+                }}
+                onCommit={(n) => {
+                  const next = { ...latestCfgRef.current, [key]: n };
+                  latestCfgRef.current = next;
+                  dirtyGlobalRef.current = false;
+                  setCfg(next);
+                  return enqueuePersist(next.perTargetOverrides, false);
+                }}
+              />
+            </Fld>
           ))}
         </div>
       </div>

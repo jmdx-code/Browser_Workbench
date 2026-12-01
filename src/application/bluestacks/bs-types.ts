@@ -7,13 +7,19 @@ import type {
   BluestacksFolder,
   BluestacksHealthCheckState,
   BluestacksInstance,
+  BluestacksInviterSettings,
+  BluestacksLoginAccountEditable,
+  BluestacksLoginAccountStatus,
+  BluestacksLoginAccountSummary,
   BluestacksModuleProfileStat,
+  BluestacksPosterSettings,
   BluestacksQuickActiveStepType,
   BluestacksRiskLimitSettings,
   BluestacksRuntimeConfig,
   BluestacksWorkerKind,
 } from '../../shared/bluestacks.js';
 import type { HumanizationLevel, SavedCombination } from '../../shared/contracts.js';
+import type { SheetGroupBumpMode, SheetPageBumpMode } from '../../shared/google-sheets.js';
 import type {
   BumperProfileStat,
   BumperScope,
@@ -23,7 +29,7 @@ import type {
 import type { PosterLog, PosterMaterial } from '../../shared/group-poster.js';
 import type { PostBumpRecordsPort } from '../../shared/post-bump-records.js';
 import type { FeatureExecutionRegistry } from '../feature-execution-registry.js';
-import { Workboard } from '../workboard.js';
+import { createTestWorkboard } from '../workboard.js';
 export interface BluestacksActiveStepParam {
   type: BluestacksQuickActiveStepType;
   friendAction?: 'accept' | 'add_suggested';
@@ -185,6 +191,8 @@ type SavedSettingsShape = {
   bumperSettings: BumperSettings;
   pageBumperSettings?: BumperSettings;
   riskLimitSettings?: BluestacksRiskLimitSettings;
+  inviterSettings?: BluestacksInviterSettings;
+  posterSettings?: BluestacksPosterSettings;
 };
 export interface BluestacksServiceRepository {
   savedSettings(): SavedSettingsShape;
@@ -192,6 +200,8 @@ export interface BluestacksServiceRepository {
   saveBumperSettings(input: unknown): BumperSettings;
   savePageBumperSettings?(input: unknown): BumperSettings;
   saveRiskLimitSettings?(input: unknown): BluestacksRiskLimitSettings;
+  saveInviterSettings?(input: unknown): BluestacksInviterSettings;
+  savePosterSettings?(input: unknown): BluestacksPosterSettings;
   recordDailyActiveAction?(
     id: string,
     kind?: 'like' | 'action' | 'story-share' | 'group-join',
@@ -214,6 +224,17 @@ export interface BluestacksServiceRepository {
   todayCounts(now?: number, sourceMode?: BumperScope): Record<string, number>;
   total(sourceMode?: BumperScope): number;
   invitedFriendIdsForGroup?(groupId: string): ReadonlySet<string> | ReadonlyArray<string>;
+  listLoginAccountSummaries?(): Record<string, BluestacksLoginAccountSummary>;
+  listLoginAccountsEditable?(): BluestacksLoginAccountEditable[];
+  upsertLoginAccounts?(input: unknown): BluestacksLoginAccountEditable[];
+  deleteLoginAccounts?(input: unknown): number;
+  saveLoginAttemptResult?(input: {
+    instanceId: string;
+    status: BluestacksLoginAccountStatus;
+    error?: string | null;
+    loggedInAccount?: string | null;
+    at?: number;
+  }): void;
 }
 type BsBounds = Record<'left' | 'top' | 'width' | 'height', number>;
 export interface BluestacksDeviceController {
@@ -222,7 +243,11 @@ export interface BluestacksDeviceController {
     instances: BluestacksInstance[];
     config: BluestacksRuntimeConfig;
   }>;
-  launchInstance(instanceId: string, signal?: AbortSignal): Promise<BluestacksInstance>;
+  launchInstance(
+    instanceId: string,
+    signal?: AbortSignal,
+    options?: { onSpawned?: () => void },
+  ): Promise<BluestacksInstance>;
   closeInstance(instanceId: string): Promise<void>;
   inspectAccount(instanceId: string, signal?: AbortSignal): Promise<BluestacksInstance>;
   syncCurrentIdentityIfNeeded?(
@@ -282,6 +307,41 @@ export type BsPostDone = {
   liked: boolean;
   commented: boolean;
   commentText?: string | null;
+  storyShared?: boolean;
+  usedPagePool?: boolean;
+};
+export type BsDirectPostInput = {
+  postCode?: string;
+  postId: string;
+  postUrl: string;
+  groupId: string;
+  groupName: string;
+  pageId: string;
+  pageName: string;
+};
+export type BsLiveDirectBumpConfig = {
+  enabled: boolean;
+  settings: BumperSettings;
+  pageSettings: BumperSettings;
+  groupBumpMode: SheetGroupBumpMode;
+  groupFallbackToDirect: boolean;
+  pageBumpMode: SheetPageBumpMode;
+  pageFallbackToDirect: boolean;
+  commentPool: string[];
+  pageCommentPool: string[];
+  useSeparatePageComments: boolean;
+  isPostStillNeeded?: (postCode: string, postKind: 'group' | 'page') => Promise<boolean> | boolean;
+};
+export type BsDirectPostsOptions = {
+  pageSettings?: BumperSettings;
+  groupBumpMode?: SheetGroupBumpMode;
+  groupFallbackToDirect?: boolean;
+  pageBumpMode?: SheetPageBumpMode;
+  pageFallbackToDirect?: boolean;
+  pageCommentPool?: readonly string[];
+  useSeparatePageComments?: boolean;
+  knownPages?: readonly BumperTarget[];
+  resolveLiveConfig?: () => Promise<BsLiveDirectBumpConfig | null>;
 };
 export interface BluestacksBumperRunnerPort {
   run(
@@ -296,14 +356,7 @@ export interface BluestacksBumperRunnerPort {
   ): Promise<void>;
   runDirectPosts?(
     instanceId: string,
-    posts: ReadonlyArray<{
-      postId: string;
-      postUrl: string;
-      groupId: string;
-      groupName: string;
-      pageId: string;
-      pageName: string;
-    }>,
+    posts: ReadonlyArray<BsDirectPostInput>,
     settings: BumperSettings,
     commentPool: readonly string[],
     signal: AbortSignal,
@@ -311,6 +364,7 @@ export interface BluestacksBumperRunnerPort {
       status(text: string): void;
       onPostDone?: (res: BsPostDone) => void | Promise<void>;
     },
+    options?: BsDirectPostsOptions,
   ): Promise<{ bumped: number; attempted: number }>;
 }
 export interface QueuedBluestacksTask {
@@ -343,7 +397,7 @@ export function createBluestacksServiceContext(
     runner,
     registry,
     extra,
-    workboard: new Workboard({ browserConcurrency: 100, bluestacksConcurrency: 50 }),
+    workboard: createTestWorkboard(),
     postBumpRecords: undefined as PostBumpRecordsPort | undefined,
     profileStats: new Map<string, BumperProfileStat>(),
     pageProfileStats: new Map<string, BumperProfileStat>(),

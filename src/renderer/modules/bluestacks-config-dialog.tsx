@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   isValidTotpSecret,
+  normalizeLocalPathInput,
   type BluestacksInstance,
   type BluestacksLoginExistingPolicy,
   type BluestacksRuntimeConfig,
@@ -12,7 +13,16 @@ import { NameDialog } from '../name-dialog.js';
 import { SelectByIdsDialog, type SelectByIdsCandidate } from '../select-by-ids-dialog.js';
 import { toggleSet } from '../selection.js';
 import { UI_INPUT_SM, UI_SELECT_SM } from '../ui/primitives.js';
-import { Btn, Chk, InFld, NativeFormDialog, SelFld, useBusyTask } from './shared/module-ui.js';
+import {
+  Btn,
+  Chk,
+  Fld,
+  InFld,
+  NativeFormDialog,
+  NoticeBanner,
+  SelFld,
+  useBusyTask,
+} from './shared/module-ui.js';
 export type BluestacksRowDialog =
   | { kind: 'ids' }
   | { kind: 'config' }
@@ -57,6 +67,30 @@ function BluestacksConfigDialog(p: {
     apkPath: p.config.apkPath ?? '',
   });
   const { busy, error, run } = useBusyTask();
+  const desktop = window.workbenchDesktop;
+  const cleanPasted = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (
+      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    ) {
+      return normalizeLocalPathInput(trimmed) ?? '';
+    }
+    return raw;
+  };
+  const pickers: Record<
+    'installDir' | 'confPath' | 'apkPath',
+    (() => Promise<string | null>) | undefined
+  > = {
+    installDir: desktop?.chooseBluestacksDirectory,
+    confPath: desktop?.chooseBluestacksConfFile,
+    apkPath: desktop?.chooseBluestacksApkFile,
+  };
+  const apkStatusText = p.config.apkReady
+    ? '已就绪'
+    : p.config.apkPathInvalid
+      ? '路径无效'
+      : '未配置';
   const fields = [
     [
       'installDir',
@@ -80,7 +114,7 @@ function BluestacksConfigDialog(p: {
   return (
     <NativeFormDialog
       title="蓝蝶多开路径与 APK 设置"
-      subtitle={`留空将自动从系统注册表探测。当前探测状态：HD-Adb ${p.config.adbReady ? '已就绪' : '未找到'} · HD-Player ${p.config.playerReady ? '已就绪' : '未找到'}`}
+      subtitle={`留空将自动从系统注册表探测。当前探测：HD-Adb ${p.config.adbReady ? '已就绪' : '未找到'} · HD-Player ${p.config.playerReady ? '已就绪' : '未找到'} · FB Lite APK ${apkStatusText}`}
       busy={busy}
       error={error}
       submitLabel={busy ? '保存中…' : '保存并刷新'}
@@ -89,27 +123,60 @@ function BluestacksConfigDialog(p: {
         void run(
           () =>
             p.onSave({
-              installDir: s.installDir.trim() || null,
-              confPath: s.confPath.trim() || null,
-              apkPath: s.apkPath.trim() || null,
+              installDir: normalizeLocalPathInput(s.installDir),
+              confPath: normalizeLocalPathInput(s.confPath),
+              apkPath: normalizeLocalPathInput(s.apkPath),
             }),
           '保存路径失败',
           p.onClose,
         )
       }
     >
-      {fields.map(([k, label, ph, maxLength]) => (
-        <InFld
-          key={k}
-          label={label}
-          wrapClass="mb-1"
-          className={`${UI_INPUT_SM} w-full`}
-          value={s[k]}
-          onVal={(v) => setS((prev) => ({ ...prev, [k]: v }))}
-          placeholder={ph}
-          maxLength={maxLength}
-        />
-      ))}
+      {p.config.apkPathInvalid && (
+        <NoticeBanner tone="err">
+          当前配置的 FB Lite APK 路径不存在或不是 <code>.apk</code> 文件，请重新选择或留空保存。
+        </NoticeBanner>
+      )}
+      {fields.map(([k, label, ph, maxLength]) => {
+        const picker = pickers[k];
+        return (
+          <Fld key={k} label={label} className="mb-1">
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                className={`${UI_INPUT_SM} min-w-0 flex-1`}
+                value={s[k]}
+                onChange={(e) => setS((prev) => ({ ...prev, [k]: cleanPasted(e.target.value) }))}
+                onBlur={() =>
+                  setS((prev) => ({
+                    ...prev,
+                    [k]: normalizeLocalPathInput(prev[k]) ?? '',
+                  }))
+                }
+                placeholder={ph}
+                maxLength={maxLength}
+              />
+              {picker && (
+                <Btn
+                  disabled={busy}
+                  onClick={() =>
+                    void picker().then((picked) => {
+                      if (picked) {
+                        setS((prev) => ({
+                          ...prev,
+                          [k]: normalizeLocalPathInput(picked) ?? picked,
+                        }));
+                      }
+                    })
+                  }
+                >
+                  选择…
+                </Btn>
+              )}
+            </div>
+          </Fld>
+        );
+      })}
     </NativeFormDialog>
   );
 }
@@ -157,7 +224,7 @@ function BluestacksLoginDialog(p: {
   return (
     <NativeFormDialog
       title={`自动登录 FB Lite · ${p.instance.alias || p.instance.displayName}`}
-      subtitle="凭证仅一次性用于本次 ADB 登录与 TOTP 计算，绝不落盘或写入日志。如遇 Facebook 安全验证将自动停下并标为「需验证」。"
+      subtitle="账密与 2FA 密钥将使用 Windows 本机 DPAPI 加密存盘并同步至「蓝蝶账号与自动登录表格」。如遇 Facebook 安全验证将自动停下并标为「需验证」。"
       busy={busy}
       error={error}
       submitLabel={busy ? '启动登录…' : '开始自动登录'}

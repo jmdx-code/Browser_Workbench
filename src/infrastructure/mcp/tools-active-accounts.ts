@@ -1,7 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { admitProfilesForStart } from '../../application/profile-start-admission.js';
 import { failError } from '../../domain/workspace.js';
 import { isUserSavedCombination } from '../../shared/auto-scheduler.js';
@@ -174,61 +171,32 @@ async function queryActiveRecordsSql(
   const rawPid = M.strArg(args.profileId);
   const resolvedPid = rawPid ? await M.resolveProfileId(deps, rawPid) : undefined;
   const stRaw = M.strArg(args.status);
-  const status = ['all', 'running', 'completed', 'failed', 'review'].includes(stRaw)
-    ? stRaw
-    : 'all';
+  const status =
+    stRaw === 'running' || stRaw === 'completed' || stRaw === 'failed' || stRaw === 'review'
+      ? stRaw
+      : 'all';
   const q = M.strArg(args.query).slice(0, 100);
   const offset = Math.max(0, Number.parseInt(M.strArg(args.cursor), 10) || 0);
   const limit = M.clampInt(args.limit, 50, 1, 200);
-  const dbPath = path.join(deps.dataDir, 'workspace.sqlite');
-  if (!existsSync(dbPath)) return { total: 0, recordsCount: 0, nextCursor: null, records: [] };
-  const conds: string[] = [];
-  const params: Array<string | number> = [];
-  if (resolvedPid) (conds.push('p.profile_id = ?'), params.push(resolvedPid));
-  const statusSql: Record<string, string> = {
-    running: "s.status = 'ACTIVE' AND p.state IN ('QUEUED','RUNNING')",
-    completed: "s.status = 'COMPLETED'",
-    failed: "(s.status = 'FAILED' OR (s.status = 'ACTIVE' AND p.state = 'FAILED'))",
-    review: "(s.status = 'FAILED' AND json_extract(s.outcome, '$.businessResult') = 'UNKNOWN')",
-  };
-  if (statusSql[status]) conds.push(statusSql[status]);
-  if (q) {
-    const pat = `%${q}%`;
-    conds.push(
-      "(p.profile_id LIKE ? OR json_extract(p.snapshot, '$.name') LIKE ? OR p.reason LIKE ?)",
-    );
-    params.push(pat, pat, pat);
-  }
-  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const totalRow = db
-      .prepare(
-        `SELECT COUNT(*) AS cnt FROM task_steps s JOIN task_plans p ON p.id = s.job_id ${where}`,
-      )
-      .get(...params) as { cnt?: number } | undefined;
-    const total = Number(totalRow?.cnt ?? 0);
-    const rows = db
-      .prepare(
-        `SELECT s.id AS stepId, s.job_id AS planId, p.profile_id AS profileId, p.combination_id AS combinationId, json_extract(p.snapshot, '$.name') AS combinationName, s.round, s.position, json_extract(s.spec, '$.type') AS type, s.status, p.state AS planState, p.reason AS planReason, s.progress, s.outcome, p.created_at AS planCreatedAt, p.updated_at AS planUpdatedAt FROM task_steps s JOIN task_plans p ON p.id = s.job_id ${where} ORDER BY p.updated_at DESC, s.round DESC, s.position DESC LIMIT ? OFFSET ?`,
-      )
-      .all(...params, limit, offset) as Array<Record<string, unknown>>;
-    const records = rows.map((r) => ({
+  const tasksRepo = deps.repository?.tasks;
+  if (!tasksRepo) return { total: 0, recordsCount: 0, nextCursor: null, records: [] };
+  const result = await tasksRepo.queryActiveStepRecords({
+    ...(resolvedPid && { profileId: resolvedPid }),
+    status,
+    ...(q && { query: q }),
+    offset,
+    limit,
+  });
+  return {
+    total: result.total,
+    recordsCount: result.recordsCount,
+    nextCursor: result.nextCursor,
+    records: result.records.map((r) => ({
       ...r,
-      progress: typeof r.progress === 'string' ? (JSON.parse(r.progress) as unknown) : r.progress,
-      outcome: typeof r.outcome === 'string' ? (JSON.parse(r.outcome) as unknown) : null,
-      planCreatedAtLocal: M.formatLocalDateTime(Number(r.planCreatedAt ?? 0)),
-      planUpdatedAtLocal: M.formatLocalDateTime(Number(r.planUpdatedAt ?? 0)),
-    }));
-    return {
-      total,
-      recordsCount: records.length,
-      nextCursor: offset + records.length < total ? String(offset + records.length) : null,
-      records,
-    };
-  } finally {
-    db.close();
-  }
+      planCreatedAtLocal: M.formatLocalDateTime(r.planCreatedAt),
+      planUpdatedAtLocal: M.formatLocalDateTime(r.planUpdatedAt),
+    })),
+  };
 }
 async function handleActiveAccounts(
   deps: M.WorkbenchMcpDependencies,

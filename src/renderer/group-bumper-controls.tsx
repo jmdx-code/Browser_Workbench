@@ -97,7 +97,7 @@ export function BumperSettingInput(p: {
         ? 720
         : 500;
   const val =
-    p.settings[k] ?? (k === 'shareToStoryProbability' ? 0 : k === 'maxPostsPerPage' ? 3 : 8);
+    p.settings[k] ?? (k === 'shareToStoryProbability' ? 10 : k === 'maxPostsPerPage' ? 3 : 8);
   const input = (
     <ControlledNumberInput
       ariaLabel={k}
@@ -247,9 +247,7 @@ export function BumperAdvancedPopover(p: {
     ['maxLikesPerPost', '单帖最高上限', '次/帖'],
     ['likeProbability', '点赞概率', '%'],
     ['commentProbability', '留言概率', '%'],
-    ...(p.bsMode
-      ? []
-      : [['shareToStoryProbability', '分享快拍概率', '%'] as [NumberSettingKey, string, string]]),
+    ['shareToStoryProbability', '分享快拍概率', '%'],
   ];
   return (
     <PopoverMenu

@@ -1,13 +1,21 @@
 import { backup, type DatabaseSync } from 'node:sqlite';
 import { ProductError } from '../../domain/workspace.js';
+import { BluestacksRiskLimitSettings } from '../../shared/bluestacks.js';
+import { DailyRiskLimitSettingsSchema } from '../../shared/daily-risk-limits.js';
 import { applyBaselineSchemaV62 } from './baseline-schema-v62.js';
-import { ensureColumns, sqliteTableExists, tableColumns } from './sqlite-query-helpers.js';
+import {
+  ensureColumns,
+  parseJsonObject,
+  parseWithFallback,
+  sqliteTableExists,
+  tableColumns,
+} from './sqlite-query-helpers.js';
 import {
   backfillPostBumpRecordsMigration,
   ensurePostBumpRecordsSchema,
 } from '../post-bump-records-store.js';
 import { backfillActivityStatsV63, ensureActivityStatsSchema } from '../activity-stats-store.js';
-export const workspaceSchemaVersion = 64;
+export const workspaceSchemaVersion = 65;
 const LEGACY_REBUILD_BEFORE_VERSION = 59;
 const LEGACY_SINGLETON_TABLES: readonly string[] = [
   'workspace_preferences',
@@ -221,8 +229,9 @@ function rebuildLegacyWorkspaceDbToV62(db: DatabaseSync, backupFile: string | nu
       if (attached) migrateAttachedLegacyTables(db);
       backfillActivityStatsV63(db);
       cleanupW2LegacyArtifactsV64(db);
+      migrateDefaultsV65(db);
       if (db.prepare('PRAGMA main.foreign_key_check').all().length)
-        throw Error('V64_LEGACY_REBUILD_FOREIGN_KEY_FAILED');
+        throw Error('V65_LEGACY_REBUILD_FOREIGN_KEY_FAILED');
       db.exec(`PRAGMA main.user_version=${workspaceSchemaVersion}; COMMIT`);
     } catch (error) {
       db.exec('ROLLBACK');
@@ -385,6 +394,117 @@ export function cleanupW2LegacyArtifactsV64(db: DatabaseSync): void {
     }
   }
 }
+const V65_RISK_LIMIT_GLOBALS = {
+  dailyMaxTotalActions: 200,
+  dailyMaxBumps: 50,
+  dailyMaxPosts: 50,
+  dailyMaxInvites: 300,
+  dailyMaxActiveLikes: 50,
+  dailyMaxStoryShares: 5,
+} as const;
+const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+const upgradeShareToStoryProb = (
+  obj: Record<string, unknown>,
+): { next: Record<string, unknown>; changed: boolean } => {
+  const cur = obj.shareToStoryProbability;
+  return cur === undefined || cur === null || cur === 0
+    ? { next: { ...obj, shareToStoryProbability: 10 }, changed: true }
+    : { next: obj, changed: false };
+};
+export function migrateDefaultsV65(db: DatabaseSync): void {
+  if (sqliteTableExists(db, 'browser_risk_limit_settings')) {
+    const row = db.prepare('SELECT body FROM browser_risk_limit_settings WHERE id = 1').get() as
+      { body?: unknown } | undefined;
+    if (row) {
+      const merged: Record<string, unknown> = {
+        ...parseJsonObject(row.body),
+        ...V65_RISK_LIMIT_GLOBALS,
+      };
+      const next = parseWithFallback<Record<string, unknown>>(
+        () => DailyRiskLimitSettingsSchema.parse(merged),
+        merged,
+      );
+      db.prepare('UPDATE browser_risk_limit_settings SET body = ? WHERE id = 1').run(
+        JSON.stringify(next),
+      );
+    }
+  }
+  if (sqliteTableExists(db, 'bluestacks_settings')) {
+    ensureColumns(db, 'bluestacks_settings', [
+      ['inviter_settings', "TEXT NOT NULL DEFAULT '{}'"],
+      ['poster_settings', "TEXT NOT NULL DEFAULT '{}'"],
+    ]);
+    const row = db
+      .prepare(
+        'SELECT bumper_settings, page_bumper_settings, risk_limit_settings FROM bluestacks_settings WHERE id = 1',
+      )
+      .get() as
+      | {
+          bumper_settings?: unknown;
+          page_bumper_settings?: unknown;
+          risk_limit_settings?: unknown;
+        }
+      | undefined;
+    if (row) {
+      const mergedRisk: Record<string, unknown> = {
+        ...parseJsonObject(row.risk_limit_settings),
+        ...V65_RISK_LIMIT_GLOBALS,
+      };
+      const nextRisk = parseWithFallback<Record<string, unknown>>(
+        () => BluestacksRiskLimitSettings.parse(mergedRisk),
+        mergedRisk,
+      );
+      const nextBumper = upgradeShareToStoryProb(parseJsonObject(row.bumper_settings)).next;
+      const nextPageBumper = upgradeShareToStoryProb(
+        parseJsonObject(row.page_bumper_settings),
+      ).next;
+      db.prepare(
+        'UPDATE bluestacks_settings SET bumper_settings = ?, page_bumper_settings = ?, risk_limit_settings = ? WHERE id = 1',
+      ).run(JSON.stringify(nextBumper), JSON.stringify(nextPageBumper), JSON.stringify(nextRisk));
+    }
+  }
+  if (sqliteTableExists(db, 'group_inviter_settings')) {
+    db.prepare('UPDATE group_inviter_settings SET invites_per_group = 50 WHERE id = 1').run();
+  }
+  const upgradeSingletonBumper = (
+    table: 'group_bumper_settings' | 'page_bumper_settings',
+    col: string,
+  ) => {
+    if (!sqliteTableExists(db, table)) return;
+    const row = db.prepare(`SELECT ${col} FROM ${table} WHERE id = 1`).get() as
+      Record<string, unknown> | undefined;
+    if (!row) return;
+    const { next, changed } = upgradeShareToStoryProb(parseJsonObject(row[col]));
+    if (changed)
+      db.prepare(`UPDATE ${table} SET ${col} = ? WHERE id = 1`).run(JSON.stringify(next));
+  };
+  upgradeSingletonBumper('group_bumper_settings', 'body');
+  upgradeSingletonBumper('page_bumper_settings', 'value');
+  if (sqliteTableExists(db, 'google_sheet_links')) {
+    const rows = db
+      .prepare("SELECT id, config_json FROM google_sheet_links WHERE kind = 'post_records'")
+      .all() as Array<{ id?: unknown; config_json?: unknown }>;
+    const upd = db.prepare('UPDATE google_sheet_links SET config_json = ? WHERE id = ?');
+    for (const r of rows) {
+      const id = typeof r.id === 'string' ? r.id : '';
+      if (!id) continue;
+      const cfg = parseJsonObject(r.config_json);
+      const rawBumper = isPlainRecord(cfg.bumperSettings) ? cfg.bumperSettings : {};
+      const bumperUp = upgradeShareToStoryProb(rawBumper);
+      let changed = !isPlainRecord(cfg.bumperSettings) || bumperUp.changed;
+      const nextCfg: Record<string, unknown> = { ...cfg, bumperSettings: bumperUp.next };
+      if (isPlainRecord(cfg.pageBumperSettings)) {
+        const pageUp = upgradeShareToStoryProb(cfg.pageBumperSettings);
+        if (pageUp.changed) {
+          nextCfg.pageBumperSettings = pageUp.next;
+          changed = true;
+        }
+      }
+      if (changed) upd.run(JSON.stringify(nextCfg), id);
+    }
+  }
+}
 export async function initializeOrMigrateWorkspaceDb(
   db: DatabaseSync,
   file: string,
@@ -414,6 +534,7 @@ export async function initializeOrMigrateWorkspaceDb(
       if (version === 0) {
         applyBaselineSchemaV62(db);
         ensureActivityStatsSchema(db);
+        migrateDefaultsV65(db);
         if (db.prepare('PRAGMA foreign_key_check').all().length)
           throw Error('BASELINE_SCHEMA_FOREIGN_KEY_FAILED');
       } else {
@@ -424,8 +545,9 @@ export async function initializeOrMigrateWorkspaceDb(
         if (version < 63) backfillActivityStatsV63(db);
         else ensureActivityStatsSchema(db);
         if (version < 64) cleanupW2LegacyArtifactsV64(db);
+        if (version < 65) migrateDefaultsV65(db);
         if (db.prepare('PRAGMA foreign_key_check').all().length)
-          throw Error('V64_UPGRADE_FOREIGN_KEY_FAILED');
+          throw Error('V65_UPGRADE_FOREIGN_KEY_FAILED');
       }
       db.exec(`PRAGMA user_version=${workspaceSchemaVersion}; COMMIT`);
     } catch (error) {

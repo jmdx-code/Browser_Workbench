@@ -6,10 +6,49 @@ import * as TC from '../shared/task-contracts.js';
 import * as DT from '../domain/tasks.js';
 import { ProductError } from '../domain/workspace.js';
 import { SqliteTaskResourceRepository } from './task-resource-store.js';
-import { isUncommittedTransaction, transaction } from './sqlite-transaction.js';
+import { isUncommittedTransaction, readSnapshot, transaction } from './sqlite-transaction.js';
 import { prepareCached } from './sqlite-statement-cache.js';
 import * as Q from './persistence/sqlite-query-helpers.js';
 import * as Ops from './stores/task-store-operations.js';
+export type ActiveStepRecordStatus = 'all' | 'running' | 'completed' | 'failed' | 'review';
+export type QueryActiveStepRecordsInput = {
+  profileId?: string;
+  status?: ActiveStepRecordStatus;
+  query?: string;
+  offset?: number;
+  limit?: number;
+};
+export type ActiveStepRecordItem = {
+  stepId: string;
+  planId: string;
+  profileId: string;
+  combinationId: string;
+  combinationName: string | null;
+  round: number;
+  position: number;
+  type: string | null;
+  status: string;
+  planState: string;
+  planReason: string;
+  progress: unknown;
+  outcome: unknown;
+  planCreatedAt: number;
+  planUpdatedAt: number;
+};
+export type QueryActiveStepRecordsResult = {
+  total: number;
+  recordsCount: number;
+  nextCursor: string | null;
+  records: ActiveStepRecordItem[];
+};
+const parseJsonOrFallback = (raw: unknown, fallback: unknown): unknown => {
+  if (typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return fallback;
+  }
+};
 const mapStepRow = (row: Record<string, unknown>): TC.StepInstance =>
   TaskStepV2.parse(Q.camel(row, '', 'spec,progress,outcome', 'outcome'));
 const lruGet = <T>(map: Map<string, T>, key: string): T | undefined => {
@@ -73,6 +112,78 @@ export class SqliteTaskRepository implements TaskRepository {
   private stmt = (sql: string) => prepareCached(this.db, sql);
   recordsPage = (input: unknown, profiles: readonly DT.RecordProfile[]) =>
     Ops.queryTaskRecordsPage(this.ctx(), input, profiles);
+  queryActiveStepRecords(input?: QueryActiveStepRecordsInput): QueryActiveStepRecordsResult {
+    const profileId = typeof input?.profileId === 'string' ? input.profileId.trim() : '';
+    const stRaw = typeof input?.status === 'string' ? input.status : 'all';
+    const status: ActiveStepRecordStatus =
+      stRaw === 'running' || stRaw === 'completed' || stRaw === 'failed' || stRaw === 'review'
+        ? stRaw
+        : 'all';
+    const q = typeof input?.query === 'string' ? input.query.trim().slice(0, 100) : '';
+    const rawOffset =
+      typeof input?.offset === 'number' && Number.isFinite(input.offset)
+        ? Math.floor(input.offset)
+        : 0;
+    const offset = Math.max(0, rawOffset);
+    const rawLimit =
+      typeof input?.limit === 'number' && Number.isFinite(input.limit)
+        ? Math.floor(input.limit)
+        : 50;
+    const limit = Math.max(1, Math.min(200, rawLimit));
+    const conds: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (profileId) {
+      conds.push('p.profile_id = ?');
+      params.push(profileId);
+    }
+    const statusSql: Record<Exclude<ActiveStepRecordStatus, 'all'>, string> = {
+      running: "s.status = 'ACTIVE' AND p.state IN ('QUEUED','RUNNING')",
+      completed: "s.status = 'COMPLETED'",
+      failed: "(s.status = 'FAILED' OR (s.status = 'ACTIVE' AND p.state = 'FAILED'))",
+      review: "(s.status = 'FAILED' AND json_extract(s.outcome, '$.businessResult') = 'UNKNOWN')",
+    };
+    if (status !== 'all') conds.push(statusSql[status]);
+    if (q) {
+      const pat = `%${q}%`;
+      conds.push(
+        "(p.profile_id LIKE ? OR json_extract(p.snapshot, '$.name') LIKE ? OR p.reason LIKE ?)",
+      );
+      params.push(pat, pat, pat);
+    }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    return readSnapshot(this.db, () => {
+      const totalRow = this.stmt(
+        `SELECT COUNT(*) AS cnt FROM task_steps s JOIN task_plans p ON p.id = s.job_id ${where}`,
+      ).get(...params) as { cnt?: number } | undefined;
+      const total = Number(totalRow?.cnt ?? 0);
+      const rows = this.stmt(
+        `SELECT s.id AS stepId, s.job_id AS planId, p.profile_id AS profileId, p.combination_id AS combinationId, json_extract(p.snapshot, '$.name') AS combinationName, s.round, s.position, json_extract(s.spec, '$.type') AS type, s.status, p.state AS planState, p.reason AS planReason, s.progress, s.outcome, p.created_at AS planCreatedAt, p.updated_at AS planUpdatedAt FROM task_steps s JOIN task_plans p ON p.id = s.job_id ${where} ORDER BY p.updated_at DESC, s.round DESC, s.position DESC LIMIT ? OFFSET ?`,
+      ).all(...params, limit, offset);
+      const records: ActiveStepRecordItem[] = rows.map((r) => ({
+        stepId: String(r.stepId ?? ''),
+        planId: String(r.planId ?? ''),
+        profileId: String(r.profileId ?? ''),
+        combinationId: String(r.combinationId ?? ''),
+        combinationName: r.combinationName == null ? null : String(r.combinationName),
+        round: Number(r.round ?? 0),
+        position: Number(r.position ?? 0),
+        type: r.type == null ? null : String(r.type),
+        status: String(r.status ?? ''),
+        planState: String(r.planState ?? ''),
+        planReason: String(r.planReason ?? ''),
+        progress: parseJsonOrFallback(r.progress, r.progress),
+        outcome: typeof r.outcome === 'string' ? parseJsonOrFallback(r.outcome, null) : null,
+        planCreatedAt: Number(r.planCreatedAt ?? 0),
+        planUpdatedAt: Number(r.planUpdatedAt ?? 0),
+      }));
+      return {
+        total,
+        recordsCount: records.length,
+        nextCursor: offset + records.length < total ? String(offset + records.length) : null,
+        records,
+      };
+    });
+  }
   private hasCloseBrowserColumn = (): boolean =>
     (this.hasCloseBrowserColumnCache ??= Q.tableColumns(this.db, 'task_plans').has(
       'close_browser_on_finish',

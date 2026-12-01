@@ -239,9 +239,13 @@ function collectCarrierDailyCounts(
   };
   for (const id of seedIds) counts.set(id, emptyRawCounts());
   if (Q.sqliteTableExists(db, 'post_bump_records')) {
+    const hasStoryCol = Q.tableColumns(db, 'post_bump_records').has('story_shared');
+    const storySel = hasStoryCol
+      ? ', SUM(CASE WHEN story_shared=1 THEN 1 ELSE 0 END) AS story_shares_n'
+      : '';
     for (const r of Q.allRows(
       db,
-      "SELECT profile_id, record_type, COUNT(*) n FROM post_bump_records WHERE carrier=? AND status='success' AND created_at>=? GROUP BY profile_id, record_type",
+      `SELECT profile_id, record_type, COUNT(*) n${storySel} FROM post_bump_records WHERE carrier=? AND status='success' AND created_at>=? GROUP BY profile_id, record_type`,
       carrier,
       dayStartMs,
     )) {
@@ -252,6 +256,7 @@ function collectCarrierDailyCounts(
       if (rt === 'post') c.postsToday += Q.n(r.n);
       else if (rt === 'page_bump') c.pageBumpsToday += Q.n(r.n);
       else c.groupBumpsToday += Q.n(r.n);
+      if (hasStoryCol) c.storySharesToday = (c.storySharesToday ?? 0) + Q.n(r.story_shares_n);
     }
   }
   if (Q.sqliteTableExists(db, 'group_inviter_logs')) {
@@ -442,12 +447,16 @@ export class SqliteActivityStatsRepository {
         clauses.push('carrier = ?');
         params.push(q.carrier);
       }
+      const hasStoryCol = Q.tableColumns(this.db, 'post_bump_records').has('story_shared');
+      const storySel = hasStoryCol
+        ? ", SUM(CASE WHEN status='success' AND story_shared=1 THEN 1 ELSE 0 END) AS story_shares"
+        : '';
       const sql = `SELECT carrier, profile_id, MAX(NULLIF(account_id,'')) AS account_id, MAX(NULLIF(account_name,'')) AS account_name,
         SUM(CASE WHEN status='success' AND record_type='post' THEN 1 ELSE 0 END) AS posts,
         SUM(CASE WHEN status='success' AND record_type='post' AND (post_id='pending_approval' OR post_id LIKE 'pending-%') THEN 1 ELSE 0 END) AS pending_posts,
         SUM(CASE WHEN status='success' AND record_type='group_bump' THEN 1 ELSE 0 END) AS group_bumps,
         SUM(CASE WHEN status='success' AND record_type='page_bump' THEN 1 ELSE 0 END) AS page_bumps,
-        SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failures, MAX(created_at) AS last_at
+        SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failures${storySel}, MAX(created_at) AS last_at
         FROM post_bump_records WHERE ${clauses.join(' AND ')} GROUP BY carrier, profile_id`;
       for (const r of Q.allRows(this.db, sql, ...params)) {
         const pid = Q.s(r.profile_id);
@@ -463,6 +472,7 @@ export class SqliteActivityStatsRepository {
         row.groupBumps += Q.n(r.group_bumps);
         row.pageBumps += Q.n(r.page_bumps);
         row.failures += Q.n(r.failures);
+        if (hasStoryCol) row.storyShares = (row.storyShares ?? 0) + Q.n(r.story_shares);
         bumpLast(row, r.last_at);
       }
     }

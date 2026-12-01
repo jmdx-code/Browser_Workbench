@@ -16,16 +16,31 @@ export type CheckDailyRiskLimitFn = (
 ) =>
   | Promise<{ allowed: boolean; reason: string | null }>
   | { allowed: boolean; reason: string | null };
+const riskLimitRuleRanges = {
+  dailyMaxTotalActions: intRange(0, 2000),
+  dailyMaxBumps: intRange(0, 500),
+  dailyMaxPosts: intRange(0, 200),
+  dailyMaxInvites: intRange(0, 1000),
+  dailyMaxActiveLikes: intRange(0, 300),
+  dailyMaxStoryShares: intRange(0, 50),
+};
 export const DailyRiskLimitRuleSchema = strictObj({
-  dailyMaxTotalActions: intRange(0, 2000).default(60),
-  dailyMaxBumps: intRange(0, 500).default(30),
-  dailyMaxPosts: intRange(0, 200).default(10),
-  dailyMaxInvites: intRange(0, 300).default(20),
-  dailyMaxActiveLikes: intRange(0, 300).default(25),
-  dailyMaxStoryShares: intRange(0, 50).default(2),
+  dailyMaxTotalActions: riskLimitRuleRanges.dailyMaxTotalActions.default(200),
+  dailyMaxBumps: riskLimitRuleRanges.dailyMaxBumps.default(50),
+  dailyMaxPosts: riskLimitRuleRanges.dailyMaxPosts.default(50),
+  dailyMaxInvites: riskLimitRuleRanges.dailyMaxInvites.default(300),
+  dailyMaxActiveLikes: riskLimitRuleRanges.dailyMaxActiveLikes.default(50),
+  dailyMaxStoryShares: riskLimitRuleRanges.dailyMaxStoryShares.default(5),
 });
 export type DailyRiskLimitRule = z.infer<typeof DailyRiskLimitRuleSchema>;
-export const DailyRiskLimitOverrideSchema = DailyRiskLimitRuleSchema.partial().strict();
+export const DailyRiskLimitOverrideSchema = strictObj({
+  dailyMaxTotalActions: riskLimitRuleRanges.dailyMaxTotalActions.optional(),
+  dailyMaxBumps: riskLimitRuleRanges.dailyMaxBumps.optional(),
+  dailyMaxPosts: riskLimitRuleRanges.dailyMaxPosts.optional(),
+  dailyMaxInvites: riskLimitRuleRanges.dailyMaxInvites.optional(),
+  dailyMaxActiveLikes: riskLimitRuleRanges.dailyMaxActiveLikes.optional(),
+  dailyMaxStoryShares: riskLimitRuleRanges.dailyMaxStoryShares.optional(),
+});
 export type DailyRiskLimitOverride = z.infer<typeof DailyRiskLimitOverrideSchema>;
 export const DailyRiskLimitSettingsSchema = DailyRiskLimitRuleSchema.extend({
   enabled: z.boolean().default(true),

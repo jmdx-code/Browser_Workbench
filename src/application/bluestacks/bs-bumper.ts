@@ -28,12 +28,15 @@ import {
   isProfileRunning,
   prepareIdlePortraitInstances,
   recordBsFailure,
+  releaseBluestacksInstances,
   runWithBsSoldier,
   saveLastStatusSafe,
   setBsStat,
   triggerRiskQuotaAbort,
 } from './bs-types.js';
 const modeLabel = (isPage: boolean) => (isPage ? '蓝蝶专页顶贴' : '蓝蝶小组顶贴');
+const bumperModuleId = (mode: BluestacksBumperMode) =>
+  mode === 'page' ? 'bluestacks-page-bumper' : 'bluestacks-group-bumper';
 const statsOf = (ctx: BluestacksServiceContext, isPage: boolean) =>
   isPage ? ctx.pageProfileStats : ctx.profileStats;
 const setModeStatus = (ctx: BluestacksServiceContext, isPage: boolean, msg: string) =>
@@ -108,6 +111,7 @@ export async function startBumperRun(
       400,
     );
   const statsMap = statsOf(ctx, isPage);
+  const moduleId = bumperModuleId(mode);
   const onlineReady = await prepareIdlePortraitInstances(
     ctx,
     parsed.profileIds,
@@ -115,55 +119,64 @@ export async function startBumperRun(
     'bump',
     statsMap,
     '所选蓝蝶窗口正忙于其他任务，请稍候再试',
+    moduleId,
   );
-  const settings = isPage
-    ? (saved.pageBumperSettings ?? saved.bumperSettings)
-    : saved.bumperSettings;
-  const instById = new Map(instances.map((i) => [i.id, i]));
-  const orderedReady = await sortTargetsOnlineFirst(onlineReady, (id) =>
-    Boolean(instById.get(id)?.online),
-  );
-  const staggered = buildStaggeredBumperQueues(
-    orderedReady,
-    isPage ? selectedPages : selectedGroups,
-  );
-  for (const id of orderedReady) {
-    const controller = new AbortController();
-    ctx.abortControllers.set(id, controller);
-    ctx.queuedTasks.push({
-      instanceId: id,
-      mode,
-      groups: isPage ? [] : (staggered.get(id) ?? [...selectedGroups]),
-      pages: isPage ? (staggered.get(id) ?? [...selectedPages]) : [...selectedPages],
-      settings,
-      controller,
-      ...(parsed.closeWindowOnFinish ? { closeWindowOnFinish: true } : {}),
+  const queuedIds = new Set<string>();
+  try {
+    const settings = isPage
+      ? (saved.pageBumperSettings ?? saved.bumperSettings)
+      : saved.bumperSettings;
+    const instById = new Map(instances.map((i) => [i.id, i]));
+    const orderedReady = await sortTargetsOnlineFirst(onlineReady, (id) =>
+      Boolean(instById.get(id)?.online),
+    );
+    const staggered = buildStaggeredBumperQueues(
+      orderedReady,
+      isPage ? selectedPages : selectedGroups,
+    );
+    for (const id of orderedReady) {
+      const controller = new AbortController();
+      ctx.abortControllers.set(id, controller);
+      ctx.queuedTasks.push({
+        instanceId: id,
+        mode,
+        groups: isPage ? [] : (staggered.get(id) ?? [...selectedGroups]),
+        pages: isPage ? (staggered.get(id) ?? [...selectedPages]) : [...selectedPages],
+        settings,
+        controller,
+        ...(parsed.closeWindowOnFinish ? { closeWindowOnFinish: true } : {}),
+      });
+      queuedIds.add(id);
+      statsMap.set(id, {
+        running: true,
+        status: '排队等待并发槽位…',
+        session: 0,
+        today: counts[id] ?? 0,
+      });
+    }
+    const maxCap = Math.max(1, ctx.workboard.bluestacksPermits.max);
+    devDiag.emit('INFO', 'TASK_RUNNER', 'BLUESTACKS_BUMPER_START', {
+      data: {
+        mode,
+        requestedCount: parsed.profileIds.length,
+        readyCount: orderedReady.length,
+        groupsCount: selectedGroups.length,
+        pagesCount: selectedPages.length,
+        searchMode: settings.searchMode,
+        maxPostAgeHours: settings.maxPostAgeHours,
+      },
     });
-    statsMap.set(id, {
-      running: true,
-      status: '排队等待并发槽位…',
-      session: 0,
-      today: counts[id] ?? 0,
-    });
+    setModeStatus(
+      ctx,
+      isPage,
+      `正在运行 ${countModeRunners(ctx, mode)} 个蓝蝶模拟器（最大并发 ${maxCap}）`,
+    );
+    pumpWorkerPool(ctx);
+  } catch (err) {
+    const unqueued = onlineReady.filter((id) => !queuedIds.has(id));
+    if (unqueued.length) releaseBluestacksInstances(ctx, moduleId, unqueued);
+    throw err;
   }
-  const maxCap = Math.max(1, ctx.workboard.bluestacksPermits.max);
-  devDiag.emit('INFO', 'TASK_RUNNER', 'BLUESTACKS_BUMPER_START', {
-    data: {
-      mode,
-      requestedCount: parsed.profileIds.length,
-      readyCount: orderedReady.length,
-      groupsCount: selectedGroups.length,
-      pagesCount: selectedPages.length,
-      searchMode: settings.searchMode,
-      maxPostAgeHours: settings.maxPostAgeHours,
-    },
-  });
-  setModeStatus(
-    ctx,
-    isPage,
-    `正在运行 ${countModeRunners(ctx, mode)} 个蓝蝶模拟器（最大并发 ${maxCap}）`,
-  );
-  pumpWorkerPool(ctx);
 }
 export function pumpWorkerPool(ctx: BluestacksServiceContext): void {
   if (ctx.pumpingPool) return;
@@ -171,15 +184,18 @@ export function pumpWorkerPool(ctx: BluestacksServiceContext): void {
   try {
     const maxCap = Math.max(1, ctx.workboard.bluestacksPermits.max);
     while (ctx.activeWorkers.size < maxCap && ctx.queuedTasks.length) {
-      const nextTask = ctx.queuedTasks.shift();
+      const idx = ctx.queuedTasks.findIndex(
+        (t) =>
+          t.controller.signal.aborted ||
+          (!ctx.activeWorkers.has(t.instanceId) && !ctx.extraWorkers.has(t.instanceId)),
+      );
+      if (idx === -1) break;
+      const [nextTask] = ctx.queuedTasks.splice(idx, 1);
       if (!nextTask) break;
       if (nextTask.controller.signal.aborted) {
         ctx.abortControllers.delete(nextTask.instanceId);
+        releaseBluestacksInstances(ctx, bumperModuleId(nextTask.mode), [nextTask.instanceId]);
         continue;
-      }
-      if (ctx.activeWorkers.has(nextTask.instanceId) || ctx.extraWorkers.has(nextTask.instanceId)) {
-        ctx.queuedTasks.push(nextTask);
-        break;
       }
       const slotIndex = ctx.activeWorkers.size;
       nextTask.settings = { ...nextTask.settings };
@@ -187,23 +203,27 @@ export function pumpWorkerPool(ctx: BluestacksServiceContext): void {
       ctx.activeWorkerSettings.set(nextTask.instanceId, nextTask.settings);
       const workerPromise = executeInstanceTask(ctx, nextTask, slotIndex * 650).finally(
         async () => {
-          clearWorkerSlot(ctx, nextTask.instanceId);
-          const isPage = nextTask.mode === 'page';
-          setModeStatus(
-            ctx,
-            isPage,
-            hasActiveExecution(ctx, nextTask.mode)
-              ? `正在运行 ${countModeRunners(ctx, nextTask.mode)} 个蓝蝶模拟器`
-              : `${modeLabel(isPage)}运行结束`,
-          );
-          if (hasActiveExecution(ctx)) pumpWorkerPool(ctx);
-          if (nextTask.closeWindowOnFinish) {
-            await closeInstanceIfIdleAfterFinish(ctx, nextTask.instanceId, true, (closeErr) =>
-              devDiag.emit('WARN', 'TASK_RUNNER', 'BLUESTACKS_BUMPER_FINISH_CLOSE_FAILED', {
-                reason: String(closeErr),
-                data: { instanceId: nextTask.instanceId, mode: nextTask.mode },
-              }),
+          try {
+            clearWorkerSlot(ctx, nextTask.instanceId);
+            const isPage = nextTask.mode === 'page';
+            setModeStatus(
+              ctx,
+              isPage,
+              hasActiveExecution(ctx, nextTask.mode)
+                ? `正在运行 ${countModeRunners(ctx, nextTask.mode)} 个蓝蝶模拟器`
+                : `${modeLabel(isPage)}运行结束`,
             );
+            if (hasActiveExecution(ctx)) pumpWorkerPool(ctx);
+            if (nextTask.closeWindowOnFinish) {
+              await closeInstanceIfIdleAfterFinish(ctx, nextTask.instanceId, true, (closeErr) =>
+                devDiag.emit('WARN', 'TASK_RUNNER', 'BLUESTACKS_BUMPER_FINISH_CLOSE_FAILED', {
+                  reason: String(closeErr),
+                  data: { instanceId: nextTask.instanceId, mode: nextTask.mode },
+                }),
+              );
+            }
+          } finally {
+            releaseBluestacksInstances(ctx, bumperModuleId(nextTask.mode), [nextTask.instanceId]);
           }
         },
       );
@@ -405,6 +425,7 @@ export async function stopBumper(
     ctx.workboard.abortCarrier(bsCarrierId(q.instanceId), 'TASK_STOPPED');
     ctx.abortControllers.delete(q.instanceId);
     ctx.queuedTasks.splice(i, 1);
+    releaseBluestacksInstances(ctx, bumperModuleId(q.mode), [q.instanceId]);
     setBsStat(statsOf(ctx, q.mode === 'page'), q.instanceId, { running: false, status: '已停止' });
     await saveLastStatusSafe(ctx, q.instanceId, `上次已停止 · ${modeLabel(q.mode === 'page')}`);
   }

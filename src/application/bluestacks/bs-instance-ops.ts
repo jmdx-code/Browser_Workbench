@@ -17,7 +17,9 @@ import type { BumperProfileStat } from '../../shared/group-bumper.js';
 import { errMsg } from '../module-worker-pool.js';
 import {
   buildDefaultInstanceStatus,
+  closeInstanceIfIdleAfterFinish,
   deleteAllBsStats,
+  ensureFbLiteApk,
   ensureInstanceOnlineForManualAction,
   getDiscoverySnapshot,
   hasActiveExecution,
@@ -306,6 +308,25 @@ export async function loginInstanceOp(
   const parsed = BluestacksLoginInput.parse(input);
   const loginFn = ctx.devices.loginAccountDetailed;
   if (!loginFn) throw new ProductError('BLUESTACKS_UNSUPPORTED', '当前环境不支持自动登录', 400);
+  const prevSavedRows = ctx.repo.upsertLoginAccounts
+    ? await Promise.resolve(
+        ctx.repo.upsertLoginAccounts({
+          items: [
+            {
+              instanceId: parsed.instanceId,
+              account: parsed.account,
+              password: parsed.password,
+              ...(parsed.totpSecret ? { totpSecret: parsed.totpSecret } : {}),
+            },
+          ],
+        }),
+      )
+    : [];
+  const prevRow = prevSavedRows.find((r) => r.instanceId === parsed.instanceId);
+  const accountChanged = Boolean(
+    prevRow?.lastLoggedInAccount && prevRow.lastLoggedInAccount !== parsed.account.trim(),
+  );
+  const effectivePolicy = accountChanged ? 'clear-and-relogin' : parsed.ifAlreadyLoggedIn;
   const { controller, release } = await prepareSingleInstanceOp(
     ctx,
     parsed.instanceId,
@@ -315,13 +336,39 @@ export async function loginInstanceOp(
   ctx.statusText = '正在自动登录 FB Lite 账号…';
   void withTrackedDeviceOp(ctx, ctx.loggingInIds, parsed.instanceId, async () => {
     const saveText = makeStatusReporter(ctx, parsed.instanceId);
+    const persistSingle = (
+      status:
+        'running' | 'succeeded' | 'skipped' | 'verification' | 'restricted' | 'failed' | 'stopped',
+      error?: string | null,
+      loggedInAccount?: string | null,
+    ) => {
+      if (!ctx.repo.saveLoginAttemptResult) return;
+      void Promise.resolve(
+        ctx.repo.saveLoginAttemptResult({
+          instanceId: parsed.instanceId,
+          status,
+          error: error ?? null,
+          loggedInAccount: loggedInAccount ?? null,
+          at: Date.now(),
+        }),
+      ).catch(() => {});
+    };
+    persistSingle('running');
     try {
-      await ensureInstanceOnlineForManualAction(
+      const onlineInst = await ensureInstanceOnlineForManualAction(
         ctx,
         parsed.instanceId,
         controller.signal,
         saveText,
       );
+      if (parsed.autoInstallApk !== false) {
+        const apkRes = await ensureFbLiteApk(ctx, onlineInst, true, controller.signal, () =>
+          saveText('未检测到 FB Lite，正在自动装包修复…'),
+        );
+        if (apkRes.missingNotRepaired) {
+          throw new ProductError('BLUESTACKS_MISSING_APP', '未安装 FB Lite 且自动装包未启用', 400);
+        }
+      }
       const res = await loginFn.call(
         ctx.devices,
         parsed.instanceId,
@@ -330,7 +377,7 @@ export async function loginInstanceOp(
           password: parsed.password,
           totpSecret: parsed.totpSecret,
           saveLoginInfo: parsed.saveLoginInfo,
-          ifAlreadyLoggedIn: parsed.ifAlreadyLoggedIn,
+          ifAlreadyLoggedIn: effectivePolicy,
         },
         controller.signal,
         saveText,
@@ -340,30 +387,63 @@ export async function loginInstanceOp(
         saveText(
           res.skippedAlreadyLoggedIn ? `原已登录 · ${label}，已跳过` : `登录成功 · ${label}`,
         );
+        persistSingle(
+          res.skippedAlreadyLoggedIn ? 'skipped' : 'succeeded',
+          null,
+          res.skippedAlreadyLoggedIn ? null : parsed.account,
+        );
       }
     } catch (err) {
+      const code = err instanceof ProductError ? err.code : '';
       const msg = controller.signal.aborted ? '已手动停止' : errMsg(err, '自动登录失败');
       ctx.statusText = `登录失败：${msg}`;
-      await saveLastStatusSafe(ctx, parsed.instanceId, `登录失败 · ${msg.slice(0, 80)}`);
+      if (controller.signal.aborted || msg === 'TASK_STOPPED') {
+        persistSingle('stopped', '已手动停止');
+        await saveLastStatusSafe(ctx, parsed.instanceId, '已手动停止');
+      } else if (code === 'BLUESTACKS_ACCOUNT_CHECKPOINT' || /Checkpoint|安全验证/i.test(msg)) {
+        persistSingle('verification', msg);
+        await saveLastStatusSafe(ctx, parsed.instanceId, '触发安全验证 (Checkpoint)');
+      } else if (code === 'BLUESTACKS_ACCOUNT_RESTRICTED' || /封禁|停用|受限/i.test(msg)) {
+        persistSingle('restricted', msg);
+        await saveLastStatusSafe(ctx, parsed.instanceId, '账号受限/停用');
+      } else {
+        persistSingle('failed', msg);
+        await saveLastStatusSafe(ctx, parsed.instanceId, `登录失败 · ${msg.slice(0, 80)}`);
+      }
     } finally {
       release();
+      if (parsed.closeOnFinish) {
+        await closeInstanceIfIdleAfterFinish(ctx, parsed.instanceId, true);
+      }
     }
   });
 }
 export async function buildServiceState(ctx: BluestacksServiceContext, forceDiscover = false) {
-  const [{ instances, config }, folders, saved, counts, pageCounts, total, pageTotal, dailyUsage] =
-    await Promise.all([
-      getDiscoverySnapshot(ctx, forceDiscover),
-      ctx.repo.folders(),
-      ctx.repo.savedSettings(),
-      ctx.repo.todayCounts(undefined, 'group'),
-      ctx.repo.todayCounts(undefined, 'page'),
-      ctx.repo.total('group'),
-      ctx.repo.total('page'),
-      ctx.repo.dailyInstanceUsage
-        ? Promise.resolve(ctx.repo.dailyInstanceUsage()).catch(() => undefined)
-        : Promise.resolve(undefined),
-    ]);
+  const [
+    { instances, config },
+    folders,
+    saved,
+    counts,
+    pageCounts,
+    total,
+    pageTotal,
+    dailyUsage,
+    loginAccounts,
+  ] = await Promise.all([
+    getDiscoverySnapshot(ctx, forceDiscover),
+    ctx.repo.folders(),
+    ctx.repo.savedSettings(),
+    ctx.repo.todayCounts(undefined, 'group'),
+    ctx.repo.todayCounts(undefined, 'page'),
+    ctx.repo.total('group'),
+    ctx.repo.total('page'),
+    ctx.repo.dailyInstanceUsage
+      ? Promise.resolve(ctx.repo.dailyInstanceUsage()).catch(() => undefined)
+      : Promise.resolve(undefined),
+    ctx.repo.listLoginAccountSummaries
+      ? Promise.resolve(ctx.repo.listLoginAccountSummaries()).catch(() => undefined)
+      : Promise.resolve(undefined),
+  ]);
   const mapStats = <T extends BumperProfileStat>(
     statsMap: Map<string, T>,
     isRunningFn: (instId: string) => boolean,
@@ -443,6 +523,7 @@ export async function buildServiceState(ctx: BluestacksServiceContext, forceDisc
     batchLogin: ctx.batchLoginState
       ? { ...ctx.batchLoginState, items: ctx.batchLoginState.items.map((i) => ({ ...i })) }
       : null,
+    ...(loginAccounts ? { loginAccounts } : {}),
     healthCheck: ctx.healthCheckState
       ? { ...ctx.healthCheckState, items: ctx.healthCheckState.items.map((i) => ({ ...i })) }
       : null,

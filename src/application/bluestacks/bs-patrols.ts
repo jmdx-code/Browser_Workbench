@@ -13,6 +13,7 @@ import {
 import { errMsg, runConcurrentQueue, sortTargetsOnlineFirst } from '../module-worker-pool.js';
 import {
   type PatrolKind,
+  assertBatchApkReadyIfNeeded,
   bsCarrierId,
   ensureFbLiteApk,
   getDiscoverySnapshot,
@@ -273,6 +274,14 @@ export async function startHealthCheck(
     );
   const parsed = StartBluestacksHealthCheckInput.parse(input);
   const uniqueIds = [...new Set(parsed.instanceIds)];
+  const snap = await getDiscoverySnapshot(ctx, true);
+  await assertBatchApkReadyIfNeeded(
+    ctx,
+    uniqueIds,
+    parsed.autoInstallApk,
+    snap.instances,
+    snap.config,
+  );
   let runState!: BluestacksHealthCheckState;
   await runPatrolBatch({
     ctx,

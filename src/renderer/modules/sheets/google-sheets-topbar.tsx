@@ -1,7 +1,6 @@
 import type { BluestacksState } from '../../../shared/bluestacks.js';
 import type { Group, Profile } from '../../../shared/contracts.js';
 import type {
-  GoogleSheetKind,
   GoogleSheetLink,
   PostRecordsSheetConfig,
   PostScheduleSheetConfig,
@@ -16,7 +15,7 @@ import {
   SchedulePolicyDropdown,
 } from './sheet-config-modal.js';
 export function GoogleSheetsTopbar(p: {
-  kind: GoogleSheetKind;
+  kind: 'post_schedule' | 'post_records';
   title: string;
   addLabel: string;
   activeLink: GoogleSheetLink | null;
@@ -33,10 +32,8 @@ export function GoogleSheetsTopbar(p: {
   machineNameDraft: string;
   onOpenConnect: () => void;
   onOpenConnectRecordForSchedule: (id: string) => void;
-  onOpenImportModal: () => void;
   onOpenBumpModal: () => void;
   onOpenFreqModal: () => void;
-  onConfirmDisconnect: (l: GoogleSheetLink) => void;
   onRunAction: (label: string, work: () => Promise<string | void>) => void;
   onStopActiveLink: (id: string) => void;
   onPatchScheduleConfig: (
@@ -141,31 +138,6 @@ export function GoogleSheetsTopbar(p: {
           </Btn>
         ) : (
           <>
-            {(p.kind === 'group_library' || p.kind === 'page_library') && (
-              <>
-                <Btn disabled={busy || !isAuthorized} onClick={p.onOpenImportModal}>
-                  从表格导入
-                </Btn>
-                <Btn
-                  v="primary"
-                  disabled={busy || !isAuthorized}
-                  onClick={() =>
-                    p.onRunAction(
-                      '同步至表格',
-                      async () => (await api.googleSheetsSyncLibrary(activeLink.id)).summary,
-                    )
-                  }
-                >
-                  {busyAction === '同步至表格' ? '同步中…' : '同步至表格'}
-                </Btn>
-                <Btn disabled={busy || !isAuthorized} onClick={p.onOpenConnect}>
-                  换表
-                </Btn>
-                <Btn v="danger" disabled={busy} onClick={() => p.onConfirmDisconnect(activeLink)}>
-                  断开
-                </Btn>
-              </>
-            )}
             {p.kind === 'post_schedule' && (
               <>
                 <select

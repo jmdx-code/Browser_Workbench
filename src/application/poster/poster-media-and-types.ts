@@ -18,7 +18,7 @@ import type { ProfileLifecyclePort } from '../../shared/profile-lifecycle.js';
 import type { ProfileTaskResultValue } from '../../shared/task-contracts.js';
 import type { FeatureExecutionRegistry } from '../feature-execution-registry.js';
 import { errMsg, sleepMs } from '../module-worker-pool.js';
-import { Workboard } from '../workboard.js';
+import { createTestWorkboard } from '../workboard.js';
 export class PosterAccountRestrictedError extends Error {
   readonly scope: 'global_route' | 'feature_action';
   readonly abnormalState: 'logged-out' | 'verification' | 'restricted';
@@ -204,7 +204,7 @@ export function createPosterRuntime(opts: {
     closingCount: 0,
     onWorkerSettled: undefined as (() => Promise<void>) | undefined,
     profileLifecycle: undefined as ProfileLifecyclePort | undefined,
-    workboard: new Workboard({ browserConcurrency: 100, bluestacksConcurrency: 50 }),
+    workboard: createTestWorkboard(),
     postBumpRecords: undefined as PostBumpRecordsPort | undefined,
     checkDailyRiskLimit: undefined as CheckDailyRiskLimitFn | undefined,
     isProfileRunning: (id: string) =>

@@ -26,14 +26,56 @@ export function computeLibrarySyncDiff({
   localItems,
   columns,
   kind,
+  exportMode = 'overwrite',
 }: {
   sheetRows: readonly LibrarySyncRowInput[];
   localItems: readonly LocalLibraryItem[];
   columns: { category: number; id: number; name: number; avatar: number };
   kind: 'group' | 'page';
+  exportMode?: 'append' | 'overwrite';
 }): LibrarySyncDiffPlan {
   const idOf = (raw: string) => extractFacebookTargetId(raw, kind).toLowerCase(),
-    localById = new Map(
+    colValues = (item: LocalLibraryItem) =>
+      [
+        [columns.category, item.category],
+        [columns.id, item.id],
+        [columns.name, item.name],
+        [columns.avatar, item.avatarCellValue],
+      ] as const,
+    maxCol = Math.max(columns.category, columns.id, columns.name, columns.avatar, 0),
+    toAppendRow = (item: LocalLibraryItem) => {
+      const cells = new Array<string>(maxCol + 1).fill('');
+      for (const [col, val] of colValues(item)) if (col >= 0) cells[col] = val;
+      return cells;
+    };
+  if (exportMode === 'append') {
+    const existingIds = new Set<string>();
+    for (const row of sheetRows) {
+      if (row.isHintRow) continue;
+      const key = idOf(columns.id >= 0 ? (row.values[columns.id] ?? '') : '');
+      if (key) existingIds.add(key);
+    }
+    const seen = new Set(existingIds);
+    let matchedCount = 0;
+    const appends: string[][] = [];
+    for (const item of localItems) {
+      const k = idOf(item.id);
+      if (!k) continue;
+      if (existingIds.has(k)) {
+        matchedCount++;
+      } else if (!seen.has(k)) {
+        seen.add(k);
+        appends.push(toAppendRow(item));
+      }
+    }
+    return {
+      cellUpdates: [],
+      appends,
+      deleteRowNumbersDesc: [],
+      stats: { updated: 0, added: appends.length, deleted: 0, unchanged: matchedCount },
+    };
+  }
+  const localById = new Map(
       localItems.map((i) => [idOf(i.id), i] as const).filter(([k]) => Boolean(k)),
     ),
     matched = new Set<string>(),
@@ -69,24 +111,12 @@ export function computeLibrarySyncDiff({
     if (rowChanged) updated++;
     else unchanged++;
   }
-  const colValues = (item: LocalLibraryItem) =>
-      [
-        [columns.category, item.category],
-        [columns.id, item.id],
-        [columns.name, item.name],
-        [columns.avatar, item.avatarCellValue],
-      ] as const,
-    maxCol = Math.max(columns.category, columns.id, columns.name, columns.avatar, 0),
-    appends = localItems
-      .filter((i) => {
-        const k = idOf(i.id);
-        return Boolean(k && !matched.has(k));
-      })
-      .map((item) => {
-        const cells = new Array<string>(maxCol + 1).fill('');
-        for (const [col, val] of colValues(item)) if (col >= 0) cells[col] = val;
-        return cells;
-      });
+  const appends = localItems
+    .filter((i) => {
+      const k = idOf(i.id);
+      return Boolean(k && !matched.has(k));
+    })
+    .map(toAppendRow);
   return {
     cellUpdates,
     appends,
@@ -168,11 +198,32 @@ export function isDirectFacebookPostUrl(rawUrl: string | null | undefined): bool
 }
 export function inferBumperSourceMode(input: {
   groupId?: string | null | undefined;
+  pageId?: string | null | undefined;
   postUrl?: string | null | undefined;
 }): 'group' | 'page' {
-  if (/\/groups\/[^/]+\//i.test((input.postUrl ?? '').trim())) return 'group';
+  const rawUrl = (input.postUrl ?? '').trim();
+  if (/\/groups\/[^/]+\//i.test(rawUrl)) return 'group';
+  if (rawUrl) {
+    try {
+      const u = new URL(rawUrl),
+        host = u.hostname.toLowerCase();
+      if (host === 'fb.watch') return 'page';
+      if (/(?:^|\.)(?:facebook\.com|fb\.com)$/.test(host)) {
+        if (
+          /^\/(?:[^/]+\/)?(?:posts|videos|photos)\//i.test(u.pathname) ||
+          /^\/(?:permalink\.php|story\.php|photo\.php|photo\/?|reel\/|reels\/|watch\/?)/i.test(
+            u.pathname,
+          )
+        ) {
+          return 'page';
+        }
+      }
+    } catch {}
+  }
   const gid = (input.groupId ?? '').trim();
-  return !gid || gid === '-' || gid === '__page_timeline__' ? 'page' : 'group';
+  if (!gid || gid === '-' || gid === '__page_timeline__') return 'page';
+  const pid = (input.pageId ?? '').trim();
+  return pid && pid !== '-' && gid.toLowerCase() === pid.toLowerCase() ? 'page' : 'group';
 }
 export function extractGroupIdFromPostUrl(rawUrl: string): string | null {
   try {

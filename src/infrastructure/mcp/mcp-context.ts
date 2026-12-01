@@ -25,7 +25,7 @@ import type { ReloadResult } from '../../shared/software-update.js';
 import type { Plan } from '../../shared/task-contracts.js';
 import type { WindowLayoutPort } from '../../shared/window-layout.js';
 import type { KernelBridge } from '../kernel-bridge.js';
-import type { BridgeStorePort } from '../persistence-port.js';
+import type { BridgeStorePort, WorkspaceStorePort } from '../persistence-port.js';
 import type { AgentBrowserManager, AgentBrowserSessionSummary } from './agent-browser-manager.js';
 export {
   formatExcelSerialValue,
@@ -71,6 +71,7 @@ export interface WorkbenchMcpDependencies {
   dataDir: string;
   core: Core;
   store: BridgeStorePort;
+  repository?: WorkspaceStorePort | undefined;
   getMainKernel: () => KernelBridge | undefined;
   workspaceService: WorkspaceService;
   taskService?: TaskService | undefined;

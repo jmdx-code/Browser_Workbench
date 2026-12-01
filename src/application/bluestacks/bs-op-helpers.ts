@@ -7,6 +7,7 @@ import {
   type BluestacksBumperMode,
   type BluestacksInstance,
   type BluestacksRiskActionKind,
+  type BluestacksRuntimeConfig,
 } from '../../shared/bluestacks.js';
 import type { BumperProfileStat } from '../../shared/group-bumper.js';
 import type { PostBumpRecordsPort } from '../../shared/post-bump-records.js';
@@ -275,10 +276,56 @@ export const launchTrackedInstance = (
   ctx: BluestacksServiceContext,
   instanceId: string,
   signal?: AbortSignal,
+  options?: { onSpawned?: () => void },
 ) =>
   withTrackedDeviceOp(ctx, ctx.launchingIds, instanceId, () =>
-    ctx.workboard.runStaggeredLaunch(signal, () => ctx.devices.launchInstance(instanceId, signal)),
+    ctx.workboard.runStaggeredLaunch(
+      signal,
+      () => ctx.devices.launchInstance(instanceId, signal, options),
+      undefined,
+      'bluestacks',
+    ),
   );
+export async function assertBatchApkReadyIfNeeded(
+  ctx: BluestacksServiceContext,
+  targetIds: readonly string[],
+  autoInstallApk: boolean,
+  instances?: readonly BluestacksInstance[],
+  config?: BluestacksRuntimeConfig,
+): Promise<void> {
+  if (!autoInstallApk) return;
+  const snap = instances && config ? { instances, config } : await getDiscoverySnapshot(ctx, false);
+  const effectiveConfig = snap.config;
+  const hasAnyApkConfigField =
+    effectiveConfig.apkReady !== undefined ||
+    effectiveConfig.apkPathInvalid !== undefined ||
+    effectiveConfig.effectiveApkPath !== undefined ||
+    effectiveConfig.apkPath !== undefined ||
+    effectiveConfig.detectedApkPath !== undefined;
+  if (!hasAnyApkConfigField) return;
+  const hasApkReady =
+    effectiveConfig.apkReady ??
+    Boolean(
+      effectiveConfig.effectiveApkPath ||
+      effectiveConfig.apkPath ||
+      effectiveConfig.detectedApkPath,
+    );
+  if (hasApkReady && effectiveConfig.apkPathInvalid !== true) return;
+  const targetSet = new Set(targetIds);
+  const needsApk = snap.instances.some(
+    (i) => targetSet.has(i.id) && (i.fbLiteInstalled === false || i.accountState === 'missing-app'),
+  );
+  if (!needsApk && effectiveConfig.apkPathInvalid !== true) return;
+  const invalidHint =
+    effectiveConfig.apkPathInvalid && effectiveConfig.apkPath
+      ? `（当前配置路径无效或文件不存在：${effectiveConfig.apkPath}）`
+      : '';
+  failError(
+    'BLUESTACKS_APK_NOT_FOUND',
+    `未找到有效的 FB Lite APK 安装包${invalidHint}，请先在「蓝蝶路径与 APK 设置」中选择正确的 .apk 文件`,
+    400,
+  );
+}
 export async function ensurePortraitInstanceOnline(
   ctx: BluestacksServiceContext,
   instanceId: string,
@@ -463,14 +510,41 @@ export const triggerRiskQuotaAbort = (
         controller.abort(new Error(`RISK_LIMIT_REACHED:${msg}`)),
     )
     .catch(() => {});
+const BS_CARRIER_EXCLUDES = [
+  'bluestacks-group-bumper',
+  'bluestacks-page-bumper',
+  'bluestacks-active',
+  'bluestacks-poster',
+  'bluestacks-group-poster',
+  'bluestacks-inviter',
+  'bluestacks-group-inviter',
+  'bluestacks-batch-login',
+  'bluestacks-health-check',
+] as const;
 export async function isExternallyBusy(
   ctx: BluestacksServiceContext,
   instanceId: string,
 ): Promise<boolean> {
   if (!ctx.registry) return false;
-  for (const p of ctx.registry.participants())
-    if (!p.id.startsWith('bluestacks-') && (await p.isProfileRunning(instanceId))) return true;
-  return false;
+  return ctx.registry.isProfileBusy(instanceId, BS_CARRIER_EXCLUDES);
+}
+export async function reserveBluestacksInstances(
+  ctx: BluestacksServiceContext,
+  moduleId: string,
+  ids: readonly string[],
+): Promise<{ reservedIds: string[]; busyIds: string[] }> {
+  const uniqueIds = [...new Set(ids)];
+  if (!uniqueIds.length) return { reservedIds: [], busyIds: [] };
+  if (!ctx.registry) return { reservedIds: uniqueIds, busyIds: [] };
+  return ctx.registry.tryReserve(moduleId, uniqueIds);
+}
+export function releaseBluestacksInstances(
+  ctx: BluestacksServiceContext,
+  moduleId: string,
+  ids: readonly string[],
+): void {
+  if (!ids.length) return;
+  ctx.registry?.releaseReservation(moduleId, ids);
 }
 export async function prepareIdlePortraitInstances(
   ctx: BluestacksServiceContext,
@@ -479,6 +553,7 @@ export async function prepareIdlePortraitInstances(
   riskKind: BluestacksRiskActionKind | undefined,
   statsMap: Map<string, BumperProfileStat>,
   busyMessage = '所选蓝蝶窗口正忙于其他任务',
+  reserveModuleId?: string,
 ): Promise<string[]> {
   const instMap = new Map(instances.map((i) => [i.id, i]));
   const idleIds = [...new Set(profileIds)].filter((id) => !isProfileRunning(ctx, id));
@@ -511,18 +586,42 @@ export async function prepareIdlePortraitInstances(
         : '未找到可用的竖屏蓝蝶窗口，请先检查蓝蝶分辨率设置',
       400,
     );
-  const idleReady: string[] = [];
-  for (const id of eligibleReady) if (!(await isExternallyBusy(ctx, id))) idleReady.push(id);
+  let idleReady: string[];
+  if (reserveModuleId) {
+    const { reservedIds } = await reserveBluestacksInstances(ctx, reserveModuleId, eligibleReady);
+    idleReady = [];
+    const postBusyIds: string[] = [];
+    for (const id of reservedIds) {
+      if (isProfileRunning(ctx, id)) postBusyIds.push(id);
+      else idleReady.push(id);
+    }
+    if (postBusyIds.length) releaseBluestacksInstances(ctx, reserveModuleId, postBusyIds);
+  } else {
+    idleReady = [];
+    for (const id of eligibleReady) {
+      if (!(await isExternallyBusy(ctx, id)) && !isProfileRunning(ctx, id)) idleReady.push(id);
+    }
+  }
   if (!idleReady.length) throw new ProductError('NO_IDLE_INSTANCES', busyMessage, 409);
   const allowedIds: string[] = [];
+  const rejectedIds: string[] = [];
   let firstBlocked: string | null = null;
-  for (const id of idleReady) {
-    const blockedMsg = await guardInstanceRiskQuota(ctx, id, riskKind);
-    if (!blockedMsg) allowedIds.push(id);
-    else {
-      firstBlocked ??= blockedMsg;
-      setBsStat(statsMap, id, { running: false, status: blockedMsg });
+  try {
+    for (const id of idleReady) {
+      const blockedMsg = await guardInstanceRiskQuota(ctx, id, riskKind);
+      if (!blockedMsg) allowedIds.push(id);
+      else {
+        firstBlocked ??= blockedMsg;
+        rejectedIds.push(id);
+        setBsStat(statsMap, id, { running: false, status: blockedMsg });
+      }
     }
+  } catch (err) {
+    if (reserveModuleId) releaseBluestacksInstances(ctx, reserveModuleId, idleReady);
+    throw err;
+  }
+  if (reserveModuleId && rejectedIds.length) {
+    releaseBluestacksInstances(ctx, reserveModuleId, rejectedIds);
   }
   if (!allowedIds.length && firstBlocked)
     throw new ProductError('BLUESTACKS_DAILY_RISK_LIMIT', firstBlocked, 409);
@@ -601,6 +700,21 @@ export async function closeInstanceIfIdleAfterFinish(
   });
   return closed;
 }
+export function shouldClosePatrolWindow(input: {
+  closeOnFinish: boolean;
+  closePreOnlineExecuted: boolean;
+  startedOnline: boolean;
+  launched: boolean;
+  spawnAttempted: boolean;
+  skippedPreOnline: boolean;
+  keepOpen: boolean;
+}): boolean {
+  if (!input.closeOnFinish) return false;
+  if (input.keepOpen) return false;
+  if (input.skippedPreOnline) return false;
+  if (input.launched || input.spawnAttempted) return true;
+  return input.closePreOnlineExecuted && input.startedOnline;
+}
 export async function closePatrolInstance(
   ctx: BluestacksServiceContext,
   instanceId: string,
@@ -608,11 +722,28 @@ export async function closePatrolInstance(
 ): Promise<void> {
   const prev = item.stepText;
   item.stepText = `${prev}（正在关窗释放内存…）`;
-  await withTrackedDeviceOp(ctx, ctx.closingIds, instanceId, () =>
-    ctx.devices.closeInstance(instanceId).catch(() => {}),
-  );
+  await withTrackedDeviceOp(ctx, ctx.closingIds, instanceId, async () => {
+    try {
+      await ctx.devices.closeInstance(instanceId);
+    } catch {
+      await sleepMs(600).catch(() => {});
+      await ctx.devices.closeInstance(instanceId).catch(() => {});
+    }
+  });
   item.stepText = prev;
 }
+export interface PatrolPrepTracker {
+  claimed: boolean;
+  reserved?: boolean;
+  startedOnline: boolean;
+  spawnAttempted: boolean;
+  launched: boolean;
+  skipped: boolean;
+  releasePermit?: () => void;
+}
+const isLaunchTimeoutErr = (err: unknown): boolean =>
+  (err instanceof ProductError && err.code === 'BLUESTACKS_LAUNCH_TIMEOUT') ||
+  (err instanceof Error && /启动等待超时|BLUESTACKS_LAUNCH_TIMEOUT/i.test(err.message));
 export async function preparePatrolInstance(
   ctx: BluestacksServiceContext,
   instanceId: string,
@@ -622,32 +753,58 @@ export async function preparePatrolInstance(
   autoInstallApk: boolean,
   setStep: (t: string) => void,
   onCheckSkip?: (inst: BluestacksInstance) => boolean,
+  tracker?: PatrolPrepTracker,
+  retryLaunchOnce = false,
 ): Promise<PatrolPrepResult> {
   const sig = workerEntry.controller.signal;
-  let releasePermit: (() => void) | undefined;
+  const feature = kind === 'health-check' ? 'bluestacks-health-check' : 'bluestacks-batch-login';
+  const state: PatrolPrepTracker = tracker ?? {
+    claimed: false,
+    reserved: false,
+    startedOnline: false,
+    spawnAttempted: false,
+    launched: false,
+    skipped: false,
+  };
   const fail = (
     reason: PrepFailReason,
     inst?: BluestacksInstance,
-    launched = false,
-    claimed = false,
+    launched = state.launched,
+    claimed = state.claimed,
   ): PatrolPrepResult => {
-    releasePermit?.();
-    return { ok: false, reason, ...(inst ? { inst } : {}), launched, autoRepaired: false, claimed };
+    const rel = state.releasePermit;
+    state.releasePermit = undefined;
+    rel?.();
+    if (state.reserved) {
+      state.reserved = false;
+      releaseBluestacksInstances(ctx, feature, [instanceId]);
+    }
+    return {
+      ok: false,
+      reason,
+      ...(inst ? { inst } : {}),
+      launched,
+      autoRepaired: false,
+      claimed,
+    };
   };
   if (sig.aborted) return fail('stopped');
   let inst = (await getDiscoverySnapshot(ctx, false)).instances.find((i) => i.id === instanceId);
   if (!inst) return fail('missing');
+  state.startedOnline = inst.online;
   if (!isBluestacksPortraitResolution(inst.fbWidth, inst.fbHeight)) return fail('landscape', inst);
-  const feature = kind === 'health-check' ? 'bluestacks-health-check' : 'bluestacks-batch-login';
-  if (
-    isInstanceBusyInOtherWorker(ctx, instanceId) ||
-    (ctx.registry ? await ctx.registry.isProfileBusy(instanceId, feature) : false) ||
-    isInstanceBusyInOtherWorker(ctx, instanceId)
-  )
-    return fail('busy', inst);
+  if (isInstanceBusyInOtherWorker(ctx, instanceId)) return fail('busy', inst);
+  const { reservedIds } = await reserveBluestacksInstances(ctx, feature, [instanceId]);
+  if (!reservedIds.includes(instanceId)) return fail('busy', inst);
+  state.reserved = true;
+  if (sig.aborted) return fail('stopped', inst);
+  if (isInstanceBusyInOtherWorker(ctx, instanceId)) return fail('busy', inst);
   ctx.extraWorkers.set(instanceId, workerEntry);
-  if (onCheckSkip?.(inst)) return fail('busy', inst, false, true);
-  let launched = false;
+  state.claimed = true;
+  if (onCheckSkip?.(inst)) {
+    state.skipped = true;
+    return fail('busy', inst, false, true);
+  }
   if (
     !inst.online &&
     !autoLaunch &&
@@ -656,7 +813,7 @@ export async function preparePatrolInstance(
   )
     return fail('apk-missing', inst, false, true);
   if (!inst.online && !autoLaunch) return fail('launch-missing', inst, false, true);
-  releasePermit = await ctx.workboard.acquireCarrierPermit(
+  state.releasePermit = await ctx.workboard.acquireCarrierPermit(
     'bluestacks',
     bsCarrierId(instanceId),
     sig,
@@ -664,26 +821,55 @@ export async function preparePatrolInstance(
   try {
     if (sig.aborted) return fail('stopped', inst, false, true);
     if (!inst.online) {
-      setStep(kind === 'health-check' ? '正在自动拉起蓝蝶窗口…' : '正在自动启动蓝蝶窗口…');
-      inst = await launchTrackedInstance(ctx, inst.id, sig);
-      launched = true;
+      const maxAttempts = retryLaunchOnce ? 2 : 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        try {
+          setStep(
+            attempt > 0
+              ? '正在第 2 次重试拉起蓝蝶窗口…'
+              : kind === 'health-check'
+                ? '正在自动拉起蓝蝶窗口…'
+                : '正在自动启动蓝蝶窗口…',
+          );
+          inst = await launchTrackedInstance(ctx, inst.id, sig, {
+            onSpawned: () => {
+              state.spawnAttempted = true;
+            },
+          });
+          state.launched = true;
+          break;
+        } catch (err) {
+          if (sig.aborted || attempt + 1 >= maxAttempts || !isLaunchTimeoutErr(err)) throw err;
+          setStep('冷启等待超时，正关窗回收后自动重试…');
+          await withTrackedDeviceOp(ctx, ctx.closingIds, inst.id, () =>
+            ctx.devices.closeInstance(inst?.id ?? instanceId).catch(() => {}),
+          );
+          await sleepMs(2000, sig);
+        }
+      }
     }
-    if (sig.aborted) return fail('stopped', inst, launched, true);
+    if (sig.aborted) return fail('stopped', inst, state.launched, true);
     const apkRes = await ensureFbLiteApk(ctx, inst, autoInstallApk, sig, () =>
       setStep('未检测到 FB Lite，正在自动装包修复…'),
     );
-    if (apkRes.missingNotRepaired) return fail('apk-missing', apkRes.inst, launched, true);
-    if (sig.aborted) return fail('stopped', apkRes.inst, launched, true);
+    if (apkRes.missingNotRepaired) return fail('apk-missing', apkRes.inst, state.launched, true);
+    if (sig.aborted) return fail('stopped', apkRes.inst, state.launched, true);
     return {
       ok: true,
       inst: apkRes.inst,
-      launched,
+      launched: state.launched,
       autoRepaired: apkRes.autoRepaired,
       claimed: true,
-      releasePermit,
+      releasePermit: state.releasePermit,
     };
   } catch (err) {
-    releasePermit?.();
+    const rel = state.releasePermit;
+    state.releasePermit = undefined;
+    rel?.();
+    if (state.reserved) {
+      state.reserved = false;
+      releaseBluestacksInstances(ctx, feature, [instanceId]);
+    }
     throw err;
   }
 }
@@ -704,8 +890,11 @@ export async function runPatrolItemLifecycle<
   autoLaunch: boolean;
   autoInstallApk: boolean;
   persistStepStatus?: boolean;
+  retryLaunchOnce?: boolean;
   defaultErr: string;
   closeOnFinish: boolean;
+  closePreOnlineExecuted?: boolean;
+  shouldKeepOpen?: () => boolean;
   onCheckSkip?: (inst: BluestacksInstance) => boolean;
   onPreparedInstance?: (inst: BluestacksInstance) => void;
   onPrepFailed: (prep: PatrolPrepResult) => void;
@@ -715,7 +904,7 @@ export async function runPatrolItemLifecycle<
     setStep: (t: string) => void,
   ) => Promise<boolean | void>;
   onError: (msg: string, stopped: boolean, err: unknown) => Promise<void>;
-  onFinally?: (claimed: boolean) => void;
+  onFinally?: (claimed: boolean) => Promise<void> | void;
   onAfterItem: () => void;
 }): Promise<void> {
   const { ctx, kind, item } = opts;
@@ -725,10 +914,14 @@ export async function runPatrolItemLifecycle<
     ctx.statusText = `${item.instanceName}：${text}`;
     if (opts.persistStepStatus) void saveLastStatusSafe(ctx, item.instanceId, text);
   };
-  let launched = false;
-  let claimed = false;
-  let shouldCloseOnExit = false;
-  let releasePermit: (() => void) | undefined;
+  const tracker: PatrolPrepTracker = {
+    claimed: false,
+    startedOnline: false,
+    spawnAttempted: false,
+    launched: false,
+    skipped: false,
+  };
+  let keepOpenFromExecute = false;
   const workerEntry = { kind, controller: itemCtrl, promise: Promise.resolve() };
   const workerPromise = (async () => {
     try {
@@ -743,30 +936,53 @@ export async function runPatrolItemLifecycle<
         opts.autoInstallApk,
         setStep,
         opts.onCheckSkip,
+        tracker,
+        Boolean(opts.retryLaunchOnce),
       );
-      launched = prep.launched;
-      claimed = prep.claimed;
-      releasePermit = prep.releasePermit;
       if (prep.inst) {
         item.instanceName = bluestacksDisplayTitle(prep.inst);
         opts.onPreparedInstance?.(prep.inst);
       }
       if (!prep.ok) return opts.onPrepFailed(prep);
-      shouldCloseOnExit = opts.closeOnFinish && launched;
-      if ((await opts.execute(prep, itemCtrl.signal, setStep)) === false) shouldCloseOnExit = false;
+      if ((await opts.execute(prep, itemCtrl.signal, setStep)) === false)
+        keepOpenFromExecute = true;
     } catch (err) {
       const msg = errMsg(err, opts.defaultErr);
       await opts.onError(msg, itemCtrl.signal.aborted || msg === 'TASK_STOPPED', err);
     } finally {
-      releasePermit?.();
-      detach();
-      if (claimed && ctx.extraWorkers.get(item.instanceId) === workerEntry)
-        ctx.extraWorkers.delete(item.instanceId);
-      opts.onFinally?.(claimed);
-      if (shouldCloseOnExit && launched) await closePatrolInstance(ctx, item.instanceId, item);
-      opts.onAfterItem();
-      item.finishedAt = Date.now();
-      invalidateDiscoveryCache(ctx);
+      const feature =
+        kind === 'health-check' ? 'bluestacks-health-check' : 'bluestacks-batch-login';
+      try {
+        const rel = tracker.releasePermit;
+        tracker.releasePermit = undefined;
+        rel?.();
+        detach();
+        if (tracker.claimed && ctx.extraWorkers.get(item.instanceId) === workerEntry)
+          ctx.extraWorkers.delete(item.instanceId);
+        const keepOpen = keepOpenFromExecute || Boolean(opts.shouldKeepOpen?.());
+        if (
+          shouldClosePatrolWindow({
+            closeOnFinish: opts.closeOnFinish,
+            closePreOnlineExecuted: Boolean(opts.closePreOnlineExecuted),
+            startedOnline: tracker.startedOnline,
+            launched: tracker.launched,
+            spawnAttempted: tracker.spawnAttempted,
+            skippedPreOnline: tracker.skipped && tracker.startedOnline,
+            keepOpen,
+          })
+        ) {
+          await closePatrolInstance(ctx, item.instanceId, item);
+        }
+        await opts.onFinally?.(tracker.claimed);
+        opts.onAfterItem();
+        item.finishedAt = Date.now();
+        invalidateDiscoveryCache(ctx);
+      } finally {
+        if (tracker.reserved) {
+          tracker.reserved = false;
+          releaseBluestacksInstances(ctx, feature, [item.instanceId]);
+        }
+      }
     }
   })();
   workerEntry.promise = workerPromise;

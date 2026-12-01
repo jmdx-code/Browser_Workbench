@@ -10,7 +10,6 @@ import {
 } from 'react';
 import type { QuickScheduleSeed } from '../shared/auto-scheduler.js';
 import type { Combination, Profile, SavedCombination, Workspace } from '../shared/contracts.js';
-import type { GoogleSheetKind } from '../shared/google-sheets.js';
 import type { PostBumpStatusValue } from '../shared/post-bump-records.js';
 import type { Inspection } from '../shared/profile-inspection.js';
 import type { ResourceUsageSummaryValue } from '../shared/resource-table.js';
@@ -54,15 +53,12 @@ const Sidebar = lz(() => import('./sidebar.js').then((m) => m.Sidebar));
 const BluestacksSidebar = lz(() =>
   import('./modules/bluestacks-sidebar.js').then((m) => m.BluestacksSidebar),
 );
-const SHEET_KIND_BY_VIEW: Record<string, GoogleSheetKind> = {
-  'sheets-groups': 'group_library',
-  'sheets-pages': 'page_library',
+type SheetsViewKind = 'post_schedule' | 'post_records';
+const SHEET_KIND_BY_VIEW: Record<string, SheetsViewKind> = {
   'sheets-schedule': 'post_schedule',
   'sheets-records': 'post_records',
 };
-const VIEW_BY_SHEET_KIND: Record<GoogleSheetKind, SheetsModuleId> = {
-  group_library: 'sheets-groups',
-  page_library: 'sheets-pages',
+const VIEW_BY_SHEET_KIND: Record<SheetsViewKind, SheetsModuleId> = {
   post_schedule: 'sheets-schedule',
   post_records: 'sheets-records',
 };
@@ -116,8 +112,6 @@ export type View =
   | { kind: 'group-bumper' }
   | { kind: 'page-bumper' }
   | { kind: 'group-poster' }
-  | { kind: 'sheets-groups' }
-  | { kind: 'sheets-pages' }
   | { kind: 'sheets-schedule' }
   | { kind: 'sheets-records' }
   | { kind: 'bluestacks-active' }
@@ -398,11 +392,6 @@ export function WorkbenchViewRouter({
             bluestacksState={m.bluestacks}
             onSelectKind={(nextKind) => void r.navigate({ kind: VIEW_BY_SHEET_KIND[nextKind] })}
             onOpenAuthMenu={() => r.onOpenMenuSection('google-sheets')}
-            onAfterLibrarySync={() => {
-              m.refreshBumper();
-              m.refreshPoster();
-              void m.refreshGroupInviter();
-            }}
             onNotify={s.setMessage}
           />
         )}

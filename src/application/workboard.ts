@@ -181,16 +181,19 @@ export class Workboard {
   readonly browserPermits: Semaphore;
   readonly bluestacksPermits: Semaphore;
   readonly launchPermits: Semaphore;
+  readonly bluestacksLaunchPermits: Semaphore;
   private readonly launchStaggerGate = new Semaphore(1);
   private launchStaggerMsValue: number;
   private lastLaunchStartedAt = 0;
   private readonly soldiers = new Map<string, ActiveSoldier>();
   private readonly idleWaiters = new Map<string, Set<() => void>>();
   private readonly heldPermits = new Map<string, { count: number; release: () => void }>();
+  private readonly limitListeners = new Set<() => void>();
   constructor(options?: {
     browserConcurrency?: number;
     bluestacksConcurrency?: number;
     launchConcurrency?: number;
+    bluestacksLaunchConcurrency?: number;
     launchStaggerMs?: number;
   }) {
     this.browserPermits = new Semaphore(
@@ -202,6 +205,7 @@ export class Workboard {
       MAX_BLUESTACKS_CONCURRENCY,
     );
     this.launchPermits = new Semaphore(options?.launchConcurrency ?? 4);
+    this.bluestacksLaunchPermits = new Semaphore(options?.bluestacksLaunchConcurrency ?? 2);
     this.launchStaggerMsValue = Math.max(
       0,
       Math.min(30_000, Math.round(options?.launchStaggerMs ?? 0)),
@@ -213,11 +217,19 @@ export class Workboard {
   setLaunchStaggerMs(ms: number): void {
     this.launchStaggerMsValue = Math.max(0, Math.min(30_000, Math.round(ms)));
   }
+  onLimitChange(cb: () => void): () => void {
+    this.limitListeners.add(cb);
+    return () => {
+      this.limitListeners.delete(cb);
+    };
+  }
   setConcurrencyLimits(next: {
     browserConcurrency?: number;
     bluestacksConcurrency?: number;
     launchStaggerMs?: number;
   }): void {
+    const prevBrowser = this.browserPermits.max;
+    const prevBluestacks = this.bluestacksPermits.max;
     if (next.browserConcurrency !== undefined) {
       this.browserPermits.setLimit(clampBrowserConcurrency(next.browserConcurrency));
     }
@@ -225,11 +237,21 @@ export class Workboard {
       this.bluestacksPermits.setLimit(clampBluestacksConcurrency(next.bluestacksConcurrency));
     }
     if (next.launchStaggerMs !== undefined) this.setLaunchStaggerMs(next.launchStaggerMs);
+    if (this.browserPermits.max !== prevBrowser || this.bluestacksPermits.max !== prevBluestacks) {
+      for (const listener of [...this.limitListeners]) {
+        try {
+          listener();
+        } catch {
+          // isolate listener failures
+        }
+      }
+    }
   }
   async runStaggeredLaunch<T>(
     signal: AbortSignal | undefined,
     work: () => Promise<T>,
     staggerMsOverride?: number,
+    carrierKind: CarrierKind = 'browser',
   ): Promise<T> {
     throwIfAborted(signal);
     const staggerMs = Math.max(
@@ -246,7 +268,9 @@ export class Workboard {
         releaseGate();
       }
     }
-    return this.launchPermits.run(signal, work);
+    const permits =
+      carrierKind === 'bluestacks' ? this.bluestacksLaunchPermits : this.launchPermits;
+    return permits.run(signal, work);
   }
   private carrierPermitKey(carrierKind: CarrierKind, carrierId: string): string {
     const normalized =
@@ -386,4 +410,9 @@ export class Workboard {
   createPool<Item>(items: readonly Item[], keyOf?: (item: Item) => string): WorkPool<Item> {
     return new WorkPool(items, keyOf);
   }
+}
+export function createTestWorkboard(
+  options?: ConstructorParameters<typeof Workboard>[0],
+): Workboard {
+  return new Workboard({ browserConcurrency: 50, bluestacksConcurrency: 30, ...options });
 }

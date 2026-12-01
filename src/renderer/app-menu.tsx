@@ -126,6 +126,7 @@ export function AppMenu(p: {
   onApplyUpdate?: () => Promise<void>;
   updateError?: string;
   onOpenWindowLayout?: () => void;
+  sseConnected?: boolean;
 }) {
   const { profiles, busy, restartDisabled, onClose, onNotify, updateStatus, updateError = '' } = p;
   const [section, setSection] = useState<Section | null>(p.initialSection ?? null);
@@ -316,7 +317,7 @@ export function AppMenu(p: {
                 error={updateError}
               />
               <hr className={MENU_DIVIDER} />
-              <BridgeConnectionPanel profiles={profiles} />
+              <BridgeConnectionPanel profiles={profiles} sseConnected={p.sseConnected} />
               <h3>已登记浏览器插件版本</h3>
               <div className={MENU_PANEL}>
                 <div className="max-h-[300px] w-full overflow-auto rounded-md border border-[var(--line)] bg-white">

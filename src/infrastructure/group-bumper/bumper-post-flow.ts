@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { Locator, Page } from 'playwright-core';
 import type { BumperResolutionValue } from '../../shared/bumper-operation.js';
+import type { CheckDailyRiskLimitFn } from '../../shared/daily-risk-limits.js';
 import { devDiag } from '../../shared/dev-diagnostics.js';
 import type { BumperSettings, BumperTarget } from '../../shared/group-bumper.js';
 import type { Binding } from '../../shared/task-execution.js';
+import { probeFacebookNavCapabilities } from '../active-account-runtime/facebook-spa-navigator.js';
 import { bumperAuthorMatch, type BumperPost, readGroupBumper } from '../group-bumper-effects.js';
 import type { SqliteGroupBumperRepository } from '../group-bumper-store.js';
 import {
@@ -54,6 +56,70 @@ export interface BumperPostCtx {
     binding: Binding,
     resolution: BumperResolutionValue,
   ) => Promise<BumperResolutionValue | void>;
+}
+const sessionRiskCheckers = new WeakMap<BumperRunStats, CheckDailyRiskLimitFn>();
+const storyShareLimitReachedStats = new WeakSet<BumperRunStats>();
+const sessionPageIdentityCache = new WeakMap<BumperSessionRuntime, boolean>();
+export function attachBumperDailyRiskChecker(
+  stats: BumperRunStats,
+  fn?: CheckDailyRiskLimitFn,
+): void {
+  if (fn) sessionRiskCheckers.set(stats, fn);
+}
+export function isBumperStoryShareLimitReached(stats: BumperRunStats): boolean {
+  return storyShareLimitReachedStats.has(stats);
+}
+export function markBumperStoryShareLimitReached(stats: BumperRunStats): void {
+  storyShareLimitReachedStats.add(stats);
+}
+export async function isActingAsFacebookPageIdentity(page: Page): Promise<boolean> {
+  if (typeof page.evaluate !== 'function') return false;
+  const hasIUserCookie = await page
+    .evaluate(() => /(?:^|;\s*)i_user=(\d{5,25})/.test(document.cookie))
+    .catch(() => false);
+  if (hasIUserCookie === true) return true;
+  const caps = await probeFacebookNavCapabilities(page).catch(() => null);
+  return caps?.isPageIdentity === true;
+}
+async function checkSessionActingAsPageIdentity(session: BumperSessionRuntime): Promise<boolean> {
+  const cached = sessionPageIdentityCache.get(session);
+  if (cached !== undefined) return cached;
+  const isPage = await isActingAsFacebookPageIdentity(session.getPage()).catch(() => false);
+  sessionPageIdentityCache.set(session, isPage);
+  return isPage;
+}
+export async function canAttemptBumperStoryShare(input: {
+  profileId: string;
+  session: BumperSessionRuntime;
+  stats: BumperRunStats;
+}): Promise<
+  | { allowed: true }
+  | {
+      allowed: false;
+      reason: 'page_identity_unsupported' | 'daily_limit_reached';
+      detail?: string;
+    }
+> {
+  if (isBumperStoryShareLimitReached(input.stats))
+    return { allowed: false, reason: 'daily_limit_reached' };
+  if (await checkSessionActingAsPageIdentity(input.session))
+    return { allowed: false, reason: 'page_identity_unsupported' };
+  const checker = sessionRiskCheckers.get(input.stats);
+  if (checker) {
+    const res = await Promise.resolve(checker(input.profileId, 'story-share')).catch(() => ({
+      allowed: true,
+      reason: null,
+    }));
+    if (!res.allowed) {
+      markBumperStoryShareLimitReached(input.stats);
+      return {
+        allowed: false,
+        reason: 'daily_limit_reached',
+        ...(res.reason ? { detail: res.reason } : {}),
+      };
+    }
+  }
+  return { allowed: true };
 }
 export async function dismissFeatureOrJoinCSS(
   page: Page,
@@ -569,10 +635,30 @@ export async function executeBumperPostActions(
     const wantLike = resumed
         ? resumed.wantLike
         : !post.liked && Math.random() * 100 < settings.likeProbability,
-      shareProb = settings.shareToStoryProbability ?? 0,
-      wantShareToStory = resumed
-        ? resumed.wantShareToStory
-        : shareProb > 0 && Math.random() * 100 < shareProb;
+      shareProb = settings.shareToStoryProbability ?? 0;
+    let wantShareToStory = resumed
+      ? resumed.wantShareToStory
+      : shareProb > 0 && Math.random() * 100 < shareProb;
+    if (wantShareToStory && !resumed) {
+      const shareGate = await canAttemptBumperStoryShare({ profileId, session, stats });
+      if (!shareGate.allowed) {
+        wantShareToStory = false;
+        devDiag.record({
+          level: 'INFO',
+          category: 'GROUP_BUMPER',
+          event:
+            shareGate.reason === 'page_identity_unsupported'
+              ? 'BUMPER_STORY_SHARE_UNAVAILABLE'
+              : 'BUMPER_STORY_SHARE_DAILY_LIMIT_SKIP',
+          profileId,
+          data: {
+            groupId: group.id,
+            postId: post.postId,
+            reason: shareGate.detail ?? shareGate.reason,
+          },
+        });
+      }
+    }
     if (resumed) {
       chosen = resumed.chosen;
       if (chosen) commentClaims.add(chosen.id);

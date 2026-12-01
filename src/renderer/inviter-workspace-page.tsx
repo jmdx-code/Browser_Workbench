@@ -71,25 +71,69 @@ export function InviterWorkspacePage(p: InviterWorkspaceProps) {
     onMessage,
   } = p;
   const isBs = carrier === 'bluestacks',
-    defaultInvites = isBs ? 5 : 30,
-    maxInvites = isBs ? 50 : 200;
+    defaultInvites = 50,
+    maxInvites = 200;
   const [localBusy, setLocalBusy] = useState(false);
   const busy = externalBusy || localBusy;
-  const [invitesInput, setInvitesInput] = useState<number>(
-    isBs ? 5 : (state?.invitesPerGroup ?? 30),
+  const [invitesInput, setInvitesInput] = useState<number>(() =>
+    isBs
+      ? (bluestacksState?.inviterSettings?.invitesPerGroup ?? defaultInvites)
+      : (state?.invitesPerGroup ?? defaultInvites),
   );
-  const [bsCloseWindow, setBsCloseWindow] = useState(readStoredBsInviterClose);
+  const [bsCloseWindow, setBsCloseWindow] = useState<boolean>(
+    () => bluestacksState?.inviterSettings?.closeWindowOnFinish ?? readStoredBsInviterClose(),
+  );
+  const invitesDirtyRef = useRef(false);
+  const bsInviterInFlightRef = useRef(0);
+  const bsInviterSaveChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const saveBsInviterSettings = (patch: {
+    invitesPerGroup?: number;
+    closeWindowOnFinish?: boolean;
+  }) => {
+    bsInviterInFlightRef.current += 1;
+    const run = async () => {
+      try {
+        const next = await api.bluestacksAction('inviter-settings', patch);
+        onBluestacksState?.(next);
+        return next;
+      } catch (err) {
+        onMessage?.(errMsg(err, '保存蓝蝶邀人设置失败'));
+        return null;
+      } finally {
+        bsInviterInFlightRef.current = Math.max(0, bsInviterInFlightRef.current - 1);
+      }
+    };
+    const chained = bsInviterSaveChainRef.current.then(run, run);
+    bsInviterSaveChainRef.current = chained;
+    return chained;
+  };
   const updateBsCloseWindow = (next: boolean) => {
     setBsCloseWindow(next);
     try {
       window.localStorage.setItem(BS_INVITER_CLOSE_STORAGE_KEY, next ? '1' : '0');
     } catch {}
+    void saveBsInviterSettings({ closeWindowOnFinish: next });
   };
   const invitesInputRef = useRef<ControlledNumberInputHandle>(null);
   const [summaryOpen, setSummaryOpen] = useState(false);
+  const bsInviterSettings = bluestacksState?.inviterSettings;
   useEffect(() => {
-    if (!isBs && state?.invitesPerGroup !== undefined) setInvitesInput(state.invitesPerGroup);
-  }, [isBs, state?.invitesPerGroup]);
+    if (!isBs) {
+      if (state?.invitesPerGroup !== undefined && !invitesDirtyRef.current)
+        setInvitesInput(state.invitesPerGroup);
+      return;
+    }
+    if (bsInviterInFlightRef.current > 0) return;
+    if (bsInviterSettings?.invitesPerGroup !== undefined && !invitesDirtyRef.current)
+      setInvitesInput(bsInviterSettings.invitesPerGroup);
+    if (bsInviterSettings?.closeWindowOnFinish !== undefined)
+      setBsCloseWindow(bsInviterSettings.closeWindowOnFinish);
+  }, [
+    isBs,
+    state?.invitesPerGroup,
+    bsInviterSettings?.invitesPerGroup,
+    bsInviterSettings?.closeWindowOnFinish,
+  ]);
   const finderItems = useMemo(() => {
     if (state?.groups && (!isBs || state.groups.length > 0))
       return state.groups.map((g) => ({
@@ -266,8 +310,8 @@ export function InviterWorkspacePage(p: InviterWorkspaceProps) {
                 className="bumper-policy-field inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-2)]"
                 title={
                   isBs
-                    ? '每台蓝蝶进入每个小组单次最多邀请的好友人数（默认 5）'
-                    : '每个账号进入每个小组单次最多邀请的好友人数（默认 30）'
+                    ? '每台蓝蝶进入每个小组单次最多邀请的好友人数（默认 50）'
+                    : '每个账号进入每个小组单次最多邀请的好友人数（默认 50）'
                 }
               >
                 <span>每组邀请</span>
@@ -280,11 +324,19 @@ export function InviterWorkspacePage(p: InviterWorkspaceProps) {
                   defaultValue={defaultInvites}
                   disabled={busy || isRunning}
                   value={invitesInput}
-                  onChange={setInvitesInput}
-                  onCommit={(n) => {
+                  onChange={(n) => {
+                    invitesDirtyRef.current = true;
                     setInvitesInput(n);
-                    if (!isBs && state && n !== state.invitesPerGroup)
-                      return p.onSaveInvitesPerGroup?.(n);
+                  }}
+                  onCommit={(n) => {
+                    invitesDirtyRef.current = false;
+                    setInvitesInput(n);
+                    if (isBs) {
+                      if (n !== bsInviterSettings?.invitesPerGroup)
+                        return saveBsInviterSettings({ invitesPerGroup: n });
+                      return;
+                    }
+                    if (state && n !== state.invitesPerGroup) return p.onSaveInvitesPerGroup?.(n);
                   }}
                 />
                 <span>人</span>

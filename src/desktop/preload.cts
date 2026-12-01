@@ -33,6 +33,12 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke('workbench:choose-restore-backup') as Promise<string | null>,
   chooseFeedbackDirectory: () =>
     ipcRenderer.invoke('workbench:choose-feedback-directory') as Promise<string | null>,
+  chooseBluestacksDirectory: () =>
+    ipcRenderer.invoke('workbench:choose-bluestacks-directory') as Promise<string | null>,
+  chooseBluestacksConfFile: () =>
+    ipcRenderer.invoke('workbench:choose-bluestacks-conf') as Promise<string | null>,
+  chooseBluestacksApkFile: () =>
+    ipcRenderer.invoke('workbench:choose-bluestacks-apk') as Promise<string | null>,
   restartSoftware: () => ipcRenderer.invoke('workbench:restart') as Promise<void>,
   getAutoLaunch: () =>
     ipcRenderer.invoke('workbench:get-auto-launch') as Promise<{

@@ -1,6 +1,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { ProductError } from '../../domain/workspace.js';
-import type { BluestacksInstance, BluestacksRuntimeConfig } from '../../shared/bluestacks.js';
+import {
+  normalizeLocalPathInput,
+  type BluestacksInstance,
+  type BluestacksRuntimeConfig,
+} from '../../shared/bluestacks.js';
 import type { DiscoveredInstanceRecord } from '../bluestacks-store.js';
 import {
   arrangeBlueStacksWindows,
@@ -20,6 +24,7 @@ import {
   type DeviceRuntimeContext,
   adb,
   hasFbLiteInstalled,
+  isValidApkFile,
   lockPortraitOrientation,
   matchesInstanceSdk,
   probeFbLiteInstalled,
@@ -27,9 +32,11 @@ import {
   readGuestSdkVersion,
   readLiveScreenSize,
   readRunningHdPlayerInstances,
+  recoverAdbSerial,
   resolveRuntimeConfig,
   runSerializedPlayerSpawn,
 } from './device-runtime-and-adb.js';
+import { grantFbLiteMediaPerms } from './device-ui-and-media.js';
 function matchWinForInstance(
   wins: readonly BlueStacksRunningWindow[],
   inst: Pick<BluestacksInstance, 'displayName' | 'instanceKey' | 'adbPort'>,
@@ -222,13 +229,49 @@ export async function discoverInstances(
       : await ctx.repo.listInstances([...onlineKeys]);
   return { instances, config };
 }
+async function refreshSingleOnlineInstance(
+  ctx: DeviceRuntimeContext,
+  existing: BluestacksInstance,
+  adbPort: number,
+  signal?: AbortSignal,
+): Promise<BluestacksInstance | null> {
+  const serial = `127.0.0.1:${adbPort}`;
+  const [installed, size, sdk] = await Promise.all([
+    probeFbLiteInstalled(ctx, serial, true, signal),
+    readLiveScreenSize(ctx, serial, existing.fbWidth, existing.fbHeight, true, signal),
+    readGuestSdkVersion(ctx, serial, signal),
+  ]);
+  const fbLiteVersion = installed === true ? await readFbLiteVersion(ctx, serial, signal) : null;
+  ctx.onlineInstanceKeys.add(existing.instanceKey);
+  await ctx.repo.upsertDiscoveredInstances([
+    {
+      instanceKey: existing.instanceKey,
+      displayName: existing.displayName,
+      adbPort,
+      fbWidth: size.width,
+      fbHeight: size.height,
+      online: true,
+      fbLiteInstalled: installed,
+      androidSdk: sdk,
+      fbLiteVersion,
+    },
+  ]);
+  const list = await ctx.repo.listInstances([...ctx.onlineInstanceKeys]);
+  return list.find((i) => i.id === existing.id) ?? null;
+}
 export async function launchInstance(
   ctx: DeviceRuntimeContext,
   instanceId: string,
   signal?: AbortSignal,
+  options?: { onSpawned?: () => void },
 ): Promise<BluestacksInstance> {
   const existing = await requireSavedInstance(ctx, instanceId);
-  const { playerPath, adbPath, effectiveConfPath } = await resolveRuntimeConfig(ctx);
+  const {
+    playerPath,
+    adbPath: resolvedAdbPath,
+    effectiveConfPath,
+  } = await resolveRuntimeConfig(ctx);
+  const adbPath = ctx.adbPathOverride ?? resolvedAdbPath;
   if (!playerPath)
     throw errBs(
       'BLUESTACKS_PLAYER_NOT_FOUND',
@@ -244,12 +287,15 @@ export async function launchInstance(
   const alreadyOpen = sharedPort
     ? Boolean(matchWinForInstance(await queryRunningBlueStacksWindows(), existing, true))
     : await isTcpPortOpen(existing.adbPort);
+  const execProc = ctx.runProcOverride ?? runProcess;
+  if (!alreadyOpen) options?.onSpawned?.();
   let spawnMonitor = alreadyOpen
     ? null
     : await runSerializedPlayerSpawn(ctx, playerPath, safeKey, signal);
-  const deadline = Date.now() + 90_000;
+  const deadline = Date.now() + 120_000;
   let activePort = existing.adbPort;
   let respawnRetries = 0;
+  let consecutiveAdbFails = 0;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw new Error('TASK_STOPPED');
     if (
@@ -260,6 +306,7 @@ export async function launchInstance(
     ) {
       respawnRetries++;
       await abortableWait(2200, signal);
+      options?.onSpawned?.();
       spawnMonitor = await runSerializedPlayerSpawn(ctx, playerPath, safeKey, signal);
     }
     if (effectiveConfPath && existsSync(effectiveConfPath)) {
@@ -286,30 +333,64 @@ export async function launchInstance(
             continue;
           }
         }
-        await runProcess(adbPath, ['connect', serial], { timeoutMs: 5000, signal });
+        const connOut = (await execProc(adbPath, ['connect', serial], { timeoutMs: 5000, signal }))
+          .toString('utf8')
+          .toLowerCase();
+        if (connOut.includes('offline') || connOut.includes('cannot connect')) {
+          consecutiveAdbFails++;
+          if (consecutiveAdbFails >= 2) {
+            consecutiveAdbFails = 0;
+            await recoverAdbSerial(ctx, adbPath, serial, signal);
+          }
+          await abortableWait(1400, signal);
+          continue;
+        }
+        const stateOut = await execProc(adbPath, ['-s', serial, 'get-state'], {
+          timeoutMs: 3500,
+          signal,
+        })
+          .then((b) => b.toString('utf8').trim().toLowerCase())
+          .catch(() => '');
+        if (stateOut !== 'device') {
+          consecutiveAdbFails++;
+          if (consecutiveAdbFails >= 2 || stateOut === 'offline') {
+            consecutiveAdbFails = 0;
+            await recoverAdbSerial(ctx, adbPath, serial, signal);
+          }
+          await abortableWait(1400, signal);
+          continue;
+        }
         const bootOut = (
-          await runProcess(adbPath, ['-s', serial, 'shell', 'getprop', 'sys.boot_completed'], {
+          await execProc(adbPath, ['-s', serial, 'shell', 'getprop', 'sys.boot_completed'], {
             timeoutMs: 4000,
             signal,
           })
         )
           .toString('utf8')
           .trim();
+        consecutiveAdbFails = 0;
         if (bootOut === '1') {
           await abortableWait(800, signal);
           await lockPortraitOrientation(ctx, serial, signal);
-          const refreshed = (await discoverInstances(ctx)).instances.find(
-            (i) => i.id === instanceId,
-          );
+          const refreshed =
+            (await refreshSingleOnlineInstance(ctx, existing, activePort, signal).catch(
+              () => null,
+            )) ?? (await discoverInstances(ctx)).instances.find((i) => i.id === instanceId);
           if (refreshed?.online) return refreshed;
         }
-      } catch {}
+      } catch {
+        consecutiveAdbFails++;
+        if (consecutiveAdbFails >= 3) {
+          consecutiveAdbFails = 0;
+          await recoverAdbSerial(ctx, adbPath, serial, signal).catch(() => null);
+        }
+      }
     }
     await abortableWait(1400, signal);
   }
   throw errBs(
     'BLUESTACKS_LAUNCH_TIMEOUT',
-    `蓝蝶窗口 ${existing.displayName} 启动等待超时（90s），请检查多开器状态`,
+    `蓝蝶窗口 ${existing.displayName} 启动等待超时（120s），请检查多开器状态`,
     504,
   );
 }
@@ -317,10 +398,18 @@ export async function closeInstance(ctx: DeviceRuntimeContext, instanceId: strin
   const existing = await requireSavedInstance(ctx, instanceId),
     safeKey = existing.instanceKey.replace(/[^A-Za-z0-9_.-]/g, '');
   if (!safeKey) return;
-  const [{ adbPath }, sharedPort, runningWins] = await Promise.all([
+  const [{ adbPath }, sharedPort, runningWins, runningProc] = await Promise.all([
     resolveRuntimeConfig(ctx),
     hasSharedPort(ctx, existing.adbPort),
     queryRunningBlueStacksWindows(),
+    process.platform === 'win32'
+      ? readRunningHdPlayerInstances()
+      : Promise.resolve({
+          queried: false,
+          keys: new Set<string>(),
+          pidByKey: new Map<string, number[]>(),
+          bareMasterRunning: false,
+        }),
   ]);
   const matchedWin = matchWinForInstance(runningWins, existing, sharedPort);
   const ownsLivePort =
@@ -328,14 +417,18 @@ export async function closeInstance(ctx: DeviceRuntimeContext, instanceId: strin
     (!sharedPort || matchedWin !== null || ctx.onlineInstanceKeys.has(existing.instanceKey));
   if (process.platform === 'win32') {
     const closeTargets: Array<{ pid: number; hwnd?: string | undefined }> = [];
-    if (matchedWin) closeTargets.push({ pid: matchedWin.pid, hwnd: matchedWin.hwnd });
-    else {
-      const runningProc = await readRunningHdPlayerInstances();
-      for (const pid of runningProc.pidByKey.get(safeKey) ?? []) closeTargets.push({ pid });
-      if (closeTargets.length === 0 && !sharedPort && existing.adbPort > 0) {
-        const portWin = runningWins.find((w) => w.listeningPorts.includes(existing.adbPort));
-        if (portWin) closeTargets.push({ pid: portWin.pid, hwnd: portWin.hwnd });
+    const seenPids = new Set<number>();
+    const addTarget = (t: { pid: number; hwnd?: string | undefined }) => {
+      if (t.pid > 0 && !seenPids.has(t.pid)) {
+        seenPids.add(t.pid);
+        closeTargets.push(t);
       }
+    };
+    if (matchedWin) addTarget({ pid: matchedWin.pid, hwnd: matchedWin.hwnd });
+    for (const pid of runningProc.pidByKey.get(safeKey) ?? []) addTarget({ pid });
+    if (closeTargets.length === 0 && !sharedPort && existing.adbPort > 0) {
+      const portWin = runningWins.find((w) => w.listeningPorts.includes(existing.adbPort));
+      if (portWin) addTarget({ pid: portWin.pid, hwnd: portWin.hwnd });
     }
     if (closeTargets.length > 0) await closeBlueStacksPids(undefined, closeTargets);
   }
@@ -405,18 +498,49 @@ export async function installFbLiteApk(
   explicitApkPath?: string,
   signal?: AbortSignal,
 ): Promise<BluestacksInstance> {
-  const apkPath = explicitApkPath?.trim() || (await resolveRuntimeConfig(ctx)).effectiveApkPath;
-  if (!apkPath || !existsSync(apkPath))
+  const cleanExplicit = normalizeLocalPathInput(explicitApkPath);
+  const runtimeCfg = await resolveRuntimeConfig(ctx);
+  const apkPath = cleanExplicit || runtimeCfg.effectiveApkPath;
+  if (!isValidApkFile(apkPath)) {
+    const hint = cleanExplicit || runtimeCfg.config.apkPath;
     throw errBs(
       'BLUESTACKS_APK_NOT_FOUND',
-      '未找到 FB Lite APK 安装包，请在蓝蝶路径设置中指定 .apk 文件路径',
+      hint
+        ? `FB Lite APK 路径无效或文件不存在：${hint}`
+        : '未找到 FB Lite APK 安装包，请在蓝蝶路径设置中指定 .apk 文件路径',
     );
-  const inst = (await discoverInstances(ctx)).instances.find((i) => i.id === instanceId);
+  }
+  const saved = await ctx.repo.getInstance(instanceId);
+  let inst: BluestacksInstance | null = null;
+  if (saved) {
+    const port = saved.adbPort > 0 ? saved.adbPort : 5555;
+    if (await isTcpPortOpen(port)) {
+      inst = await refreshSingleOnlineInstance(ctx, saved, port, signal).catch(() => null);
+    }
+  }
+  if (!inst || !inst.online) {
+    inst = (await discoverInstances(ctx)).instances.find((i) => i.id === instanceId) ?? null;
+  }
   if (!inst || !inst.online) throw errBs('BLUESTACKS_OFFLINE', '模拟器未在线，请先启动蓝蝶窗口');
-  await adb(ctx, inst.serial, ['install', '-r', '-g', apkPath], 90_000, signal);
+  const runInstall = () => adb(ctx, inst.serial, ['install', '-r', '-g', apkPath], 120_000, signal);
+  try {
+    await runInstall();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (signal?.aborted || msg === 'TASK_STOPPED' || /INSTALL_FAILED_/i.test(msg)) throw err;
+    if (/TIMEOUT|offline|not found|closed|broken pipe/i.test(msg)) {
+      const { adbPath } = runtimeCfg;
+      if (adbPath) await recoverAdbSerial(ctx, adbPath, inst.serial, signal).catch(() => null);
+      await abortableWait(600, signal);
+      await runInstall();
+    } else {
+      throw err;
+    }
+  }
   ctx.litePackageCache.delete(inst.serial);
   if (!(await hasFbLiteInstalled(ctx, inst.serial, true, signal)))
     throw errBs('BLUESTACKS_APK_INSTALL_FAILED', 'FB Lite APK 安装后未检测到应用包', 500);
+  await grantFbLiteMediaPerms(ctx, inst.serial, signal);
   return await ctx.repo.saveInspectionResult({
     id: inst.id,
     fbLiteInstalled: true,

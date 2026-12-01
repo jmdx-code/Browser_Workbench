@@ -35,4 +35,5 @@ await runNode('node_modules/vitest/vitest.mjs', [
   'tests/w5-bluestacks-ui.test.tsx',
   'tests/w6-google-sheets-ui.test.tsx',
   'tests/w7-ui-ux-fixes.test.tsx',
+  'tests/w10-ui-upgrade.test.tsx',
 ]);

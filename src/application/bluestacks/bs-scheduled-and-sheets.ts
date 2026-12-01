@@ -4,7 +4,12 @@ import {
   resolveEffectiveBsAccountId,
   type BluestacksInstance,
 } from '../../shared/bluestacks.js';
-import { PAGE_TIMELINE_SYNTHETIC_GROUP_ID } from '../../shared/google-sheets.js';
+import { inferBumperSourceMode } from '../../shared/google-sheets-metrics.js';
+import {
+  PAGE_TIMELINE_SYNTHETIC_GROUP_ID,
+  type SheetGroupBumpMode,
+  type SheetPageBumpMode,
+} from '../../shared/google-sheets.js';
 import type { BumperSettings, BumperTarget } from '../../shared/group-bumper.js';
 import {
   formatPosterCaptionPreview,
@@ -31,6 +36,9 @@ import {
 import {
   type BluestacksActiveStepParam,
   type BluestacksServiceContext,
+  type BsDirectPostInput,
+  type BsDirectPostsOptions,
+  type BsLiveDirectBumpConfig,
   type BsPostDone,
   type ExtraExecutionKind,
   classifyBsWorkerError,
@@ -364,16 +372,17 @@ export async function runDirectPostsForSheet(
   ctx: BluestacksServiceContext,
   input: {
     instanceId: string;
-    posts: ReadonlyArray<{
-      postId: string;
-      postUrl: string;
-      groupId: string;
-      groupName: string;
-      pageId: string;
-      pageName: string;
-    }>;
+    posts: ReadonlyArray<BsDirectPostInput>;
     settings: BumperSettings;
     commentPool: readonly string[];
+    pageSettings?: BumperSettings;
+    groupBumpMode?: SheetGroupBumpMode;
+    groupFallbackToDirect?: boolean;
+    pageBumpMode?: SheetPageBumpMode;
+    pageFallbackToDirect?: boolean;
+    pageCommentPool?: readonly string[];
+    useSeparatePageComments?: boolean;
+    resolveLiveConfig?: () => Promise<BsLiveDirectBumpConfig | null>;
     signal?: AbortSignal;
     onProgress?: (status: string) => void;
     onPostDone?: (res: BsPostDone) => void | Promise<void>;
@@ -385,6 +394,24 @@ export async function runDirectPostsForSheet(
     input.onProgress?.(blockedMsg);
     return { bumped: 0, attempted: 0 };
   }
+  const knownPages = await Promise.resolve(ctx.repo.targets('pages')).catch(() => []);
+  const runnerOptions: BsDirectPostsOptions = {
+    ...(input.pageSettings ? { pageSettings: input.pageSettings } : {}),
+    ...(input.groupBumpMode !== undefined ? { groupBumpMode: input.groupBumpMode } : {}),
+    ...(input.groupFallbackToDirect !== undefined
+      ? { groupFallbackToDirect: input.groupFallbackToDirect }
+      : {}),
+    ...(input.pageBumpMode !== undefined ? { pageBumpMode: input.pageBumpMode } : {}),
+    ...(input.pageFallbackToDirect !== undefined
+      ? { pageFallbackToDirect: input.pageFallbackToDirect }
+      : {}),
+    ...(input.pageCommentPool !== undefined ? { pageCommentPool: input.pageCommentPool } : {}),
+    ...(input.useSeparatePageComments !== undefined
+      ? { useSeparatePageComments: input.useSeparatePageComments }
+      : {}),
+    ...(knownPages.length > 0 ? { knownPages } : {}),
+    ...(input.resolveLiveConfig ? { resolveLiveConfig: input.resolveLiveConfig } : {}),
+  };
   return runLinkedExtraWorker(
     ctx,
     input.instanceId,
@@ -403,13 +430,21 @@ export async function runDirectPostsForSheet(
               input.commentPool,
               controller.signal,
               { status: (text) => input.onProgress?.(text), onPostDone: input.onPostDone },
+              runnerOptions,
             )) ?? { bumped: 0, attempted: 0 }
           );
         });
       } catch (err) {
         const msg = errMsg(err);
         if (!controller.signal.aborted && msg !== 'TASK_STOPPED') {
-          const isPage = input.posts.every((p) => !p.groupId || p.groupId === '-');
+          const isPage = input.posts.every(
+            (p) =>
+              inferBumperSourceMode({
+                groupId: p.groupId,
+                pageId: p.pageId,
+                postUrl: p.postUrl,
+              }) === 'page',
+          );
           const first = input.posts[0];
           recordBsFailure(ctx, {
             recordType: isPage ? 'page_bump' : 'group_bump',

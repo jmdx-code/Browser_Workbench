@@ -484,6 +484,7 @@ test('start rejects 0% like+comment probabilities and comment-only mode with emp
       ...r.settings(),
       likeProbability: 0,
       commentProbability: 0,
+      shareToStoryProbability: 0,
     });
     const service = new GroupBumperService(
       r,

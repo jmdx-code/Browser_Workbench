@@ -3,9 +3,11 @@ import type {
   GoogleSheetKind,
   GoogleSheetLink,
   GoogleSheetLinkRuntime,
-  PostRecordsSheetConfig,
-  PostScheduleSheetConfig,
+  PostRecordsSheetConfigPatch,
+  PostScheduleSheetConfigPatch,
+  SheetGroupBumpMode,
   SheetImageHostConfig,
+  SheetPageBumpMode,
   SheetSyncLogEntry,
   SpreadsheetMeta,
 } from '../shared/google-sheets.js';
@@ -91,8 +93,8 @@ export interface GoogleSheetsRepositoryPort {
     sheetId: number;
     sheetName: string;
     spreadsheetUrl: string;
-    scheduleConfig?: Partial<PostScheduleSheetConfig>;
-    recordsConfig?: Partial<PostRecordsSheetConfig>;
+    scheduleConfig?: PostScheduleSheetConfigPatch;
+    recordsConfig?: PostRecordsSheetConfigPatch;
   }): GoogleSheetLink;
   updateLink(input: {
     id: string;
@@ -101,8 +103,8 @@ export interface GoogleSheetsRepositoryPort {
     sheetName?: string;
     spreadsheetTitle?: string;
     enabled?: boolean;
-    scheduleConfig?: Partial<PostScheduleSheetConfig>;
-    recordsConfig?: Partial<PostRecordsSheetConfig>;
+    scheduleConfig?: PostScheduleSheetConfigPatch;
+    recordsConfig?: PostRecordsSheetConfigPatch;
   }): GoogleSheetLink;
   updateLinkRuntime(id: string, patch: Partial<GoogleSheetLinkRuntime>): GoogleSheetLink | null;
   deleteLink(id: string): boolean;
@@ -189,6 +191,7 @@ export interface DirectPostBumpResult {
   bumped: boolean;
   liked: boolean;
   commented: boolean;
+  storyShared?: boolean;
   skippedReason?: string;
 }
 export interface ScrapedPostMetrics {
@@ -199,6 +202,19 @@ export interface ScrapedPostMetrics {
   needsAuthFallback?: boolean;
   unavailable?: boolean;
   error?: string;
+}
+export interface LiveDirectBumpConfig {
+  enabled: boolean;
+  settings: BumperSettings;
+  pageSettings: BumperSettings;
+  groupBumpMode: SheetGroupBumpMode;
+  groupFallbackToDirect: boolean;
+  pageBumpMode: SheetPageBumpMode;
+  pageFallbackToDirect: boolean;
+  commentPool: string[];
+  pageCommentPool: string[];
+  useSeparatePageComments: boolean;
+  isPostStillNeeded?: (postCode: string, postKind: 'group' | 'page') => Promise<boolean> | boolean;
 }
 export interface SheetAutomationBridgePort {
   publishScheduledMaterial(input: {
@@ -227,9 +243,18 @@ export interface SheetAutomationBridgePort {
     profileId: string;
     posts: DirectPostBumpItem[];
     settings: BumperSettings;
+    pageSettings?: BumperSettings;
+    groupBumpMode?: SheetGroupBumpMode;
+    groupFallbackToDirect?: boolean;
+    pageBumpMode?: SheetPageBumpMode;
+    pageFallbackToDirect?: boolean;
     commentPool: string[];
+    pageCommentPool?: string[];
+    useSeparatePageComments?: boolean;
+    resolveLiveConfig?: () => Promise<LiveDirectBumpConfig | null>;
     onPostBumped: (result: DirectPostBumpResult) => Promise<void>;
     onCommentConsumed?: (comment: string) => Promise<void>;
+    onPageCommentConsumed?: (comment: string) => Promise<void>;
     onStatus: (text: string) => void;
     cancelled: () => boolean;
   }): Promise<DirectPostBumpResult[]>;

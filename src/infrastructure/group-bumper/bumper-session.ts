@@ -12,11 +12,11 @@ import {
   returnToHomeSmoothly,
   type SpaNavExecOp,
 } from '../active-account-runtime/facebook-spa-navigator.js';
+import { withBrowserSession, type FacebookSessionIdentity } from '../browser-session-lease.js';
 import {
   assertFacebookPageIdentityReady,
   FacebookGroupSessionHelper,
 } from '../facebook-group-session.js';
-import { prepareFacebookWorkspace } from '../facebook-workspace-preparation.js';
 import { fetchAndLocalizeAvatar } from '../group-bumper-avatar.js';
 import {
   bumperSetupKinds,
@@ -171,50 +171,27 @@ export async function createBumperSessionRuntime(
     epoch = active.epoch;
     return active;
   };
-  const prepareAndConnect = async () => {
-    requireOnlinePeer();
-    await waitIdle(12_000, cancelGuard);
-    requireOnlinePeer();
-    const prepared = await prepareFacebookWorkspace(
-      kernel,
-      peer,
-      undefined,
-      guard,
-      undefined,
-      true,
-    );
-    checkSessionEpoch((prepared.inventory as { browserSessionEpoch?: string }).browserSessionEpoch);
-    if (prepared.inventory.operations.some(kernelOperationPending))
-      await recoverBumperOperations(kernel, peer, repo, guard);
-    let identityResult: BumperIdentity | null = await kernel
-      .inspectIdleFacebookPage(peer, guard, false, false)
-      .catch(() => null);
-    for (const homeFallback of [false, true]) {
-      if (identityResult) break;
-      await waitIdle(12_000, guard);
-      if (homeFallback)
-        identityResult = await kernel
-          .inspectIdleFacebookPage(peer, guard, false, true)
-          .catch(() => null);
-      if (!identityResult) {
-        const p = kernel.inspectFacebookIdentity(
-          peer,
-          guard,
-          true,
-          prepared.proof,
-          true,
-          false,
-          homeFallback,
-        );
-        identityResult = homeFallback ? await p : await p.catch(() => null);
-      }
+  const jobId = randomUUID();
+  const stepId = randomUUID();
+  const closeUnregisteredConnection = async (activeConn: BumperConnection) => {
+    const requestId = activeConn.stopRequestId;
+    try {
+      await activeConn.close?.(requestId);
+      return;
+    } catch {
+      // Fallback to stopOnCloseFailure + retryClose or local disconnect
     }
-    guard();
-    if (!identityResult) throw Error('未能确认 Facebook 登录身份');
-    checkSessionEpoch(identityResult.proof?.browserSessionEpoch);
-    return identityResult;
+    try {
+      await activeConn.stopOnCloseFailure?.();
+      await activeConn.retryClose?.(activeConn.stopRequestId);
+    } catch {
+      await activeConn.closeLocalAfterDisconnect?.().catch(() => {});
+    }
   };
-  const prepareConnection = async () => {
+  const prepareConnection = async (): Promise<{
+    identity: BumperIdentity;
+    connection: BumperConnection;
+  }> => {
     const currentPeer = core?.peers.get(profileId);
     if (currentPeer && currentPeer.online && currentPeer.synced) {
       peer = currentPeer;
@@ -222,19 +199,89 @@ export async function createBumperSessionRuntime(
     }
     await waitIdle(12_000, cancelGuard);
     requireOnlinePeer();
-    await recoverBumperOperations(kernel, peer, repo, guard);
-    const resolvedIdentity = await prepareAndConnect();
-    await waitIdle(12_000, guard);
-    guard();
-    return {
-      identity: resolvedIdentity,
-      connection: await kernel.connectFacebook(
-        peer,
-        resolvedIdentity.actor.accountId,
-        guard,
-        resolvedIdentity.proof,
-      ),
-    };
+    if (!core) throw Error('BROWSER_OFFLINE');
+    let resolvedIdentity: BumperIdentity | undefined;
+    let handoffSucceeded = false;
+    try {
+      return await withBrowserSession(
+        { core, kernel },
+        {
+          profileId,
+          jobId,
+          stepId,
+          purpose: 'group-bumper',
+          allowAutoLaunch: false,
+          skipInitialIdleWait: true,
+          retryTransientPrepare: false,
+          retryTransientConnect: false,
+          requireConnectionProof: false,
+          skipAutoAbnormalReport: true,
+          missingPageMessage: '任务页面不存在',
+          signal: new AbortController().signal,
+          customGuard: () => guard(),
+          beforePrepare: async ({ guard: leaseGuard }) => {
+            await recoverBumperOperations(kernel, peer, repo, leaseGuard);
+          },
+          afterPrepare: async ({ prepared, guard: leaseGuard }) => {
+            checkSessionEpoch(
+              (prepared.inventory as { browserSessionEpoch?: string }).browserSessionEpoch,
+            );
+            if (prepared.inventory.operations.some(kernelOperationPending)) {
+              await recoverBumperOperations(kernel, peer, repo, leaseGuard);
+            }
+          },
+          inspectIdentityFn: async ({ prepared, guard: leaseGuard }) => {
+            let identityResult: BumperIdentity | null = await kernel
+              .inspectIdleFacebookPage(peer, leaseGuard, false, false)
+              .catch(() => null);
+            for (const homeFallback of [false, true]) {
+              if (identityResult) break;
+              await waitIdle(12_000, leaseGuard);
+              if (homeFallback)
+                identityResult = await kernel
+                  .inspectIdleFacebookPage(peer, leaseGuard, false, true)
+                  .catch(() => null);
+              if (!identityResult) {
+                const p = kernel.inspectFacebookIdentity(
+                  peer,
+                  leaseGuard,
+                  true,
+                  prepared.proof,
+                  true,
+                  false,
+                  homeFallback,
+                );
+                identityResult = homeFallback ? await p : await p.catch(() => null);
+              }
+            }
+            leaseGuard();
+            if (!identityResult) throw Error('未能确认 Facebook 登录身份');
+            checkSessionEpoch(identityResult.proof?.browserSessionEpoch);
+            await waitIdle(12_000, leaseGuard);
+            leaseGuard();
+            resolvedIdentity = identityResult;
+            return identityResult as FacebookSessionIdentity;
+          },
+          customCloseConnection: async (activeConn) => {
+            if (handoffSucceeded) return;
+            await closeUnregisteredConnection(activeConn);
+          },
+        },
+        async (lease) => {
+          if (!resolvedIdentity) throw Error('未能确认 Facebook 登录身份');
+          handoffSucceeded = true;
+          return {
+            identity: resolvedIdentity,
+            connection: lease.connection,
+          };
+        },
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === '任务页面不存在') {
+        throw new BumperFatalError('任务页面不存在');
+      }
+      throw err;
+    }
   };
   const waitPeerOnlineAndReady = async (timeoutMs: number, requireIdle: boolean) => {
     const deadline = nowFn() + timeoutMs;
@@ -453,8 +500,6 @@ export async function createBumperSessionRuntime(
       },
     });
   };
-  const jobId = randomUUID();
-  const stepId = randomUUID();
   const resolveActionProgressOnOpExit = async (
     operationId: string,
     dispatched: boolean,

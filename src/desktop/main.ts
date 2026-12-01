@@ -627,6 +627,20 @@ function attachMainWindowHandlers(win: BrowserWindow, origin: string) {
       ),
     'workbench:choose-feedback-directory': () =>
       openDialogPath({ title: '选择问题反馈包保存目录', properties: ['openDirectory'] }),
+    'workbench:choose-bluestacks-directory': () =>
+      openDialogPath({ title: '选择 BlueStacks 安装目录', properties: ['openDirectory'] }),
+    'workbench:choose-bluestacks-conf': () =>
+      openDialogPath({
+        title: '选择 bluestacks.conf 配置文件',
+        properties: ['openFile'],
+        filters: [{ name: 'BlueStacks 配置文件', extensions: ['conf'] }],
+      }),
+    'workbench:choose-bluestacks-apk': () =>
+      openDialogPath({
+        title: '选择 FB Lite 安装包 (.apk)',
+        properties: ['openFile'],
+        filters: [{ name: 'Android 安装包', extensions: ['apk'] }],
+      }),
     'workbench:restart': () => {
       restartRequested = true;
       win.close();

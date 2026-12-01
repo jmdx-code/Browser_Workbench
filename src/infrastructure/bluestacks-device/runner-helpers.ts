@@ -892,12 +892,18 @@ const isUsableNavName = (raw: string | undefined): string => {
     return '';
   return hasUnsupportedOcrScript(t) ? '' : t;
 };
+export const buildFbLitePageUrl = (pageId: string): string => {
+  const clean = pageId.trim();
+  return /^\d+$/.test(clean)
+    ? `https://www.facebook.com/profile.php?id=${encodeURIComponent(clean)}`
+    : `https://www.facebook.com/${encodeURIComponent(clean)}`;
+};
 const navFallbackUrl = (target: FbLiteNavTarget, explicit?: string): string => {
   if (explicit) return explicit;
   if (typeof target !== 'string') {
     return target.kind === 'group'
       ? `https://www.facebook.com/groups/${encodeURIComponent(target.groupId)}/`
-      : `https://www.facebook.com/${encodeURIComponent(target.pageId)}`;
+      : buildFbLitePageUrl(target.pageId);
   }
   if (target === 'home') return 'https://www.facebook.com/';
   if (target === 'friends') return 'https://www.facebook.com/friends/requests/';

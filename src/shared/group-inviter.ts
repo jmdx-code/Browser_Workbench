@@ -151,7 +151,7 @@ export const DeleteInviterGroupsRequest = strictObj({
 });
 export type DeleteInviterGroupsRequest = z.infer<typeof DeleteInviterGroupsRequest>;
 export const GroupInviterSettings = strictObj({
-  invitesPerGroup: intRange(1, 200).default(20),
+  invitesPerGroup: intRange(1, 200).default(50),
   maxConcurrentProfiles: intRange(1, 50).default(4),
   playSoundOnComplete: boolT,
   closeBrowserOnFinish: boolF,

@@ -270,7 +270,7 @@ export function AutoSchedulerStepCard({
               aria="每群邀请人数"
               val={step.invitesPerGroup}
               min={1}
-              max={50}
+              max={200}
               unit="人/群"
               onChange={(invitesPerGroup) => ctx.updateStep(idx, { ...step, invitesPerGroup })}
             />

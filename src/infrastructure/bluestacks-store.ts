@@ -13,6 +13,11 @@ import {
   type BumperTarget,
 } from '../shared/group-bumper.js';
 import * as Q from './persistence/sqlite-query-helpers.js';
+import {
+  createDefaultSecretProtector,
+  isEncryptedSecret,
+  type SecretProtector,
+} from './secret-protector.js';
 import { ensurePostBumpRecordsSchema } from './post-bump-records-store.js';
 import { saveRecordAvatar } from './record-avatar-store.js';
 import { transaction } from './sqlite-transaction.js';
@@ -59,6 +64,8 @@ export interface BluestacksSavedSettings {
   bumperSettings: BumperSettings;
   pageBumperSettings: BumperSettings;
   riskLimitSettings: BS.BluestacksRiskLimitSettings;
+  inviterSettings: BS.BluestacksInviterSettings;
+  posterSettings: BS.BluestacksPosterSettings;
 }
 const DEFAULT_BUMPER = BumperSettings.parse({
   searchMode: 'page_group_feed',
@@ -75,14 +82,27 @@ function initBluestacksSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS bluestacks_folders( id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, sort_order INTEGER NOT NULL );
     CREATE TABLE IF NOT EXISTS bluestacks_instances( id TEXT PRIMARY KEY, instance_key TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, alias TEXT, folder_id TEXT REFERENCES bluestacks_folders(id) ON DELETE SET NULL, sort_order INTEGER NOT NULL DEFAULT 0, adb_port INTEGER NOT NULL DEFAULT 5555, fb_width INTEGER NOT NULL DEFAULT 900, fb_height INTEGER NOT NULL DEFAULT 1600, fb_lite_installed INTEGER, account_state TEXT NOT NULL DEFAULT 'unknown' CHECK(account_state IN ('unknown','logged-in','logged-out','missing-app','restricted','verification')), account_id TEXT NOT NULL DEFAULT '', account_name TEXT NOT NULL DEFAULT '', avatar_url TEXT, last_status TEXT, updated_at INTEGER NOT NULL, identity_type TEXT NOT NULL DEFAULT 'unknown', numeric_account_id TEXT NOT NULL DEFAULT '', managed_identities_json TEXT NOT NULL DEFAULT '[]', android_sdk INTEGER, fb_lite_version TEXT );
     CREATE INDEX IF NOT EXISTS idx_bluestacks_instances_folder_order ON bluestacks_instances(folder_id, sort_order, instance_key);
-    CREATE TABLE IF NOT EXISTS bluestacks_settings( id INTEGER PRIMARY KEY CHECK(id=1), install_dir TEXT, conf_path TEXT, apk_path TEXT, bumper_settings TEXT NOT NULL DEFAULT '{}', page_bumper_settings TEXT NOT NULL DEFAULT '{}', risk_limit_settings TEXT NOT NULL DEFAULT '{}' );
+    CREATE TABLE IF NOT EXISTS bluestacks_settings( id INTEGER PRIMARY KEY CHECK(id=1), install_dir TEXT, conf_path TEXT, apk_path TEXT, bumper_settings TEXT NOT NULL DEFAULT '{}', page_bumper_settings TEXT NOT NULL DEFAULT '{}', risk_limit_settings TEXT NOT NULL DEFAULT '{}', inviter_settings TEXT NOT NULL DEFAULT '{}', poster_settings TEXT NOT NULL DEFAULT '{}' );
     CREATE TABLE IF NOT EXISTS bluestacks_daily_actions( ymd TEXT NOT NULL, instance_id TEXT NOT NULL, active_likes INTEGER NOT NULL DEFAULT 0, active_actions INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(ymd, instance_id) );
+    CREATE TABLE IF NOT EXISTS bluestacks_login_accounts(
+      instance_id TEXT PRIMARY KEY REFERENCES bluestacks_instances(id) ON DELETE CASCADE,
+      account TEXT NOT NULL DEFAULT '',
+      password_enc TEXT NOT NULL DEFAULT '',
+      totp_secret_enc TEXT NOT NULL DEFAULT '',
+      last_login_status TEXT NOT NULL DEFAULT 'idle' CHECK(last_login_status IN ('idle','running','succeeded','skipped','verification','restricted','failed','stopped')),
+      last_login_error TEXT,
+      last_logged_in_account TEXT NOT NULL DEFAULT '',
+      last_attempt_at INTEGER,
+      updated_at INTEGER NOT NULL
+    );
     INSERT OR IGNORE INTO bluestacks_settings(id, install_dir, conf_path, bumper_settings) VALUES(1, NULL, NULL, '{}');
   `);
   Q.ensureColumns(db, 'bluestacks_settings', [
     ['page_bumper_settings', "TEXT NOT NULL DEFAULT '{}'"],
     ['apk_path', 'TEXT'],
     ['risk_limit_settings', "TEXT NOT NULL DEFAULT '{}'"],
+    ['inviter_settings', "TEXT NOT NULL DEFAULT '{}'"],
+    ['poster_settings', "TEXT NOT NULL DEFAULT '{}'"],
   ]);
   Q.ensureColumns(db, 'bluestacks_daily_actions', [
     ['story_shares', 'INTEGER NOT NULL DEFAULT 0'],
@@ -164,23 +184,44 @@ function saveBluestacksJsonCol<T>(db: DatabaseSync, col: string, parsed: T): T {
   Q.run(db, `UPDATE bluestacks_settings SET ${col}=? WHERE id=1`, JSON.stringify(parsed));
   return parsed;
 }
+const stripUndefined = <T extends Record<string, unknown>>(obj: T): Partial<T> =>
+  Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
+function mapLoginSummaryRow(r: Record<string, unknown>): BS.BluestacksLoginAccountSummary {
+  const account = Q.s(r.account).trim();
+  const parsedStatus = BS.BluestacksLoginAccountStatus.safeParse(Q.s(r.last_login_status, 'idle'));
+  const rawLastAttempt = Number(r.last_attempt_at);
+  return {
+    instanceId: Q.s(r.instance_id),
+    hasAccount: account.length > 0,
+    maskedAccount: account ? BS.maskLoginAccountLabel(account) : '',
+    hasPassword: Q.s(r.password_enc).trim().length > 0,
+    hasTotp: Q.s(r.totp_secret_enc).trim().length > 0,
+    lastLoginStatus: parsedStatus.success ? parsedStatus.data : 'idle',
+    lastLoginError: Q.nonEmptyTrimmed(r.last_login_error),
+    lastAttemptAt: Number.isFinite(rawLastAttempt) && rawLastAttempt > 0 ? rawLastAttempt : null,
+    updatedAt: Q.n(r.updated_at, 0),
+  };
+}
 export class SqliteBluestacksRepository {
   private readonly targetLibrary: SqliteTargetLibraryRepository;
-  constructor(private readonly db: DatabaseSync) {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly protector: SecretProtector = createDefaultSecretProtector(),
+  ) {
     initBluestacksSchema(db);
     this.targetLibrary = new SqliteTargetLibraryRepository(db);
   }
   savedSettings(): BluestacksSavedSettings {
     const r = Q.getRow(
       this.db,
-      'SELECT install_dir,conf_path,apk_path,bumper_settings,page_bumper_settings,risk_limit_settings FROM bluestacks_settings WHERE id=1',
+      'SELECT install_dir,conf_path,apk_path,bumper_settings,page_bumper_settings,risk_limit_settings,inviter_settings,poster_settings FROM bluestacks_settings WHERE id=1',
     );
     const parseBumper = (raw: unknown, extra: Record<string, unknown>, fb: BumperSettings) =>
       Q.parseWithFallback(() => BumperSettings.parse({ ...extra, ...Q.parseJsonObject(raw) }), fb);
     return {
-      installDir: Q.nonEmptyTrimmed(r?.install_dir),
-      confPath: Q.nonEmptyTrimmed(r?.conf_path),
-      apkPath: Q.nonEmptyTrimmed(r?.apk_path),
+      installDir: BS.normalizeLocalPathInput(Q.nonEmptyTrimmed(r?.install_dir)),
+      confPath: BS.normalizeLocalPathInput(Q.nonEmptyTrimmed(r?.conf_path)),
+      apkPath: BS.normalizeLocalPathInput(Q.nonEmptyTrimmed(r?.apk_path)),
       bumperSettings: parseBumper(r?.bumper_settings, { maxConcurrentProfiles: 4 }, DEFAULT_BUMPER),
       pageBumperSettings: parseBumper(
         r?.page_bumper_settings,
@@ -191,6 +232,14 @@ export class SqliteBluestacksRepository {
         () => BS.BluestacksRiskLimitSettings.parse(Q.parseJsonObject(r?.risk_limit_settings)),
         BS.DEFAULT_BLUESTACKS_RISK_LIMIT_SETTINGS,
       ),
+      inviterSettings: Q.parseWithFallback(
+        () => BS.BluestacksInviterSettings.parse(Q.parseJsonObject(r?.inviter_settings)),
+        BS.BluestacksInviterSettings.parse({}),
+      ),
+      posterSettings: Q.parseWithFallback(
+        () => BS.BluestacksPosterSettings.parse(Q.parseJsonObject(r?.poster_settings)),
+        BS.BluestacksPosterSettings.parse({}),
+      ),
     };
   }
   saveRiskLimitSettings = (i: unknown) =>
@@ -199,6 +248,24 @@ export class SqliteBluestacksRepository {
     saveBluestacksJsonCol(this.db, 'bumper_settings', BumperSettings.parse(i));
   savePageBumperSettings = (i: unknown) =>
     saveBluestacksJsonCol(this.db, 'page_bumper_settings', BumperSettings.parse(i));
+  saveInviterSettings = (i: unknown) =>
+    saveBluestacksJsonCol(
+      this.db,
+      'inviter_settings',
+      BS.BluestacksInviterSettings.parse({
+        ...this.savedSettings().inviterSettings,
+        ...stripUndefined(BS.BluestacksInviterSettingsPatch.parse(i)),
+      }),
+    );
+  savePosterSettings = (i: unknown) =>
+    saveBluestacksJsonCol(
+      this.db,
+      'poster_settings',
+      BS.BluestacksPosterSettings.parse({
+        ...this.savedSettings().posterSettings,
+        ...stripUndefined(BS.BluestacksPosterSettingsPatch.parse(i)),
+      }),
+    );
   savePaths(input: unknown): BluestacksSavedSettings {
     const p = BS.UpdateBluestacksPathsInput.parse(input),
       c = this.savedSettings(),
@@ -206,9 +273,9 @@ export class SqliteBluestacksRepository {
     Q.run(
       this.db,
       sql,
-      p.installDir !== undefined ? p.installDir?.trim() || null : c.installDir,
-      p.confPath !== undefined ? p.confPath?.trim() || null : c.confPath,
-      p.apkPath !== undefined ? p.apkPath?.trim() || null : c.apkPath,
+      p.installDir !== undefined ? BS.normalizeLocalPathInput(p.installDir) : c.installDir,
+      p.confPath !== undefined ? BS.normalizeLocalPathInput(p.confPath) : c.confPath,
+      p.apkPath !== undefined ? BS.normalizeLocalPathInput(p.apkPath) : c.apkPath,
     );
     return this.savedSettings();
   }
@@ -265,9 +332,11 @@ export class SqliteBluestacksRepository {
       risk = this.savedSettings().riskLimitSettings,
       counts = new Map<string, BS.BluestacksRawDailyCounts>();
     const hasInviterLogs = Q.sqliteTableExists(this.db, 'group_inviter_logs');
+    const hasPbStoryCol = Q.tableColumns(this.db, 'post_bump_records').has('story_shared');
+    const pbStoryExpr = hasPbStoryCol ? 'CASE WHEN story_shared=1 THEN 1 ELSE 0 END' : '0';
     const batchedSql = `SELECT b.id AS instance_id, COALESCE(SUM(u.group_bumps),0) AS group_bumps, COALESCE(SUM(u.page_bumps),0) AS page_bumps, COALESCE(SUM(u.posts),0) AS posts, COALESCE(SUM(u.invites),0) AS invites, COALESCE(SUM(u.active_likes),0) AS active_likes, COALESCE(SUM(u.active_actions),0) AS active_actions, COALESCE(SUM(u.story_shares),0) AS story_shares, COALESCE(SUM(u.group_joins),0) AS group_joins FROM bluestacks_instances b LEFT JOIN (
       SELECT profile_id AS instance_id, CASE WHEN source_mode='page' THEN 0 ELSE 1 END AS group_bumps, CASE WHEN source_mode='page' THEN 1 ELSE 0 END AS page_bumps, 0 AS posts, 0 AS invites, 0 AS active_likes, 0 AS active_actions, 0 AS story_shares, 0 AS group_joins FROM group_bumper_effects WHERE applied_at>=?
-      UNION ALL SELECT profile_id AS instance_id,0,0,1,0,0,0,0,0 FROM post_bump_records WHERE record_type='post' AND status='success' AND created_at>=?
+      UNION ALL SELECT profile_id AS instance_id,0,0,CASE WHEN record_type='post' THEN 1 ELSE 0 END,0,0,0,${pbStoryExpr},0 FROM post_bump_records WHERE status='success' AND created_at>=? AND (record_type='post'${hasPbStoryCol ? ' OR story_shared=1' : ''})
       ${hasInviterLogs ? "UNION ALL SELECT profile_id AS instance_id,0,0,0,1,0,0,0,0 FROM group_inviter_logs WHERE invited_at>=? AND confirmation='CONFIRMED'" : ''}
       UNION ALL SELECT instance_id,0,0,0,0,active_likes,active_actions,story_shares,group_joins FROM bluestacks_daily_actions WHERE ymd=?
     ) u ON u.instance_id=b.id GROUP BY b.id`;
@@ -454,6 +523,7 @@ export class SqliteBluestacksRepository {
     return transaction(this.db, () => {
       const ex = Q.getRow(this.db, 'SELECT * FROM bluestacks_instances WHERE id=?', parsedId);
       if (!ex) throw new ProductError('INSTANCE_NOT_FOUND', '蓝蝶实例不存在', 404);
+      const prevState = Q.s(ex.account_state, 'unknown');
       const cleared =
           input.accountState === 'logged-out' ||
           input.accountState === 'missing-app' ||
@@ -513,6 +583,24 @@ export class SqliteBluestacksRepository {
         if (nextAccId) saveRecordAvatar(this.db, 'account', nextAccId, nextAv, now);
         if (nextNumId && nextNumId !== nextAccId)
           saveRecordAvatar(this.db, 'account', nextNumId, nextAv, now);
+      }
+      if (input.accountState === 'logged-in' && Boolean(nextName)) {
+        Q.run(
+          this.db,
+          `UPDATE bluestacks_login_accounts
+             SET last_login_status='succeeded',
+                 last_login_error=NULL,
+                 last_logged_in_account=CASE WHEN last_logged_in_account='' THEN account ELSE last_logged_in_account END,
+                 updated_at=?
+           WHERE instance_id=?
+             AND (
+               last_login_status IN ('verification','restricted')
+               OR (? <> 'logged-in' AND last_login_status='failed' AND last_login_error LIKE '%超时%')
+             )`,
+          now,
+          parsedId,
+          prevState,
+        );
       }
       const updated = Q.getRow(this.db, 'SELECT * FROM bluestacks_instances WHERE id=?', parsedId);
       if (!updated) throw new ProductError('INSTANCE_NOT_FOUND', '蓝蝶实例不存在', 404);
@@ -623,12 +711,12 @@ export class SqliteBluestacksRepository {
   };
   recordBump(input: BumperLog, commentId?: string): boolean {
     const row = BumperLogInputSchema.parse(input);
-    if (!row.liked && !row.commentText) return false;
+    if (!row.liked && !row.commentText && !row.storyShared) return false;
     const mode: BumperScope = row.sourceMode ?? 'group';
     return recordBumpEntryInDb({
       db: this.db,
       targetLibrary: this.targetLibrary,
-      row: { ...row, storyShared: false },
+      row: { ...row, storyShared: Boolean(row.storyShared) },
       sourceMode: mode,
       carrier: 'bluestacks',
       commentId,
@@ -681,4 +769,140 @@ export class SqliteBluestacksRepository {
       "SELECT COUNT(*) n FROM post_bump_records WHERE record_type=? AND status='success' AND carrier='bluestacks'",
       sourceMode === 'page' ? 'page_bump' : 'group_bump',
     );
+  listLoginAccountSummaries(): Record<string, BS.BluestacksLoginAccountSummary> {
+    const out: Record<string, BS.BluestacksLoginAccountSummary> = {};
+    for (const r of Q.allRows(this.db, 'SELECT * FROM bluestacks_login_accounts')) {
+      const s = mapLoginSummaryRow(r);
+      if (s.instanceId) out[s.instanceId] = s;
+    }
+    return out;
+  }
+  listLoginAccountsEditable(): BS.BluestacksLoginAccountEditable[] {
+    const rows = Q.allRows(this.db, 'SELECT * FROM bluestacks_login_accounts');
+    if (!rows.length) return [];
+    const pwEncList = rows.map((r) => Q.s(r.password_enc).trim());
+    const totpEncList = rows.map((r) => Q.s(r.totp_secret_enc).trim());
+    const hasEnc = pwEncList.some(isEncryptedSecret) || totpEncList.some(isEncryptedSecret);
+    const pwDec = hasEnc ? this.protector.decryptBatch(pwEncList) : pwEncList;
+    const totpDec = hasEnc ? this.protector.decryptBatch(totpEncList) : totpEncList;
+    return rows.map((r, idx) => ({
+      ...mapLoginSummaryRow(r),
+      account: Q.s(r.account).trim(),
+      password: pwDec[idx] ?? '',
+      totpSecret: totpDec[idx] ?? '',
+      lastLoggedInAccount: Q.s(r.last_logged_in_account).trim(),
+    }));
+  }
+  upsertLoginAccounts(input: unknown): BS.BluestacksLoginAccountEditable[] {
+    const parsed = BS.UpsertBluestacksLoginAccountsInput.parse(input);
+    const now = Date.now();
+    const normalized = parsed.items.map((it) => ({
+      instanceId: it.instanceId,
+      account: it.account.trim(),
+      password: it.password,
+      totpSecret: it.totpSecret?.trim() ? BS.normalizeTotpSecret(it.totpSecret) : '',
+    }));
+    const toKeep = normalized.filter((it) => it.account || it.password || it.totpSecret);
+    const useEnc = this.protector.isAvailable();
+    const encPasswords = useEnc
+      ? this.protector.encryptBatch(toKeep.map((it) => it.password))
+      : toKeep.map((it) => it.password);
+    const encTotps = useEnc
+      ? this.protector.encryptBatch(toKeep.map((it) => it.totpSecret))
+      : toKeep.map((it) => it.totpSecret);
+    transaction(this.db, () => {
+      for (const it of normalized) {
+        if (!it.account && !it.password && !it.totpSecret) {
+          Q.run(
+            this.db,
+            'DELETE FROM bluestacks_login_accounts WHERE instance_id=?',
+            it.instanceId,
+          );
+        }
+      }
+      toKeep.forEach((it, idx) => {
+        const prev = Q.getRow(
+          this.db,
+          'SELECT account,last_login_status,last_login_error,last_logged_in_account,last_attempt_at FROM bluestacks_login_accounts WHERE instance_id=?',
+          it.instanceId,
+        );
+        const sameAccount = Q.s(prev?.account).trim() === it.account;
+        const nextStatus = sameAccount ? Q.s(prev?.last_login_status, 'idle') : 'idle';
+        const nextError = sameAccount ? Q.nonEmptyTrimmed(prev?.last_login_error) : null;
+        const lastLoggedIn = Q.s(prev?.last_logged_in_account).trim();
+        const rawAttempt = Number(prev?.last_attempt_at);
+        const lastAttempt =
+          sameAccount && Number.isFinite(rawAttempt) && rawAttempt > 0 ? rawAttempt : null;
+        Q.run(
+          this.db,
+          `INSERT INTO bluestacks_login_accounts(instance_id,account,password_enc,totp_secret_enc,last_login_status,last_login_error,last_logged_in_account,last_attempt_at,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(instance_id) DO UPDATE SET
+             account=excluded.account,
+             password_enc=excluded.password_enc,
+             totp_secret_enc=excluded.totp_secret_enc,
+             last_login_status=excluded.last_login_status,
+             last_login_error=excluded.last_login_error,
+             last_logged_in_account=excluded.last_logged_in_account,
+             last_attempt_at=excluded.last_attempt_at,
+             updated_at=excluded.updated_at`,
+          it.instanceId,
+          it.account,
+          it.password ? (encPasswords[idx] ?? it.password) : '',
+          it.totpSecret ? (encTotps[idx] ?? it.totpSecret) : '',
+          nextStatus,
+          nextError,
+          lastLoggedIn,
+          lastAttempt,
+          now,
+        );
+      });
+    });
+    return this.listLoginAccountsEditable();
+  }
+  deleteLoginAccounts(input: unknown): number {
+    const { instanceIds } = BS.DeleteBluestacksLoginAccountsInput.parse(input);
+    const ids = [...new Set(instanceIds)];
+    return Number(
+      Q.run(
+        this.db,
+        `DELETE FROM bluestacks_login_accounts WHERE instance_id IN (${ids.map(() => '?').join(',')})`,
+        ...ids,
+      ).changes ?? 0,
+    );
+  }
+  saveLoginAttemptResult(input: {
+    instanceId: string;
+    status: BS.BluestacksLoginAccountStatus;
+    error?: string | null;
+    loggedInAccount?: string | null;
+    at?: number;
+  }): void {
+    const instanceId = z.uuid().parse(input.instanceId);
+    const status = BS.BluestacksLoginAccountStatus.parse(input.status);
+    const at =
+      typeof input.at === 'number' && Number.isFinite(input.at) ? Math.round(input.at) : Date.now();
+    const error = input.error ? input.error.trim().slice(0, 240) : null;
+    const loggedInAccount = input.loggedInAccount?.trim() ?? '';
+    Q.run(
+      this.db,
+      `INSERT INTO bluestacks_login_accounts(instance_id,account,password_enc,totp_secret_enc,last_login_status,last_login_error,last_logged_in_account,last_attempt_at,updated_at)
+       VALUES(?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(instance_id) DO UPDATE SET
+         last_login_status=excluded.last_login_status,
+         last_login_error=excluded.last_login_error,
+         last_logged_in_account=CASE WHEN excluded.last_logged_in_account<>'' THEN excluded.last_logged_in_account ELSE bluestacks_login_accounts.last_logged_in_account END,
+         last_attempt_at=excluded.last_attempt_at,
+         updated_at=excluded.updated_at`,
+      instanceId,
+      loggedInAccount,
+      '',
+      '',
+      status,
+      error,
+      loggedInAccount,
+      at,
+      at,
+    );
+  }
 }

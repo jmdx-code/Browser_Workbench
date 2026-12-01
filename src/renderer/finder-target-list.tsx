@@ -11,6 +11,7 @@ import {
 } from './finder-list-model.js';
 import { IconMore, IconSearch } from './icons.js';
 import { Btn, TriCheck } from './modules/shared/module-ui.js';
+import { TargetSheetTransferBar } from './modules/sheets/target-sheet-transfer-bar.js';
 import { NameDialog } from './name-dialog.js';
 import { PopoverMenu, type MenuItem } from './popover-menu.js';
 import { buildTargetCandidates, SelectByIdsDialog } from './select-by-ids-dialog.js';
@@ -243,7 +244,9 @@ export function FinderTargetList(p: {
   const [folders, setFolders] = useState<TargetFolder[]>([]);
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
+  const [sheetTransferOpen, setSheetTransferOpen] = useState(false);
   const [closed, setClosed] = useState<Set<string>>(new Set());
+  const supportsSheetTransfer = listKind === 'shared_groups' || listKind === 'bumper_pages';
   const [modal, setModal] = useState<FinderModal>(null);
   const [error, setError] = useState('');
   const [working, setWorking] = useState(false);
@@ -503,6 +506,11 @@ export function FinderTargetList(p: {
             </Btn>
           )}
           {tools}
+          {supportsSheetTransfer && (
+            <Btn aria-expanded={sheetTransferOpen} onClick={() => setSheetTransferOpen((v) => !v)}>
+              云表
+            </Btn>
+          )}
           <Btn
             disabled={unavailable || items.length === 0}
             onClick={() => setModal({ kind: 'ids' })}
@@ -517,6 +525,16 @@ export function FinderTargetList(p: {
           />
         </div>
       </div>
+      {supportsSheetTransfer && sheetTransferOpen && (
+        <TargetSheetTransferBar
+          kind={listKind === 'shared_groups' ? 'group_library' : 'page_library'}
+          disabled={unavailable}
+          onSyncComplete={async () => {
+            await loadFolders();
+            await onChanged();
+          }}
+        />
+      )}
       {error && (
         <p
           className="m-0 border-b border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700"

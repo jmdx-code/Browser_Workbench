@@ -16,7 +16,7 @@ import {
   type PosterMaterial,
 } from '../../shared/group-poster.js';
 import { errMsg, ignoreError, sleepMs } from '../module-worker-pool.js';
-import { Workboard } from '../workboard.js';
+import { createTestWorkboard } from '../workboard.js';
 import {
   closeOfflineBrowserIfNeeded,
   isCarrierExecutionCancelled,
@@ -198,7 +198,7 @@ export async function runSchedulePoll(
   ctx: GoogleSheetsContext,
   linkId: string,
   manualTrigger = false,
-  workboard = new Workboard({ browserConcurrency: 100, bluestacksConcurrency: 50 }),
+  workboard = createTestWorkboard(),
 ): Promise<{ summary: string }> {
   let intervalMs = 120_000;
   return withSheetLinkPollRun(

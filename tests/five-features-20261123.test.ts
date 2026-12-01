@@ -105,7 +105,7 @@ test('Feature #3: Bumper Story Share schema migration, triggers, eligibility, TS
   try {
     // Settings defaults and validation
     const def = BumperSettings.parse({});
-    assert.equal(def.shareToStoryProbability, 0);
+    assert.equal(def.shareToStoryProbability, 10);
     assert.equal(BumperSettings.parse({ shareToStoryProbability: 65 }).shareToStoryProbability, 65);
     assert.equal(BumperSettings.safeParse({ shareToStoryProbability: 101 }).success, false);
     assert.equal(BumperSettings.safeParse({ shareToStoryProbability: -1 }).success, false);

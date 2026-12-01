@@ -30,13 +30,7 @@ import {
 import { extractGroupId, type DraftGroupEntry } from './group-inviter-grid.js';
 import { IconAlertTriangle, IconClock, IconPlay, IconStop } from './icons.js';
 import { PendingReviewModal } from './modules/poster-material-detail-modal.js';
-import {
-  Btn,
-  errMsg,
-  readStoredFlag,
-  RunStatusPill,
-  writeStoredFlag,
-} from './modules/shared/module-ui.js';
+import { Btn, errMsg, RunStatusPill, writeStoredFlag } from './modules/shared/module-ui.js';
 import { normalizeBumperSettings } from './modules/shared/step-settings-fields.js';
 import { CarrierScopeBar } from './modules/shared/target-scope-bar.js';
 import { TargetAddModal } from './target-add-modal.js';
@@ -48,6 +42,14 @@ const bsBumperCloseKey = (pageMode: boolean) =>
   pageMode
     ? 'wb.bluestacksPageBumper.closeWindowOnFinish'
     : 'wb.bluestacksGroupBumper.closeWindowOnFinish';
+function readStoredBsBumperClose(pageMode: boolean, s: BumperSettings | null): boolean {
+  try {
+    const raw = window.localStorage.getItem(bsBumperCloseKey(pageMode));
+    if (raw === '1' || raw === '0') return raw === '1';
+  } catch {}
+  const fromServer = (s as BumperSettingsWithClose | null)?.closeBrowserOnFinish;
+  return typeof fromServer === 'boolean' ? fromServer : false;
+}
 type BumperPageProps = {
   state: BumperState | null;
   selected: ReadonlySet<string>;
@@ -148,7 +150,7 @@ export function GroupBumperPage(p: BumperPageProps) {
     readStoredBumperClose(pageMode, effectiveStateSettings),
   );
   const [bsCloseWindowOnFinish, setBsCloseWindowOnFinish] = useState<boolean>(() =>
-    readStoredFlag(bsBumperCloseKey(pageMode)),
+    readStoredBsBumperClose(pageMode, effectiveStateSettings),
   );
   const latestSettingsRef = useRef<BumperSettings | null>(effectiveStateSettings);
   const dirtySettingsRef = useRef(false);
@@ -170,7 +172,7 @@ export function GroupBumperPage(p: BumperPageProps) {
     commentBaseRef.current = [];
     setCommentText('');
     setCloseBrowserOnFinish(readStoredBumperClose(pageMode, effectiveStateSettings));
-    setBsCloseWindowOnFinish(readStoredFlag(bsBumperCloseKey(pageMode)));
+    setBsCloseWindowOnFinish(readStoredBsBumperClose(pageMode, effectiveStateSettings));
   }, [mode, pageMode]);
   useEffect(() => {
     if (
@@ -182,10 +184,12 @@ export function GroupBumperPage(p: BumperPageProps) {
       const parsed = JSON.parse(settingsJSON) as BumperSettingsWithClose;
       latestSettingsRef.current = parsed;
       setSettings(parsed);
-      if (typeof parsed.closeBrowserOnFinish === 'boolean')
-        setCloseBrowserOnFinish(parsed.closeBrowserOnFinish);
+      if (typeof parsed.closeBrowserOnFinish === 'boolean') {
+        if (bsMode) setBsCloseWindowOnFinish(readStoredBsBumperClose(pageMode, parsed));
+        else setCloseBrowserOnFinish(parsed.closeBrowserOnFinish);
+      }
     }
-  }, [settingsJSON]);
+  }, [settingsJSON, bsMode, pageMode]);
   useEffect(
     () => () => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
@@ -265,7 +269,11 @@ export function GroupBumperPage(p: BumperPageProps) {
     latestSettingsRef.current = next;
     dirtySettingsRef.current = !commit;
     setSettings(next);
-    if (commit) void saveSettings(!bsMode ? { ...next, closeBrowserOnFinish } : next);
+    if (commit)
+      void saveSettings({
+        ...next,
+        closeBrowserOnFinish: bsMode ? bsCloseWindowOnFinish : closeBrowserOnFinish,
+      });
   };
   function updateSetting(key: NumberSettingKey, clamped: number, commit: boolean) {
     if (!settings) return;
@@ -304,6 +312,14 @@ export function GroupBumperPage(p: BumperPageProps) {
   const handleToggleBsCloseOnFinish = (nextClose: boolean) => {
     setBsCloseWindowOnFinish(nextClose);
     writeStoredFlag(bsBumperCloseKey(pageMode), nextClose);
+    const base = latestSettingsRef.current ?? settings;
+    if (base) {
+      const next = normalizeBumperSettings(base, effectiveStateSettings ?? base);
+      latestSettingsRef.current = next;
+      dirtySettingsRef.current = false;
+      setSettings(next);
+      void saveSettings({ ...next, closeBrowserOnFinish: nextClose });
+    }
   };
   const flushSettingsIfDirty = async () => {
     if (saveTimerRef.current) {
@@ -320,7 +336,10 @@ export function GroupBumperPage(p: BumperPageProps) {
       dirtySettingsRef.current = false;
       latestSettingsRef.current = normalized;
       setSettings(normalized);
-      await saveSettings(!bsMode ? { ...normalized, closeBrowserOnFinish } : normalized);
+      await saveSettings({
+        ...normalized,
+        closeBrowserOnFinish: bsMode ? bsCloseWindowOnFinish : closeBrowserOnFinish,
+      });
     }
   };
   const startRun = () =>
@@ -398,7 +417,7 @@ export function GroupBumperPage(p: BumperPageProps) {
   const commentFallback = settings
     ? [
         ...(settings.likeProbability > 0 ? ['点赞'] : []),
-        ...(!bsMode && (settings.shareToStoryProbability ?? 0) > 0 ? ['分享快拍'] : []),
+        ...((settings.shareToStoryProbability ?? 0) > 0 ? ['分享快拍'] : []),
       ].join('/')
     : '';
   function renderTargets(kind: 'groups' | 'pages', items: BumperTarget[]) {
@@ -718,7 +737,10 @@ export function GroupBumperPage(p: BumperPageProps) {
                 );
                 latestSettingsRef.current = synced;
                 setSettings(synced);
-                await saveSettings(synced);
+                await saveSettings({
+                  ...synced,
+                  closeBrowserOnFinish: bsCloseWindowOnFinish,
+                });
               }
               setModal(null);
             })

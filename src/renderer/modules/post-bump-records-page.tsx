@@ -280,7 +280,11 @@ export function PostBumpRecordsPage(p: {
               <ConfigurableDataTable
                 testId={isInv ? 'inviter-records-table' : 'post-bump-records-table'}
                 storageKey={
-                  isInv ? 'records-invites' : tab === 'posts' ? 'records-posts' : 'records-bumps'
+                  isInv
+                    ? 'records-invites'
+                    : tab === 'posts'
+                      ? 'records-posts-v2'
+                      : 'records-bumps-v2'
                 }
                 columns={
                   (isInv ? inviteCols : tab === 'posts' ? postCols : bumpCols) as typeof inviteCols

@@ -2703,7 +2703,7 @@ it('v0.1.262: LiveRunsDrawer shows queued items + BS show, PostBumpRecordsPage s
   await act(async () =>
     root.render(<PostBumpRecordsPage initialTab="posts" onNotify={() => {}} />),
   );
-  expect(host.textContent).toContain('Alpha Account');
+  expect(host.textContent).toContain('Alpha Page');
   expect(host.textContent).toContain('Alpha Group');
   expect(
     host.querySelector('a[href="https://www.facebook.com/groups/grp-881/posts/post-661/"]'),

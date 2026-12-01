@@ -1355,13 +1355,16 @@ test('W2.8: SQLite v64 migration cleans 单项测试/排班快捷 & zombie ACTIV
     }
 
     const verifyDb = new DatabaseSync(file, { readOnly: true });
-    assert.equal(
-      verifyDb.prepare('PRAGMA user_version').get()?.user_version,
-      workspaceSchemaVersion,
-    );
-    assert.equal(workspaceSchemaVersion, 64);
-    assert.deepEqual(verifyDb.prepare('PRAGMA foreign_key_check').all(), []);
-    verifyDb.close();
+    try {
+      assert.equal(
+        verifyDb.prepare('PRAGMA user_version').get()?.user_version,
+        workspaceSchemaVersion,
+      );
+      assert.equal(workspaceSchemaVersion, 65);
+      assert.deepEqual(verifyDb.prepare('PRAGMA foreign_key_check').all(), []);
+    } finally {
+      verifyDb.close();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

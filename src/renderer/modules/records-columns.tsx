@@ -200,6 +200,46 @@ const grpCols = <T extends { groupAvatarUrl: string; groupName: string; groupId:
   tc<T>('groupName', '小组名', nw, (r) => r.groupName),
   mc<T>('groupId', '小组 ID', iw, (r) => r.groupId),
 ];
+function leadingPostBumpColumns(
+  onNotify: (msg: string) => void,
+  fallbackToAccount: boolean,
+): TableColumnDef<PostBumpRecord>[] {
+  const t = tc<PostBumpRecord>,
+    m = mc<PostBumpRecord>,
+    a = ac<PostBumpRecord>;
+  return [
+    mk<PostBumpRecord>(
+      'postDate',
+      '发帖日期',
+      92,
+      (r) => <span className="tabular-nums">{formatDateYmd(r.createdAt)}</span>,
+      (r) => formatDateYmd(r.createdAt),
+    ),
+    m('groupId', '小组id', 120, (r) => r.groupId),
+    t('groupName', '小组名字', 134, (r) => r.groupName),
+    m('pageId', '专页id', 120, (r) => (fallbackToAccount ? r.pageId || r.accountId : r.pageId)),
+    t('pageName', '专页名字', 120, (r) =>
+      fallbackToAccount ? r.pageName || r.accountName : r.pageName,
+    ),
+    urlCol(onNotify),
+    a('groupAvatar', '小组头像', 74, (r) => [r.groupAvatarUrl, r.groupName || r.groupId]),
+    a('pageAvatar', '专页头像', 74, (r) =>
+      fallbackToAccount
+        ? [
+            r.pageAvatarUrl || r.accountAvatarUrl,
+            r.pageName || r.accountName || r.pageId || r.accountId,
+          ]
+        : [r.pageAvatarUrl, r.pageName || r.pageId],
+    ),
+    mk<PostBumpRecord>(
+      'time',
+      '时间',
+      72,
+      (r) => <span className="tabular-nums">{formatTimeHms(r.createdAt)}</span>,
+      (r) => formatTimeHms(r.createdAt),
+    ),
+  ];
+}
 export function buildPostColumns(
   onNotify: (msg: string) => void,
 ): TableColumnDef<PostBumpRecord>[] {
@@ -207,17 +247,18 @@ export function buildPostColumns(
     m = mc<PostBumpRecord>,
     a = ac<PostBumpRecord>;
   return [
-    ...dt<PostBumpRecord>(84, 68, (r) => r.createdAt),
+    ...leadingPostBumpColumns(onNotify, true),
     cc(56),
     wc(108, { defaultVisible: false }),
-    a('accountAvatar', '账号/专页头像', 88, (r) => [
-      r.accountAvatarUrl || r.pageAvatarUrl,
-      r.accountName || r.pageName || r.accountId,
-    ]),
-    t('accountName', '账号/专页名', 116, (r) => r.accountName || r.pageName),
-    m('accountId', '账号/专页 ID', 120, (r) => r.accountId || r.pageId),
-    ...grpCols(),
-    urlCol(onNotify),
+    a(
+      'accountAvatar',
+      '账号头像',
+      74,
+      (r) => [r.accountAvatarUrl, r.accountName || r.accountId],
+      0,
+    ),
+    t('accountName', '账号名', 116, (r) => r.accountName, 0),
+    m('accountId', '账号 ID', 120, (r) => r.accountId, 0),
     m('postId', '贴文 ID', 120, (r) => r.postId, 0),
     stCol(76),
     t('captionPreview', '文案摘要', 190, (r) => r.captionPreview, 0),
@@ -240,7 +281,7 @@ export function buildBumpColumns(
         { align: 'center', ...(hid === 0 ? { defaultVisible: false } : {}) },
       );
   return [
-    ...dt<PostBumpRecord>(84, 68, (r) => r.createdAt),
+    ...leadingPostBumpColumns(onNotify, false),
     cc(56),
     mk(
       'bumpType',
@@ -259,15 +300,10 @@ export function buildBumpColumns(
     ),
     t('accountName', '顶贴账号名', 116, (r) => r.accountName),
     m('accountId', '顶贴账号 ID', 120, (r) => r.accountId),
-    a('pageAvatar', '专页头像', 68, (r) => [r.pageAvatarUrl, r.pageName || r.pageId]),
-    t('pageName', '专页名', 116, (r) => r.pageName),
-    m('pageId', '专页 ID', 120, (r) => r.pageId),
-    ...grpCols(),
-    urlCol(onNotify),
     m('postId', '贴文 ID', 130, (r) => r.postId, 0),
     b('liked', '点赞', 56, (r) => r.liked, '已赞'),
     t('commentText', '评论内容', 170, (r) => r.commentText ?? ''),
-    b('storyShared', '快拍转发', 72, (r) => r.storyShared, '已转', 0),
+    b('storyShared', '快拍转发', 72, (r) => r.storyShared, '已转'),
     stCol(72),
     t('errorReason', '失败原因', 180, (r) => r.errorReason, 0),
   ];

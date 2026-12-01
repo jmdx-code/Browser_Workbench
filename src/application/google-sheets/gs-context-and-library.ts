@@ -7,6 +7,7 @@ import {
   includesUngroupedBucket,
   isScientificNotationCell,
   isTemplateHintRow,
+  LibraryExportMode,
   LibraryImportMode,
   maskGyazoToken,
   resolveEffectiveGyazoTokens,
@@ -175,13 +176,22 @@ export async function tryClaimProfile(
 ): Promise<boolean> {
   if (ctx.activeProfiles.has(profileId) || ctx.claimingProfiles.has(profileId)) return false;
   ctx.claimingProfiles.add(profileId);
+  let reserved = false;
   try {
-    if (await ctx.deps.featureExecution?.isProfileBusy(profileId, 'google-sheets')) return false;
+    if (ctx.deps.featureExecution) {
+      const { reservedIds } = await ctx.deps.featureExecution.tryReserve('google-sheets', [
+        profileId,
+      ]);
+      if (!reservedIds.includes(profileId)) return false;
+      reserved = true;
+    }
     if (ctx.activeProfiles.has(profileId)) return false;
     ctx.activeProfiles.set(profileId, { ...meta });
     ctx.cancelledProfiles.delete(profileId);
+    reserved = false;
     return true;
   } finally {
+    if (reserved) ctx.deps.featureExecution?.releaseReservation('google-sheets', [profileId]);
     ctx.claimingProfiles.delete(profileId);
   }
 }
@@ -195,7 +205,10 @@ export function updateActiveProfileStatus(
   if (current?.linkId === linkId) current.status = status;
 }
 export function releaseProfile(ctx: GoogleSheetsContext, profileId: string, linkId: string): void {
-  if (ctx.activeProfiles.get(profileId)?.linkId === linkId) ctx.activeProfiles.delete(profileId);
+  if (ctx.activeProfiles.get(profileId)?.linkId === linkId) {
+    ctx.activeProfiles.delete(profileId);
+    ctx.deps.featureExecution?.releaseReservation('google-sheets', [profileId]);
+  }
   ctx.cancelledProfiles.delete(profileId);
 }
 export function runSerializedRecordWrite(
@@ -548,7 +561,9 @@ export async function importLibraryFromSheet(
 export async function syncLibraryToSheet(
   ctx: GoogleSheetsContext,
   linkId: string,
+  rawMode?: unknown,
 ): Promise<LibrarySyncSummary> {
+  const mode = LibraryExportMode.optional().default('overwrite').parse(rawMode);
   const { link, isGroup, targetKind, folderListKind, grid, cols } = await resolveLibrarySyncBase(
     ctx,
     linkId,
@@ -560,14 +575,22 @@ export async function syncLibraryToSheet(
   ]);
   const folderNameById = new Map(folders.map((f) => [f.id, f.name]));
   const localTargets = isGroup ? bumperState.groups : bumperState.pages;
+  const existingSheetIds = new Set<string>();
   const existingAvatarByKey = new Map<string, string>();
   for (const row of grid.rows) {
     if (row.isHintRow) continue;
-    const key = extractFacebookTargetId(row.displayValues[cols.id] ?? '', targetKind).toLowerCase();
+    const dispId = (row.displayValues[cols.id] ?? '').trim();
+    const formulaId = (row.values[cols.id] ?? '').trim();
+    const rawId = isScientificNotationCell(dispId)
+      ? isScientificNotationCell(formulaId)
+        ? ''
+        : formulaId
+      : dispId || formulaId;
+    const key = extractFacebookTargetId(rawId, targetKind).toLowerCase();
+    if (!key) continue;
+    existingSheetIds.add(key);
     const url =
-      key && cols.avatar >= 0
-        ? extractImageUrlFromCell((row.values[cols.avatar] ?? '').trim())
-        : null;
+      cols.avatar >= 0 ? extractImageUrlFromCell((row.values[cols.avatar] ?? '').trim()) : null;
     if (url && /^https:\/\/(?:i\.gyazo\.com|lh3\.googleusercontent\.com)\//i.test(url))
       existingAvatarByKey.set(key, toSheetsImageFormula(url));
   }
@@ -580,9 +603,12 @@ export async function syncLibraryToSheet(
   }>(localTargets.length);
   await runConcurrentQueue(localTargets, 4, async (item, idx) => {
     const category = item.folderId ? (folderNameById.get(item.folderId) ?? '') : '';
-    const existingAvatarFormula = existingAvatarByKey.get(item.id.toLowerCase());
+    const normId = extractFacebookTargetId(item.id, targetKind).toLowerCase();
+    const existingAvatarFormula = existingAvatarByKey.get(normId);
+    const skipAvatarUpload = mode === 'append' && existingSheetIds.has(normId);
     let avatarCellValue = existingAvatarFormula ?? '';
     if (
+      !skipAvatarUpload &&
       !existingAvatarFormula &&
       cols.avatar >= 0 &&
       item.avatarUrl &&
@@ -608,6 +634,7 @@ export async function syncLibraryToSheet(
     localItems,
     columns: cols,
     kind: targetKind,
+    exportMode: mode,
   });
   try {
     if (diff.cellUpdates.length)
@@ -627,17 +654,24 @@ export async function syncLibraryToSheet(
   } finally {
     invalidateGridCache(ctx, link.id);
   }
-  const summary = `同步至表格完成：更新 ${diff.stats.updated}，新增 ${diff.stats.added}，删除多余 ${diff.stats.deleted}${avatarsUploaded > 0 ? `，新上传头像 ${avatarsUploaded}` : ''}`;
+  const summary =
+    mode === 'append'
+      ? `追加导出完成：新增 ${diff.stats.added}，保留已有 ${diff.stats.unchanged}${avatarsUploaded > 0 ? `，新上传头像 ${avatarsUploaded}` : ''}`
+      : `覆盖导出完成：更新 ${diff.stats.updated}，新增 ${diff.stats.added}，删除多余 ${diff.stats.deleted}${avatarsUploaded > 0 ? `，新上传头像 ${avatarsUploaded}` : ''}`;
+  const totalRowCount =
+    mode === 'append'
+      ? grid.rows.filter((r) => !r.isHintRow).length + diff.stats.added
+      : localItems.length;
   await ctx.repo.updateLinkRuntime(link.id, {
     lastSyncedAt: ctx.nowFn(),
     lastSyncSummary: summary,
     lastError: null,
-    totalRowCount: localItems.length,
+    totalRowCount,
   });
   await safeAppendSheetLog(ctx, link.id, 'info', 'library_sync_to_sheet', summary);
   return {
     direction: 'local_to_sheet',
-    mode: 'diff',
+    mode,
     added: diff.stats.added,
     updated: diff.stats.updated,
     deleted: diff.stats.deleted,

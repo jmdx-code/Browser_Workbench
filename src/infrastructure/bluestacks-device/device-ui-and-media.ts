@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { isFacebookShareUrl } from '../../shared/bluestacks.js';
+import { devDiag } from '../../shared/dev-diagnostics.js';
 import {
   classifyAbnormalScreenText,
   detectHomeTabBar,
@@ -9,6 +10,7 @@ import {
   extractPostCards,
   flattenLiteNodes,
   isBottomSheetOpen,
+  isHomeFeedScreenText,
   isLiteTextInputClass,
   makeCanonicalRect,
   parseDumpsysTop,
@@ -146,7 +148,11 @@ export async function dumpXml(
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       await adb(ctx, serial, ['shell', 'rm', '-f', remote], 3000, signal).catch(() => null);
-      await adb(ctx, serial, ['shell', 'uiautomator', 'dump', remote], 7000, signal);
+      const dumpArgs =
+        attempt === 0
+          ? ['shell', 'uiautomator', 'dump', remote]
+          : ['shell', 'uiautomator', 'dump', '--compressed', remote];
+      await adb(ctx, serial, dumpArgs, 7000, signal);
       const xmlBuf = await adb(ctx, serial, ['exec-out', 'cat', remote], 5000, signal);
       await adb(ctx, serial, ['shell', 'rm', '-f', remote], 3000).catch(() => null);
       const root = parseLiteXml(xmlBuf.toString('utf8'), screenW, screenH);
@@ -369,6 +375,29 @@ export async function typeAsciiAt900(
   }
   await abortableWait(240, signal);
 }
+export async function clearFocusedInput(
+  ctx: DeviceRuntimeContext,
+  serial: string,
+  x900: number,
+  y900: number,
+  screenW = 900,
+  screenH = 1600,
+  signal?: AbortSignal,
+): Promise<void> {
+  await tap900(ctx, serial, x900, y900, screenW, screenH, signal);
+  await abortableWait(260, signal);
+  await adb(
+    ctx,
+    serial,
+    [
+      'shell',
+      'input keyevent 123; i=0; while [ $i -lt 28 ]; do input keyevent 67; i=$((i+1)); done',
+    ],
+    10_000,
+    signal,
+  ).catch(() => null);
+  await abortableWait(180, signal);
+}
 export async function pasteIntoFocused(
   ctx: DeviceRuntimeContext,
   serial: string,
@@ -480,8 +509,8 @@ export async function cleanupPushedMedia(
     await triggerMediaScan(ctx, serial, remotePath, 4000);
   }
 }
-const MORE_SHEET_ROW_RE = /复制链接|複製連結|copylink|保存帖子|savepost/i;
-const COPY_LINK_ROW_RE = /复制链接|複製連結|copylink/i;
+const MORE_SHEET_ROW_RE = /复制链接|複製連結|复制连结|複製鏈接|copylink|保存帖子|savepost/i;
+const COPY_LINK_ROW_RE = /复制链接|複製連結|复制连结|複製鏈接|c[o0]py\s*l[i1l]nk/i;
 function extractMoreSheetRows(xml: LiteXmlNode | null): LiteXmlNode[] {
   return flattenLiteNodes(xml)
     .filter(
@@ -559,8 +588,17 @@ export async function copyLinkFromMoreMenu(
         sheetMayBeOpen = false;
         return null;
       }
+      if (!copyMatchNode) {
+        devDiag.emit('WARN', 'TASK_RUNNER', 'BLUESTACKS_MORE_SHEET_COPY_LINK_NOT_FOUND', {
+          data: { serial, sheetVisualOpen, hasSheetRow },
+        });
+        await keyevent(ctx, serial, 4, signal).catch(() => null);
+        await abortableWait(600, signal).catch(() => null);
+        sheetMayBeOpen = false;
+        return null;
+      }
       await focusBySerial(serial);
-      await tap900(ctx, serial, 450, copyMatchNode?.bounds.cy ?? 1370, screenW, screenH, signal);
+      await tap900(ctx, serial, 450, copyMatchNode.bounds.cy, screenW, screenH, signal);
       await abortableWait(900, signal);
       const afterPng = await screencap(ctx, serial, signal).catch(() => null);
       if (await isSheetStillOpen(afterPng, !sheetVisualOpen)) {
@@ -625,9 +663,10 @@ export async function detectAbnormalScreen(
   signal?: AbortSignal,
 ): Promise<'logged-out' | 'verification' | 'restricted' | null> {
   if (isLoginOrLoggedOutXml(xml)) return 'logged-out';
+  if (detectHomeTabBar(xml)) return null;
   const shot = png ?? (await screencap(ctx, serial, signal).catch(() => null));
   if (!shot) return null;
-  return classifyAbnormalScreenText(
-    await ctx.ocr.recognizeBounds(shot, makeCanonicalRect(0, 0, 900, 1600)),
-  );
+  const ocrText = await ctx.ocr.recognizeBounds(shot, makeCanonicalRect(0, 0, 900, 1600));
+  if (isHomeFeedScreenText(ocrText)) return null;
+  return classifyAbnormalScreenText(ocrText);
 }

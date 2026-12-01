@@ -22,7 +22,7 @@ import {
   type SheetGridSnapshot,
 } from '../../shared/google-sheets.js';
 import { ProductError } from '../../domain/workspace.js';
-import type { BumperTarget } from '../../shared/group-bumper.js';
+import { isLocalAvatar, type BumperTarget } from '../../shared/group-bumper.js';
 import { shuffleArray } from '../module-worker-pool.js';
 import type { Workboard } from '../workboard.js';
 import type { WorkspaceService } from '../workspace-service.js';
@@ -651,6 +651,18 @@ export async function buildScheduleTargets(
   targets.push(...shuffleArray(pool).slice(0, remainingCount));
   return targets;
 }
+async function uploadTargetAvatarFormula(
+  ctx: GoogleSheetsContext,
+  avatarUrl: string | null | undefined,
+  filenameHint: string,
+): Promise<string | null> {
+  const source = avatarUrl?.trim() ?? '';
+  if (!source || (!isLocalAvatar(source) && !/^https?:\/\//i.test(source))) return null;
+  const uploaded = await ctx.deps.imageHost
+    .uploadDataUrlOrUrl({ source, filenameHint })
+    .catch(() => null);
+  return uploaded?.remoteUrl ? toSheetsImageFormula(uploaded.remoteUrl) : null;
+}
 export async function appendPostToRecordsSheet(
   ctx: GoogleSheetsContext,
   recordLinkId: string,
@@ -678,6 +690,25 @@ export async function appendPostToRecordsSheet(
     headersCache.set(recLink.id, headers);
   }
   const cols = resolveRecordColumns(headers);
+  let groupAvatarFormula: string | null = null;
+  let pageAvatarFormula: string | null = null;
+  if (cols.groupAvatar >= 0 || cols.pageAvatar >= 0) {
+    const bumperState = await ctx.deps.groupBumper.state().catch(() => null);
+    const gid = entry.groupId.trim();
+    const pid = entry.pageId.trim();
+    const groupAvatarUrl =
+      cols.groupAvatar >= 0 && gid && gid !== '-' && gid !== PAGE_TIMELINE_SYNTHETIC_GROUP_ID
+        ? bumperState?.groups.find((g) => g.id.toLowerCase() === gid.toLowerCase())?.avatarUrl
+        : null;
+    const pageAvatarUrl =
+      cols.pageAvatar >= 0 && pid && pid !== '-'
+        ? bumperState?.pages.find((p) => p.id.toLowerCase() === pid.toLowerCase())?.avatarUrl
+        : null;
+    [groupAvatarFormula, pageAvatarFormula] = await Promise.all([
+      uploadTargetAvatarFormula(ctx, groupAvatarUrl, `group-${gid}`),
+      uploadTargetAvatarFormula(ctx, pageAvatarUrl, `page-${pid}`),
+    ]);
+  }
   const maxCol = Math.max(
     cols.postedAt,
     cols.groupId,
@@ -687,6 +718,8 @@ export async function appendPostToRecordsSheet(
     cols.postUrl,
     cols.postCode,
     cols.thumbnail,
+    cols.groupAvatar,
+    cols.pageAvatar,
     0,
   );
   const row: Array<string | null> = new Array<string | null>(maxCol + 1).fill(null);
@@ -700,6 +733,8 @@ export async function appendPostToRecordsSheet(
     [cols.postUrl, entry.postUrl],
     [cols.postCode, entry.postCode],
     [cols.thumbnail, entry.thumbnailUrl ? toSheetsImageFormula(entry.thumbnailUrl) : null],
+    [cols.groupAvatar, groupAvatarFormula],
+    [cols.pageAvatar, pageAvatarFormula],
   ] as const) {
     if (col >= 0 && val !== null) row[col] = val;
   }
