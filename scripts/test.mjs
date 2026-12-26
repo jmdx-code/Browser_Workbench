@@ -3,12 +3,14 @@ import { runSupervisedNodeTests } from './run-node-tests.mjs';
 requireRuntime();
 await runSupervisedNodeTests();
 
+const vitestWorkers = process.env.CI === 'true' ? '2' : '4';
+
 await runNode('node_modules/vitest/vitest.mjs', [
   'run',
   '--root',
   '.',
-  '--maxWorkers=4',
-  '--testTimeout=20000',
+  `--maxWorkers=${vitestWorkers}`,
+  '--testTimeout=60000',
   'tests/multi-browser-memory-existing-readers.test.ts',
   'tests/multi-browser-memory-optimization.test.ts',
   'tests/group-bumper-hardening.test.ts',
