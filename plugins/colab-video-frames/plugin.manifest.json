@@ -1,0 +1,20 @@
+{
+  "id": "colab-video-frames",
+  "name": "Colab 视频抽帧",
+  "version": "1.0.0",
+  "sdkVersion": "1",
+  "description": "按日期与点赞筛选表格中的视频贴文，在 Colab 临时抽取代表性镜头拼图并严格上传 Gyazo，以紧凑 JSON 回填指定单元格",
+  "icon": "wrench",
+  "entry": "server.mjs",
+  "uiEntry": "ui/index.html",
+  "permissions": [
+    "workboard:pool",
+    "google-sheets:read",
+    "google-sheets:write",
+    "image-host:upload",
+    "capabilities:invoke",
+    "profiles:read",
+    "storage:sqlite"
+  ],
+  "capabilities": []
+}

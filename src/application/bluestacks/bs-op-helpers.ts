@@ -1,4 +1,5 @@
 import { ProductError, failError } from '../../domain/workspace.js';
+import { formatReadableErrorReason } from '../../shared/automation-errors.js';
 import {
   DEFAULT_BLUESTACKS_RISK_LIMIT_SETTINGS,
   bluestacksDisplayTitle,
@@ -86,6 +87,15 @@ export function setBsStat<T extends BumperProfileStat>(
     ...patch,
   } as T);
 }
+export const hasProtectedAbnormalStatus = (
+  inst: Pick<BluestacksInstance, 'accountState' | 'lastStatus'> | null | undefined,
+): boolean =>
+  inst?.accountState === 'verification' ||
+  inst?.accountState === 'restricted' ||
+  inst?.accountState === 'logged-out' ||
+  inst?.accountState === 'missing-app' ||
+  Boolean(inst?.lastStatus && /异常|受限|验证|Checkpoint|停用|封禁|熔断/i.test(inst.lastStatus));
+const IGNORED_FAILURE_REASON_RE = /RISK_LIMIT_REACHED|已达.*上限|TASK_STOPPED|已手动停止/i;
 export const saveLastStatusSafe = (ctx: BluestacksServiceContext, id: string, status: string) =>
   ignoreError(ctx.repo.saveLastStatus(id, status.slice(0, 120)));
 export const makeStatusReporter =
@@ -98,7 +108,17 @@ export const recordBsFailure = (
   ctx: BluestacksServiceContext,
   input: Parameters<PostBumpRecordsPort['insert']>[0],
 ) => {
-  if (ctx.postBumpRecords) void ignoreError(ctx.postBumpRecords.insert(input));
+  if (!ctx.postBumpRecords) return;
+  const rawReason = input.errorReason ?? '';
+  if (input.status === 'failed' && IGNORED_FAILURE_REASON_RE.test(rawReason)) return;
+  const formattedReason =
+    input.status === 'failed' ? formatReadableErrorReason(rawReason, 120) : rawReason.slice(0, 120);
+  void ignoreError(
+    ctx.postBumpRecords.insert({
+      ...input,
+      errorReason: formattedReason,
+    }),
+  );
 };
 export function classifyBsWorkerError(ctrl: AbortController, err: unknown, fallback = '运行异常') {
   const riskReason = extractRiskAbortReason(ctrl.signal, err);
@@ -443,22 +463,25 @@ const TRANSIENT_LABELS =
           string,
         ],
     );
+const SPECIFIC_ABNORMAL_STATUS_RE = /异常|受限|验证|Checkpoint|停用|封禁|熔断|未登录|未安装/i;
 export function buildDefaultInstanceStatus(
   ctx: BluestacksServiceContext,
   inst: BluestacksInstance,
 ): string {
   for (const [key, label] of TRANSIENT_LABELS) if (ctx[key].has(inst.id)) return label;
+  const preservedAbnormal =
+    inst.lastStatus && SPECIFIC_ABNORMAL_STATUS_RE.test(inst.lastStatus) ? inst.lastStatus : '';
+  if (inst.fbLiteInstalled === false || inst.accountState === 'missing-app')
+    return preservedAbnormal || '未安装 FB Lite';
+  if (inst.accountState === 'logged-out') return preservedAbnormal || '未登录 FB Lite';
+  if (inst.accountState === 'verification') return preservedAbnormal || '需安全验证 (Checkpoint)';
+  if (inst.accountState === 'restricted') return preservedAbnormal || '账号受限/停用';
   if (!inst.online)
     return inst.lastStatus === '窗口已启动' || inst.lastStatus?.startsWith('账号已识别')
       ? '未启动'
       : inst.lastStatus || '未启动';
   if (!isBluestacksPortraitResolution(inst.fbWidth, inst.fbHeight))
     return `横屏 ${inst.fbWidth}×${inst.fbHeight}（需改竖屏）`;
-  if (inst.fbLiteInstalled === false || inst.accountState === 'missing-app')
-    return '未安装 FB Lite';
-  if (inst.accountState === 'logged-out') return '未登录 FB Lite';
-  if (inst.accountState === 'verification') return '需安全验证 (Checkpoint)';
-  if (inst.accountState === 'restricted') return '账号受限/停用';
   return inst.lastStatus === '已关闭' || inst.lastStatus?.startsWith('启动失败')
     ? '在线就绪'
     : inst.lastStatus || '在线就绪';
@@ -524,9 +547,13 @@ const BS_CARRIER_EXCLUDES = [
 export async function isExternallyBusy(
   ctx: BluestacksServiceContext,
   instanceId: string,
+  extraExcludes: readonly string[] = [],
 ): Promise<boolean> {
   if (!ctx.registry) return false;
-  return ctx.registry.isProfileBusy(instanceId, BS_CARRIER_EXCLUDES);
+  const excludes = extraExcludes.length
+    ? [...BS_CARRIER_EXCLUDES, ...extraExcludes]
+    : BS_CARRIER_EXCLUDES;
+  return ctx.registry.isProfileBusy(instanceId, excludes);
 }
 export async function reserveBluestacksInstances(
   ctx: BluestacksServiceContext,
@@ -722,6 +749,7 @@ export async function closePatrolInstance(
 ): Promise<void> {
   const prev = item.stepText;
   item.stepText = `${prev}（正在关窗释放内存…）`;
+  const inst = await Promise.resolve(ctx.repo.getInstance(instanceId)).catch(() => null);
   await withTrackedDeviceOp(ctx, ctx.closingIds, instanceId, async () => {
     try {
       await ctx.devices.closeInstance(instanceId);
@@ -730,6 +758,9 @@ export async function closePatrolInstance(
       await ctx.devices.closeInstance(instanceId).catch(() => {});
     }
   });
+  if (hasProtectedAbnormalStatus(inst) && inst?.lastStatus) {
+    await saveLastStatusSafe(ctx, instanceId, inst.lastStatus);
+  }
   item.stepText = prev;
 }
 export interface PatrolPrepTracker {

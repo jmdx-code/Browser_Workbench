@@ -1,5 +1,6 @@
 import { MAX_ACCOUNT_AVATAR_BYTES } from '../shared/account-state-policy.js';
 import { isLocalAvatar, MAX_LOCAL_AVATAR_BYTES } from '../shared/group-bumper.js';
+import { parseSafeRemoteHttpUrl } from '../shared/url-safety.js';
 import { buildFacebookTargetUrl, targetDomHelpers } from './group-bumper/target-meta-helpers.js';
 export const MAX_AVATAR_DOWNLOAD_BYTES = 4 * 1024 * 1024; // 4MB
 const HTML_ENTITIES: Record<string, string> = {
@@ -256,9 +257,9 @@ function normalizeFetchableAvatarUrl(avatarUrl: string | null | undefined): {
   const trimmed = avatarUrl.trim();
   if (!trimmed) return {};
   if (isLocalAvatar(trimmed)) return { local: trimmed };
-  if (!/^https?:\/\//i.test(trimmed) || targetDomHelpers.isFacebookResourceNoiseUrl(trimmed))
-    return {};
-  return { remote: trimmed };
+  const safeUrl = parseSafeRemoteHttpUrl(trimmed);
+  if (!safeUrl || targetDomHelpers.isFacebookResourceNoiseUrl(trimmed)) return {};
+  return { remote: safeUrl.href };
 }
 async function fetchLocalizedAvatarWithBudget(
   avatarUrl: string | null | undefined,
@@ -286,6 +287,10 @@ async function fetchLocalizedAvatarWithBudget(
           Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
         },
       });
+      if (response.url && !parseSafeRemoteHttpUrl(response.url)) {
+        await response.body?.cancel().catch(() => {});
+        return null;
+      }
       const bytes = await readBoundedImageStream(response, effectiveSignal);
       if (bytes) {
         const localized = await opts.encode(bytes);

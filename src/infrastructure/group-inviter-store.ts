@@ -22,6 +22,8 @@ import {
 } from '../shared/group-inviter.js';
 import { loadKnownAvatarSets, recordAvatarURL } from './record-avatar-store.js';
 import { normalizeRecordAccountId } from '../shared/activity-stats.js';
+import { bluestacksDisplayTitle } from '../shared/bluestacks.js';
+import { profileDisplayName } from '../shared/contracts.js';
 type InviteEntryInput = {
   profileId: string;
   accountId: string;
@@ -280,11 +282,20 @@ export class SqliteGroupInviterRepository {
         const id = Q.s(r.id);
         if (!id) continue;
         bsIds.add(id);
-        winNames.set(id, Q.s(r.alias).trim() || Q.s(r.display_name).trim() || Q.s(r.instance_key));
+        winNames.set(
+          id,
+          bluestacksDisplayTitle({
+            alias: Q.s(r.alias),
+            displayName: Q.s(r.display_name),
+            instanceKey: Q.s(r.instance_key) || id,
+          }),
+        );
         const an = Q.s(r.account_name).trim();
         if (an) accNames.set(id, an);
       }
     }
+    const browserNames = new Map<string, string>(),
+      aliases = new Map<string, string>();
     if (Q.sqliteTableExists(this.db, 'profile_launch_bindings'))
       for (const r of Q.allRows(
         this.db,
@@ -292,14 +303,20 @@ export class SqliteGroupInviterRepository {
       )) {
         const id = Q.s(r.profile_id),
           bn = Q.s(r.browser_name).trim() || Q.s(r.window_name).trim();
-        if (id && bn && !bsIds.has(id)) winNames.set(id, bn);
+        if (id && bn && !bsIds.has(id)) browserNames.set(id, bn);
       }
     if (Q.sqliteTableExists(this.db, 'profile_metadata'))
       for (const r of Q.allRows(this.db, 'SELECT profile_id, alias FROM profile_metadata')) {
         const id = Q.s(r.profile_id),
           a = Q.s(r.alias).trim();
-        if (id && a && !bsIds.has(id)) winNames.set(id, a);
+        if (id && a && !bsIds.has(id)) aliases.set(id, a);
       }
+    for (const id of new Set([...browserNames.keys(), ...aliases.keys()])) {
+      winNames.set(
+        id,
+        profileDisplayName({ id, alias: aliases.get(id), browserName: browserNames.get(id) }),
+      );
+    }
     if (Q.sqliteTableExists(this.db, 'profile_account_cache'))
       for (const r of Q.allRows(
         this.db,
@@ -343,7 +360,11 @@ export class SqliteGroupInviterRepository {
           aid = normAcc.accountId,
           gid = Q.s(r.group_id),
           carrier = bsIds.has(pid) ? ('bluestacks' as const) : ('browser' as const),
-          windowName = winNames.get(pid) ?? pid,
+          windowName =
+            winNames.get(pid) ||
+            (carrier === 'bluestacks'
+              ? `蓝蝶 · ${pid.slice(0, 8)}`
+              : profileDisplayName({ id: pid })),
           accountName = accNames.get(`acc:${aid}`) ?? accNames.get(pid) ?? normAcc.extractedName,
           groupName = groupNames.get(gid) ?? '';
         return InviterRecordSchema.parse({

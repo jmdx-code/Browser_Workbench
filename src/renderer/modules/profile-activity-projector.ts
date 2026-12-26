@@ -5,6 +5,7 @@ import type { GoogleSheetsActiveProfile } from '../../shared/google-sheets.js';
 import type { BumperProfileStat } from '../../shared/group-bumper.js';
 import type { GroupInviterProfileStat } from '../../shared/group-inviter.js';
 import type { PosterProfileStat } from '../../shared/group-poster.js';
+import type { PluginsOverview } from '../../shared/plugin-sdk.js';
 import { profileTaskResultLabel } from '../../shared/profile-task-result.js';
 import type { TaskRuntimeOverview } from '../../shared/task-contracts.js';
 import { taskReasonDescription } from '../../shared/task-issues.js';
@@ -395,7 +396,9 @@ export function projectSelectionControls(
 }
 type CountsArg<T> = Record<string, T>;
 export interface WorkbenchProjectionParams {
-  viewKind: FeatureModuleId | 'home' | 'edit';
+  viewKind: FeatureModuleId | 'home' | 'edit' | 'plugin';
+  activePluginId?: string;
+  pluginsOverview?: PluginsOverview | null;
   profiles: readonly Profile[] | undefined;
   selected: ReadonlySet<string>;
   tasks: TasksOverview | null | undefined;
@@ -460,6 +463,8 @@ export function buildWorkbenchProjection(p: WorkbenchProjectionParams) {
     attentionCount,
     message,
     carrier,
+    activePluginId,
+    pluginsOverview,
   } = p;
   const plans = tasks?.plans ?? [];
   const groupBumperRunningIds = runningStatIds(groupBumper?.profileCounts);
@@ -533,8 +538,20 @@ export function buildWorkbenchProjection(p: WorkbenchProjectionParams) {
     ),
     attentionCount,
   });
+  const resolvedActiveModule: FeatureModuleId =
+    viewKind === 'home' || viewKind === 'edit'
+      ? 'active-accounts'
+      : viewKind === 'plugin' && activePluginId
+        ? `plugin:${activePluginId}`
+        : viewKind === 'plugin'
+          ? 'plugin-manager'
+          : viewKind;
+  const activePluginName =
+    viewKind === 'plugin' && activePluginId
+      ? pluginsOverview?.plugins.find((pl) => pl.id === activePluginId)?.name
+      : undefined;
   const projectionInput: ProfileActivityProjectionInput = {
-    activeModule: viewKind === 'home' || viewKind === 'edit' ? 'active-accounts' : viewKind,
+    activeModule: resolvedActiveModule,
     tasks,
     bumperCounts:
       viewKind === 'group-bumper'
@@ -564,7 +581,10 @@ export function buildWorkbenchProjection(p: WorkbenchProjectionParams) {
     schedulerRunningIds: Object.keys(schedulerBrowserMap),
     sheetsRunningIds: Object.keys(googleSheetsActiveMap),
     activeModule: projectionInput.activeModule as FeatureModuleId,
-    breadcrumbText: BREADCRUMB_LABELS[viewKind] ?? '数据与记录',
+    breadcrumbText:
+      viewKind === 'plugin'
+        ? `插件工具箱 · ${activePluginName ?? activePluginId ?? '插件'}`
+        : (BREADCRUMB_LABELS[viewKind] ?? '数据与记录'),
     navItems,
     projectedActivities: profiles
       ? projectProfileActivitiesMap(profiles, projectionInput)

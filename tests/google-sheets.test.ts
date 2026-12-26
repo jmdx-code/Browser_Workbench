@@ -830,7 +830,7 @@ describe('GoogleSheetsService end-to-end orchestration (M1–M4)', () => {
     expect(schedRow[8]).toBe('=IMAGE("https://i.gyazo.com/shared-thumb.png")');
     expect(schedRow[9]).toMatch(/^20261118-[A-Z0-9]{6}$/);
     expect(schedRow[10]).toBe('已完成');
-    expect(schedRow[11]).toBe('2/2');
+    expect(schedRow[11]).toBe("'2/2");
 
     // 3 rows appended to 发帖记录 (1 timeline + 2 groups); avatar formula cols 6 & 7 passed as null so formulas remain untouched!
     expect(sheetsData['发帖记录']?.length).toBe(4);
@@ -1351,6 +1351,17 @@ describe('GoogleSheetsService end-to-end orchestration (M1–M4)', () => {
         kind: 'post_records',
         title: '实况顶贴表',
         status: '正在打开贴文 (1/1)',
+        carrier: 'chrome',
+        deviceLabel: '顶贴1号',
+        accountName: 'Live User',
+        state: 'running',
+        progress: '0/1 贴',
+        currentTarget: 'POST-LIVE-1',
+        steps: [
+          { label: '设备就绪', status: 'done' },
+          { label: '执行顶贴 (0/1)', status: 'running' },
+          { label: '回写表格计数', status: 'pending' },
+        ],
       },
     ]);
 
@@ -1634,7 +1645,7 @@ describe('GoogleSheetsService end-to-end orchestration (M1–M4)', () => {
     // Verify 排贴表 status & count updated cleanly
     const updatedSchedRow = sheetStore['蓝蝶排贴']?.[1] ?? [];
     expect(updatedSchedRow[9]).toBe('已完成');
-    expect(updatedSchedRow[10]).toBe('1/1');
+    expect(updatedSchedRow[10]).toBe("'1/1");
 
     // Verify 发帖记录 received BOTH timeline + group post rows!
     expect(sheetStore['蓝蝶记录']?.length).toBe(3);
@@ -2620,7 +2631,7 @@ describe('GoogleSheetsService end-to-end orchestration (M1–M4)', () => {
     expect(publishCalls[2]?.targetIds).not.toContain(PAGE_TIMELINE_SYNTHETIC_GROUP_ID);
     expect(publishCalls[2]?.targetIds.sort()).toEqual(['11111111', '22222222']);
     expect(sheetsData['排贴-专页1']?.[1]?.[10]).toBe('已完成');
-    expect(sheetsData['排贴-专页1']?.[1]?.[11]).toBe('2/2');
+    expect(sheetsData['排贴-专页1']?.[1]?.[11]).toBe("'2/2");
 
     db.close();
   });

@@ -12,6 +12,7 @@ export const WorkspaceEventTopic = z.enum([
   'google-sheets',
   'records',
   'runtime-summary',
+  'plugins',
 ]);
 export type WorkspaceEventTopic = z.infer<typeof WorkspaceEventTopic>;
 export const WorkspaceInvalidationEvent = strictObj({
@@ -56,6 +57,7 @@ const ROUTE_TOPICS: ReadonlyArray<[string, WorkspaceEventTopic[]]> = [
 ];
 export function inferEventTopicsForRoute(route: string): WorkspaceEventTopic[] {
   if (READ_ONLY_POST_ROUTES.has(route)) return [];
+  if (route.startsWith('/api/plugins')) return ['plugins', 'runtime-summary'];
   if (route.startsWith('/api/workspace/profiles') || route.startsWith('/api/workspace/groups'))
     return route.includes('inspect') ? ['inspections', 'workspace'] : ['workspace'];
   for (const [prefix, topics] of ROUTE_TOPICS) if (route.startsWith(prefix)) return topics;

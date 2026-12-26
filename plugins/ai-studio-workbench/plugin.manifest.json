@@ -1,0 +1,45 @@
+{
+  "id": "ai-studio-workbench",
+  "name": "AI Studio 文案工作台",
+  "version": "1.1.0",
+  "sdkVersion": "1",
+  "description": "Google AI Studio 自动化批量文案整理与封闭目录分类插件（多浏览器并发、直连宿主 Google Sheets）",
+  "icon": "sparkles",
+  "entry": "server.mjs",
+  "uiEntry": "ui/index.html",
+  "permissions": [
+    "browser:agent-session",
+    "browser:tab-worker",
+    "workboard:pool",
+    "google-sheets:read",
+    "google-sheets:write",
+    "profiles:read",
+    "storage:sqlite"
+  ],
+  "capabilities": [
+    {
+      "id": "ai-studio-workbench:organize",
+      "summary": "批量清洗整理贴文原文与中文翻译，支持表格写回或直接返回"
+    },
+    {
+      "id": "ai-studio-workbench:classify",
+      "summary": "依据封闭分类目录与示例批量对贴文文案分类并写回指定列"
+    },
+    {
+      "id": "ai-studio-workbench:discover-models",
+      "summary": "扫描当前在线 Chrome AI Studio 页面可用的 Gemini 模型列表"
+    },
+    {
+      "id": "ai-studio-workbench:translate-batch",
+      "summary": "多载体并发批量翻译贴文正文或音频转录文本（不依赖 Google Sheets）"
+    },
+    {
+      "id": "ai-studio-workbench:run-vision-prompt",
+      "summary": "向免费 Gemini 视觉模型上传真实图片并执行视觉问答（严格验证附件完成、防串图）"
+    },
+    {
+      "id": "ai-studio-workbench:list-models",
+      "summary": "读取已缓存的 AI Studio 模型列表与默认免费视觉模型（不打开弹窗）"
+    }
+  ]
+}

@@ -13,8 +13,11 @@ import {
   resolveEffectiveGyazoTokens,
   resolveGroupLibraryColumns,
   resolvePageLibraryColumns,
+  resolveScheduleColumns,
   toSheetsImageFormula,
   type GoogleSheetLink,
+  type GoogleSheetsActiveStep,
+  type GoogleSheetsQueuedJob,
   type LibrarySyncSummary,
   type SheetGridRow,
   type SheetGridSnapshot,
@@ -65,6 +68,13 @@ export interface ActiveProfileEntry {
   kind: 'post_schedule' | 'post_records' | 'metrics';
   title: string;
   status: string;
+  carrier?: 'chrome' | 'bluestacks';
+  deviceLabel?: string;
+  accountName?: string;
+  state?: 'running' | 'queued';
+  progress?: string;
+  currentTarget?: string;
+  steps?: GoogleSheetsActiveStep[];
 }
 export function createGoogleSheetsContext(
   repo: CompatibleRepository<GoogleSheetsRepositoryPort>,
@@ -84,6 +94,7 @@ export function createGoogleSheetsContext(
     gridEpoch: { global: 0, byLink: new Map<string, number>() },
     activeBumpFlushers: new Map<string, () => Promise<void>>(),
     activeProfiles: new Map<string, ActiveProfileEntry>(),
+    queuedJobsByLink: new Map<string, GoogleSheetsQueuedJob[]>(),
     claimingProfiles: new Set<string>(),
     recoveredStuckLinks: new Set<string>(),
     cancelledLinks: new Set<string>(),
@@ -91,6 +102,10 @@ export function createGoogleSheetsContext(
     metricsAbortByLink: new Map<string, AbortController>(),
     activeBluestacksAborts: new Map<string, AbortController>(),
     bsIdentitySyncCooldownByInstance: new Map<string, number>(),
+    bsAbnormalEvictions: new Map<string, number>(),
+    unavailablePostConfirmations: new Map<string, { workers: Set<string>; cooledUntil: number }>(),
+    workerPostSkipCooldown: new Map<string, { count: number; until: number }>(),
+    uncertainGroupIdsByScheduleKey: new Map<string, Set<string>>(),
     recordWriteLocks: new Map<string, Promise<void>>(),
     concurrency: { maxProfiles: null as number | null, maxBluestacks: null as number | null },
     wakeRecordsLinkToActive,
@@ -186,7 +201,7 @@ export async function tryClaimProfile(
       reserved = true;
     }
     if (ctx.activeProfiles.has(profileId)) return false;
-    ctx.activeProfiles.set(profileId, { ...meta });
+    ctx.activeProfiles.set(profileId, { state: 'running', ...meta });
     ctx.cancelledProfiles.delete(profileId);
     reserved = false;
     return true;
@@ -203,6 +218,23 @@ export function updateActiveProfileStatus(
 ): void {
   const current = ctx.activeProfiles.get(profileId);
   if (current?.linkId === linkId) current.status = status;
+}
+export function updateActiveProfileTelemetry(
+  ctx: GoogleSheetsContext,
+  profileId: string,
+  linkId: string,
+  patch: Partial<Omit<ActiveProfileEntry, 'linkId' | 'kind' | 'title'>>,
+): void {
+  const current = ctx.activeProfiles.get(profileId);
+  if (current?.linkId === linkId) Object.assign(current, patch);
+}
+export function setQueuedJobsForLink(
+  ctx: GoogleSheetsContext,
+  linkId: string,
+  jobs: readonly GoogleSheetsQueuedJob[],
+): void {
+  if (jobs.length === 0) ctx.queuedJobsByLink.delete(linkId);
+  else ctx.queuedJobsByLink.set(linkId, [...jobs]);
 }
 export function releaseProfile(ctx: GoogleSheetsContext, profileId: string, linkId: string): void {
   if (ctx.activeProfiles.get(profileId)?.linkId === linkId) {
@@ -330,7 +362,12 @@ export async function resolveBoundBluestacksInstances(
     folderIds,
     instanceIds,
     (i) => i.folderId,
-    (i) => !['restricted', 'verification', 'logged-out', 'missing-app'].includes(i.accountState),
+    (i) => {
+      if (['restricted', 'verification', 'logged-out', 'missing-app'].includes(i.accountState))
+        return false;
+      const evictedUpdatedAt = ctx.bsAbnormalEvictions.get(i.id);
+      return evictedUpdatedAt === undefined || i.updatedAt > evictedUpdatedAt;
+    },
   );
 }
 const currentGridEpoch = (ctx: GoogleSheetsContext, linkId: string) =>
@@ -371,6 +408,21 @@ export async function readGrid(
     const padRow = (row: string[] | undefined) =>
       Array.from({ length: maxCols }, (_, i) => row?.[i] ?? '');
     const headers = padRow(dual.formattedRows[0] ?? dual.formulaRows[0]);
+    const scheduleCoreCols =
+      link.kind === 'post_schedule'
+        ? (() => {
+            const cols = resolveScheduleColumns(headers);
+            return [
+              cols.pageId,
+              cols.date,
+              cols.time,
+              cols.caption,
+              cols.media,
+              cols.resourceCode,
+              cols.status,
+            ].filter((idx) => idx >= 0);
+          })()
+        : [];
     const rowCount = Math.max(dual.formulaRows.length, dual.formattedRows.length);
     const rows: SheetGridRow[] = [];
     for (let r = 1; r < rowCount; r++) {
@@ -378,9 +430,18 @@ export async function readGrid(
       const displayValues = padRow(dual.formattedRows[r]);
       if (!values.some((v) => v.trim() !== '') && !displayValues.some((v) => v.trim() !== ''))
         continue;
+      const isHintRow = isTemplateHintRow(displayValues);
+      if (
+        !isHintRow &&
+        scheduleCoreCols.length > 0 &&
+        scheduleCoreCols.every(
+          (idx) => !(values[idx] ?? '').trim() && !(displayValues[idx] ?? '').trim(),
+        )
+      )
+        continue;
       rows.push({
         rowNumber: r + 1,
-        isHintRow: isTemplateHintRow(displayValues),
+        isHintRow,
         values,
         displayValues,
       });

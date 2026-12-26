@@ -2,10 +2,12 @@ import { useRef, useState } from 'react';
 import {
   bluestacksDisplayTitle,
   isBluestacksPortraitResolution,
+  isSyntheticIpPortInstanceKey,
   resolveDisplayBsNumericId,
   type BluestacksInstance,
   type BluestacksState,
 } from '../../shared/bluestacks.js';
+import type { GoogleSheetsActiveProfile } from '../../shared/google-sheets.js';
 import {
   AccountsSidebarShell,
   buildMoveMenuItems,
@@ -50,6 +52,7 @@ function instanceTone(inst: BluestacksInstance, isRunning: boolean, isBusy: bool
 }
 export function BluestacksSidebar(p: {
   state: BluestacksState | null;
+  googleSheetsActiveProfiles?: readonly GoogleSheetsActiveProfile[] | undefined;
   onChange: (next: BluestacksState) => void;
   selected: ReadonlySet<string>;
   onSelect: (ids: Set<string>) => void;
@@ -71,6 +74,12 @@ export function BluestacksSidebar(p: {
   const instances = state?.instances ?? [];
   const folders = state?.folders ?? [];
   const onlineCount = instances.filter((i) => i.online).length;
+  const syntheticOfflineIds = instances
+    .filter((i) => !i.online && isSyntheticIpPortInstanceKey(i.instanceKey))
+    .map((i) => i.id);
+  const syntheticAnyCount = instances.filter((i) =>
+    isSyntheticIpPortInstanceKey(i.instanceKey),
+  ).length;
   const sets = {
     launch: new Set(state?.launchingIds ?? []),
     close: new Set(state?.closingIds ?? []),
@@ -153,12 +162,18 @@ export function BluestacksSidebar(p: {
       map['bluestacks-page-bumper']
     );
   }
+  const activeSheetsById = new Map<string, GoogleSheetsActiveProfile>();
+  for (const a of p.googleSheetsActiveProfiles ?? []) {
+    if (a.carrier === 'bluestacks' || instances.some((i) => i.id === a.profileId)) {
+      if (!activeSheetsById.has(a.profileId)) activeSheetsById.set(a.profileId, a);
+    }
+  }
   const { folderGroups, visibleIds } = buildSidebarViewModel({
     groups: visibleGroups,
     allItems: instances,
     matchedItems: matched,
     getGroupId: (i) => i.folderId ?? 'ungrouped',
-    isRunning: (i) => Boolean(getEffectiveStat(i.id)?.running),
+    isRunning: (i) => Boolean(getEffectiveStat(i.id)?.running || activeSheetsById.has(i.id)),
     closed: list.closed,
   });
   async function moveInstancesTo(folderId: string | null, ids = [...selected]) {
@@ -178,7 +193,9 @@ export function BluestacksSidebar(p: {
     }
   }
   const selectedIds = [...selected];
-  const anySelectedRunning = selectedIds.some((id) => Boolean(getEffectiveStat(id)?.running));
+  const anySelectedRunning = selectedIds.some((id) =>
+    Boolean(getEffectiveStat(id)?.running || activeSheetsById.has(id)),
+  );
   const anySelectedOnline = selectedIds.some((id) => instances.find((x) => x.id === id)?.online);
   const selectionActions = [
     sa('启动', busy, () => void exec('instances/launch', { instanceIds: selectedIds }), {
@@ -212,8 +229,9 @@ export function BluestacksSidebar(p: {
   ];
   function renderInstanceRow(inst: BluestacksInstance) {
     const stat = getEffectiveStat(inst.id);
+    const gsActive = activeSheetsById.get(inst.id);
     const dailyStat = state?.dailyUsage?.perInstance[inst.id];
-    const isRunning = Boolean(stat?.running);
+    const isRunning = Boolean(stat?.running || gsActive);
     const isLaunching = sets.launch.has(inst.id);
     const isClosing = sets.close.has(inst.id);
     const isActionBusy =
@@ -277,6 +295,16 @@ export function BluestacksSidebar(p: {
           ? lastErrNote
           : `${stateSummary} · ${lastErrNote}`
         : stateSummary;
+    const gsTag = gsActive
+      ? gsActive.kind === 'post_schedule'
+        ? '云表排贴中'
+        : gsActive.kind === 'post_records'
+          ? '云表顶贴中'
+          : '云表回写中'
+      : '';
+    const gsDetail =
+      gsActive?.progress?.trim() || gsActive?.status?.trim() || gsActive?.title || '';
+    const gsLineText = gsTag ? (gsDetail ? `${gsTag} · ${gsDetail}` : gsTag) : '';
     const lineText =
       (
         [
@@ -286,6 +314,7 @@ export function BluestacksSidebar(p: {
           [isLaunching, '正在启动窗口…'],
           [isClosing, '正在关闭窗口…'],
           [sets.inspect.has(inst.id), '正在识别账号…'],
+          [Boolean(gsLineText), gsLineText],
           [
             isRiskSleeping,
             `风控休眠 · 今日 ${dailyStat?.totalActionsToday ?? 0}/${dailyStat?.effectiveLimits.dailyMaxTotalActions || '∞'}`,
@@ -300,8 +329,11 @@ export function BluestacksSidebar(p: {
       inst.fbLiteInstalled === false ||
       hasLoginFailure ||
       ISSUE_STATES.has(inst.accountState);
-    const rowTaskTone =
-      isRunning || isActionBusy
+    const rowTaskTone = gsActive
+      ? gsActive.state === 'queued'
+        ? 'queue'
+        : 'run'
+      : isRunning || isActionBusy
         ? 'run'
         : isRiskSleeping
           ? 'warn'
@@ -327,7 +359,7 @@ export function BluestacksSidebar(p: {
         : [
             mi('启动蓝蝶窗口', () => void exec('instances/launch', { instanceIds: [inst.id] }), {
               icon: <IconPlay />,
-              disabled: busy || isLaunching,
+              disabled: busy || isLaunching || isSyntheticIpPortInstanceKey(inst.instanceKey),
             }),
           ]),
       mi('识别账号与身份', () => void exec('instances/inspect', { instanceIds: [inst.id] }), {
@@ -534,6 +566,41 @@ export function BluestacksSidebar(p: {
               </Btn>
             ))}
           </div>
+          {state?.config && state.config.confReady === false && syntheticAnyCount > 0 ? (
+            <div className="mt-1.5 flex items-center justify-between gap-1.5 rounded-md border border-amber-200 bg-amber-50/90 px-2 py-1 text-[11px] text-amber-900">
+              <span
+                className="min-w-0 flex-1 truncate"
+                title="未定位到 bluestacks.conf，当前仅显示临时 IP 端口项"
+              >
+                bluestacks.conf 未定位（{syntheticAnyCount} 项临时 IP）
+              </span>
+              <Btn
+                className="h-5 shrink-0 px-1.5 text-[10.5px]"
+                onClick={() => setModal({ kind: 'config' })}
+              >
+                配置路径
+              </Btn>
+            </div>
+          ) : syntheticOfflineIds.length > 0 ? (
+            <div className="mt-1.5 flex items-center justify-between gap-1.5 rounded-md border border-amber-200 bg-amber-50/90 px-2 py-1 text-[11px] text-amber-900">
+              <span className="min-w-0 flex-1 truncate">
+                存在 {syntheticOfflineIds.length} 条旧版 IP 端口记录
+              </span>
+              <Btn
+                className="h-5 shrink-0 px-1.5 text-[10.5px]"
+                disabled={busy}
+                onClick={() =>
+                  setModal({
+                    kind: 'delete',
+                    ids: syntheticOfflineIds,
+                    label: `${syntheticOfflineIds.length} 条旧版 IP 端口记录`,
+                  })
+                }
+              >
+                一键清理
+              </Btn>
+            </div>
+          ) : null}
           {runningBanners.length > 0 && (
             <div className="mt-1.5 flex flex-col gap-1">
               {runningBanners.map((b) => (

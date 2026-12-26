@@ -1,8 +1,8 @@
 import type { CompatibleRepository } from '../domain/persistence.js';
 import { ProductError, failError } from '../domain/workspace.js';
-import type { BluestacksInstance } from '../shared/bluestacks.js';
+import { bluestacksDisplayTitle, type BluestacksInstance } from '../shared/bluestacks.js';
 import {
-  classifyAbnormalScreenText,
+  classifyAbnormalScreenDetail,
   detectHomeTabBar,
   findAllTextInputNodes,
   flattenLiteNodes,
@@ -16,6 +16,7 @@ import {
 import {
   disposeBlueStacksWin32Helper,
   generateTotpCode,
+  type BlueStacksRunningWindow,
   type RunProcessFn,
 } from './bluestacks-win32.js';
 import * as idInspect from './bluestacks-device/device-identity-and-inspect.js';
@@ -27,6 +28,7 @@ import {
 import {
   type BluestacksDeviceRepo,
   type DeviceRuntimeContext,
+  type RunningHdPlayerSnapshot,
   adb,
   createDeviceRuntimeContext,
   hasFbLiteInstalled,
@@ -97,6 +99,7 @@ async function loginAccountDetailed(
       | {
           kind: 'screen';
           abnormal: 'logged-out' | 'verification' | 'restricted' | null;
+          abnormalReason?: string;
           png: Buffer;
           tree: LiteXmlNode | null;
           rawText: string;
@@ -113,9 +116,11 @@ async function loginAccountDetailed(
       );
       const probeRawText = `${probeXmlText} ${probeOcrText}`.trim();
       if (isHomeFeedScreenText(probeRawText)) return 'home';
+      const probeDetail = classifyAbnormalScreenDetail(probeRawText);
       return {
         kind: 'screen',
-        abnormal: classifyAbnormalScreenText(probeRawText),
+        abnormal: probeDetail?.state ?? null,
+        ...(probeDetail ? { abnormalReason: probeDetail.reason } : {}),
         png: probePng,
         tree: probeTree,
         rawText: probeRawText,
@@ -132,7 +137,7 @@ async function loginAccountDetailed(
       await ctx.evidenceRecorder
         .capture({
           instanceId: inst.id,
-          instanceName: inst.displayName || inst.instanceKey || inst.id,
+          instanceName: bluestacksDisplayTitle(inst),
           fbLiteVersion: inst.fbLiteVersion ?? null,
           stage,
           reason,
@@ -143,8 +148,17 @@ async function loginAccountDetailed(
         })
         .catch(() => null);
     },
-    saveState = (state: 'logged-out' | 'verification' | 'restricted') =>
-      idInspect.saveInstanceAccountState(ctx, inst.id, liveSize, state),
+    saveState = (state: 'logged-out' | 'verification' | 'restricted', detailReason?: string) =>
+      idInspect.saveInstanceAccountState(
+        ctx,
+        inst.id,
+        liveSize,
+        state,
+        true,
+        undefined,
+        undefined,
+        detailReason,
+      ),
     tapFirstBlue = async (pngBuf: Buffer, nodes: LiteXmlNode[], waitMs: number) => {
       for (const n of nodes)
         if (await isSolidBlueButton(pngBuf, n.bounds)) {
@@ -398,7 +412,8 @@ async function loginAccountDetailed(
         503,
       );
     }
-    const abnormal = classifyAbnormalScreenText(rawFullText);
+    const abnormalDetail = classifyAbnormalScreenDetail(rawFullText);
+    const abnormal = abnormalDetail?.state ?? null;
     const is2faMethodScreen =
       inputs.length === 0 &&
       /试试其他方式|尝试其他方式|尝试另一种方式|tryanotherway|使用其他方式|选择身份验证方式|选择验证方式|选择确认.*方式|waitingforapproval|前往你的.*验证应用|查看通知|检查通知|checkyournotifications|待批准|身份验证应用|身份验证器|authenticationapp/i.test(
@@ -638,6 +653,7 @@ async function loginAccountDetailed(
       }
     }
     if (abnormal === 'restricted') {
+      let restrictedReason = abnormalDetail?.reason;
       if (!credSubmitted && existingPolicy === 'clear-and-relogin' && !clearedExisting) {
         clearedExisting = true;
         await launchFbLiteFresh(true);
@@ -649,6 +665,7 @@ async function loginAccountDetailed(
         const probe = await probeHomeAfterAuth('正在复核账号状态…');
         if (probe === 'home') return finishLogin();
         if (probe.abnormal !== 'restricted') continue;
+        restrictedReason = probe.abnormalReason ?? restrictedReason;
         await captureNonInputAbnormalEvidence(
           'account-restricted',
           '登录后复核仍显示账号停用/受限',
@@ -665,7 +682,7 @@ async function loginAccountDetailed(
           rawFullText,
         );
       }
-      await saveState('restricted');
+      await saveState('restricted', restrictedReason);
       throwAbnormal('restricted', '');
     }
     if (
@@ -673,6 +690,7 @@ async function loginAccountDetailed(
       !is2faMethodScreen &&
       (!is2faCodeScreen || totpAttempts >= 2 || !credentials.totpSecret?.trim())
     ) {
+      let verifyReason = abnormalDetail?.reason;
       if (!credSubmitted && existingPolicy === 'clear-and-relogin' && !clearedExisting) {
         clearedExisting = true;
         await launchFbLiteFresh(true);
@@ -701,6 +719,7 @@ async function loginAccountDetailed(
         const probe = await probeHomeAfterAuth('正在核验登录态与首页状态…');
         if (probe === 'home') return finishLogin();
         if (probe.abnormal !== 'verification') continue;
+        verifyReason = probe.abnormalReason ?? verifyReason;
         if (checkpointVerifyAttempts < 2) continue;
         await captureNonInputAbnormalEvidence(
           'account-checkpoint',
@@ -718,7 +737,7 @@ async function loginAccountDetailed(
           rawFullText,
         );
       }
-      await saveState('verification');
+      await saveState('verification', verifyReason);
       throwAbnormal('verification', '，需人工核验');
     }
     if (credSubmitted) {
@@ -827,7 +846,13 @@ export class BluestacksDeviceManager {
     repo: CompatibleRepository<BluestacksDeviceRepo>,
     ocr: OcrRecognizer,
     evidenceRecorder?: BluestacksEvidenceRecorder,
-    runtimeOverrides?: { runProc?: RunProcessFn; adbPath?: string },
+    runtimeOverrides?: {
+      runProc?: RunProcessFn;
+      adbPath?: string;
+      queryRunningWindows?: () => Promise<BlueStacksRunningWindow[]>;
+      readRunningHdPlayer?: () => Promise<RunningHdPlayerSnapshot>;
+      isTcpPortOpen?: (port: number, timeoutMs?: number) => Promise<boolean>;
+    },
   ) {
     this.ctx = createDeviceRuntimeContext(repo, ocr, { evidenceRecorder, ...runtimeOverrides });
   }
@@ -865,6 +890,8 @@ export class BluestacksDeviceManager {
   copyLinkFromMoreMenu = this.bind(uiMedia.copyLinkFromMoreMenu);
   isLoginOrLoggedOutXml = (root: LiteXmlNode | null) => uiMedia.isLoginOrLoggedOutXml(root);
   detectAbnormalScreen = this.bind(uiMedia.detectAbnormalScreen);
+  detectAbnormalScreenDetail = this.bind(uiMedia.detectAbnormalScreenDetail);
+  reportAbnormalAccountState = this.bind(idInspect.reportAbnormalAccountState);
   inspectAccount = this.bind(idInspect.inspectAccount);
   syncCurrentIdentityIfNeeded = this.bind(idInspect.syncCurrentIdentityIfNeeded);
   recordObservedNumericAccountId = this.bind(idInspect.recordObservedNumericAccountId);

@@ -8,6 +8,7 @@ import type { GoogleSheetsService } from '../../application/google-sheets-servic
 import type { GroupBumperService } from '../../application/group-bumper-service.js';
 import type { GroupInviterService } from '../../application/group-inviter-service.js';
 import type { GroupPosterService } from '../../application/group-poster-service.js';
+import type { PluginHostService } from '../../application/plugin-host-service.js';
 import type { ProfileInspectionService } from '../../application/profile-inspection.js';
 import type { TaskService } from '../../application/task-service.js';
 import type { WorkspaceService } from '../../application/workspace-service.js';
@@ -83,6 +84,7 @@ export interface WorkbenchMcpDependencies {
   bluestacksService: BluestacksService;
   getAutoSchedulerService?: (() => AutoSchedulerService | undefined) | undefined;
   getGoogleSheetsService?: (() => GoogleSheetsService | undefined) | undefined;
+  getPluginHost?: (() => PluginHostService | undefined) | undefined;
   agentBrowser: AgentBrowserManager;
   profileLifecycle?: ProfileLifecyclePort | undefined;
   browserWindow?: BrowserWindowPort | undefined;
@@ -309,8 +311,8 @@ export const pickBumperScope = (st: object, isPage: boolean) => {
   return {
     running: Boolean(g('pageBumperRunning', 'running')),
     statusText: String(g('pageBumperStatusText', 'statusText') ?? ''),
-    settings: g('pageSettings', 'settings') as Record<string, unknown> | undefined,
-    comments: (g('pageComments', 'comments') ?? []) as Array<{ text: string }>,
+    settings: (r.settings ?? r.pageSettings) as Record<string, unknown> | undefined,
+    comments: (r.comments ?? r.pageComments ?? []) as Array<{ text: string }>,
     profileCounts: g('pageBumperProfileCounts', 'profileCounts'),
     total: Number(g('pageTotal', 'total') ?? 0),
   };

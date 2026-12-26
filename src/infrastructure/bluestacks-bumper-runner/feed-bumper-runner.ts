@@ -14,13 +14,12 @@ import {
   type BumperSettings,
   type BumperTarget,
 } from '../../shared/group-bumper.js';
-import { createScreenOps, sha256NumericId, type ScreenOps } from '../bluestacks-device-manager.js';
+import { createScreenOps, type ScreenOps } from '../bluestacks-device-manager.js';
 import {
   cropToDataUrl,
   extractActionBars,
   extractPostCards,
   findSeeMoreButtonNode,
-  flattenLiteNodes,
   getRegionSignature,
   isReactionButtonActive,
   makeCanonicalRect,
@@ -29,7 +28,6 @@ import {
   type LitePostActionBar,
   type LitePostCard,
   type LiteXmlNode,
-  type OcrRecognizer,
 } from '../bluestacks-vision.js';
 import {
   buildGroupUrl,
@@ -82,55 +80,6 @@ interface FeedScanCtx {
   shareState: StoryShareState;
   signal: AbortSignal;
   callbacks: { status(text: string, today?: number): void; added(today: number): void };
-}
-async function buildStableFallbackPostId(
-  groupId: string,
-  targetId: string,
-  authorName: string,
-  card: LitePostCard,
-  xml: LiteXmlNode | null,
-  png: Buffer,
-  cardSig: Float32Array | null,
-  ocr: OcrRecognizer,
-): Promise<string> {
-  const normAuthor = (authorName || targetId).replace(/\s+/g, '').toLowerCase(),
-    bodyTop = card.header.bounds.y2,
-    bodyBottom = card.actionBar?.y1 ?? card.cardBounds.y2;
-  let snippet = flattenLiteNodes(xml)
-    .filter(
-      (n) =>
-        n.bounds.y1 >= bodyTop - 4 &&
-        n.bounds.y2 <= bodyBottom + 4 &&
-        (n.text.trim() || n.contentDesc.trim()),
-    )
-    .map((n) => `${n.text} ${n.contentDesc}`)
-    .join('')
-    .replace(/\s+/g, '')
-    .toLowerCase()
-    .slice(0, 160);
-  if (!snippet) {
-    const ocrTop = Math.max(108, Math.min(1440, bodyTop - 8)),
-      ocrBottom = Math.min(bodyBottom, ocrTop + 260);
-    if (ocrBottom - ocrTop >= 36)
-      snippet = (
-        await ocr
-          .recognizeBounds(png, makeCanonicalRect(18, ocrTop, 882, ocrBottom))
-          .catch(() => '')
-      )
-        .replace(/\s+/g, '')
-        .toLowerCase()
-        .slice(0, 160);
-  }
-  if (!snippet) {
-    if (cardSig?.length) {
-      const step = Math.max(1, Math.floor(cardSig.length / 64)),
-        quant: number[] = [];
-      for (let i = 0; i < cardSig.length; i += step)
-        quant.push(Math.round((cardSig[i] ?? 0) * 1000));
-      snippet = quant.join(',');
-    } else snippet = 'empty';
-  }
-  return sha256NumericId(`${groupId}:${targetId}:${normAuthor}:${snippet}`);
 }
 function decodeGroupIdFromPostUrl(postUrl: string): string {
   const raw = postUrl ? (/\/groups\/([^/?#]+)\//i.exec(postUrl)?.[1]?.trim() ?? '') : '';
@@ -366,19 +315,11 @@ async function processBumperCard(
     return cont();
   }
   if (!postId) {
-    postId = await buildStableFallbackPostId(
-      effectiveGroup.id,
-      target.id,
-      match.authorName,
-      card,
-      xml,
-      png,
-      cardSig,
-      ctx.ocr,
-    );
-    postUrl = sc.isPageMode
-      ? `https://www.facebook.com/${encodeURIComponent(target.id)}`
-      : `https://www.facebook.com/groups/${encodeURIComponent(effectiveGroup.id)}/user/${encodeURIComponent(target.id)}/`;
+    devDiag.emit('INFO', 'TASK_RUNNER', 'BLUESTACKS_BUMPER_MISSING_LINK_SKIPPED', {
+      data: { instanceId: sc.instanceId, targetId: target.id, sourceMode: sc.sourceMode },
+    });
+    stats.missingActionBarSkips++;
+    return cont();
   }
   if (sc.seenFingerprints.has(postId)) return cont();
   sc.seenFingerprints.add(postId);
@@ -396,11 +337,6 @@ async function processBumperCard(
       Date.now(),
       sc.sourceMode,
     );
-    if (q.today >= settings.dailyMaxLikesPerAccount) {
-      stats.quotaSkips++;
-      callbacks.status(`今日已达上限 (${q.today}/${settings.dailyMaxLikesPerAccount})`, q.today);
-      return cont(true, 'return');
-    }
     if (!q.allowed) {
       stats.quotaSkips++;
       if (q.riskLimitReason)
@@ -586,8 +522,8 @@ export async function runFeedBumperFlow(
   };
   const checkDailyQuota = async (): Promise<number | null> => {
     const q = await ctx.repo.eligibility(accountId, instanceId, '', Date.now(), sourceMode);
-    if (q.today < settings.dailyMaxLikesPerAccount) return q.today;
-    callbacks.status(`今日已达上限 (${q.today}/${settings.dailyMaxLikesPerAccount})`, q.today);
+    if (!q.riskLimitReason) return q.today;
+    callbacks.status(q.riskLimitReason, q.today);
     return null;
   };
   for (const rawGroup of outerGroups) {

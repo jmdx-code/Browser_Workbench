@@ -6,7 +6,11 @@ export interface BlueStacksRunningWindow {
   title: string;
   listeningPorts: number[];
 }
-export type BlueStacksHdPlayerProcess = { pid: number; commandLine: string };
+export type BlueStacksHdPlayerProcess = {
+  pid: number;
+  commandLine: string;
+  executablePath?: string;
+};
 export type RunProcessFn = (
   executable: string,
   args: string[],
@@ -222,7 +226,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     if ($op -eq 'ping') { Write-Rpc @{ id = $reqId; ok = $true; result = $PID }; continue }
     if ($op -eq 'query') { Write-Rpc @{ id = $reqId; ok = $true; result = @(Invoke-BsQuery) }; continue }
     if ($op -eq 'listHdPlayer') {
-      $rows = @(Get-CimInstance Win32_Process -Filter "Name = 'HD-Player.exe'" -ErrorAction SilentlyContinue | ForEach-Object { [PSCustomObject]@{ pid = [int]$_.ProcessId; commandLine = [string]$_.CommandLine } })
+      $rows = @(Get-CimInstance Win32_Process -Filter "Name = 'HD-Player.exe'" -ErrorAction SilentlyContinue | ForEach-Object { [PSCustomObject]@{ pid = [int]$_.ProcessId; commandLine = [string]$_.CommandLine; executablePath = [string]$_.ExecutablePath } })
       Write-Rpc @{ id = $reqId; ok = $true; result = @($rows) }; continue
     }
     if ($op -eq 'focus') { Write-Rpc @{ id = $reqId; ok = $true; result = (Invoke-BsFocus ([Int64]$p.hwnd) ([int]$p.pid)) }; continue }
@@ -441,6 +445,7 @@ export function generateTotpCode(base32Secret: string, nowMs = Date.now()): stri
 export const isPrintableAscii = (text: string): boolean => /^[\x20-\x7e]+$/.test(text);
 export const quoteForAndroidInputText = (text: string): string =>
   `'${text.replace(/ /g, '%s').replace(/'/g, `'\\''`)}'`;
+const IGNORED_WIN_LISTENING_PORTS = new Set([5037, 18767]);
 function normalizeRunningWindows(parsed: unknown): BlueStacksRunningWindow[] {
   const arr = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
   const results: BlueStacksRunningWindow[] = [];
@@ -454,7 +459,12 @@ function normalizeRunningWindows(parsed: unknown): BlueStacksRunningWindow[] {
       pid,
       hwnd: typeof rec.hwnd === 'string' ? rec.hwnd : String(rec.hwnd ?? '0'),
       title: typeof rec.title === 'string' ? rec.title.trim() : '',
-      listeningPorts: rawPorts.map(Number).filter((p) => Number.isFinite(p) && p > 0),
+      listeningPorts: rawPorts
+        .map(Number)
+        .filter(
+          (p) =>
+            Number.isFinite(p) && p >= 5000 && p <= 65535 && !IGNORED_WIN_LISTENING_PORTS.has(p),
+        ),
     });
   }
   return results;
@@ -464,14 +474,17 @@ export async function queryHdPlayerProcessesViaWin32Helper(): Promise<
 > {
   if (process.platform !== 'win32') return null;
   try {
-    const raw = await getSharedWin32Helper().call<unknown>('listHdPlayer', {}, 6000);
+    const raw = await getSharedWin32Helper().call<unknown>('listHdPlayer', {}, 12_000);
     const arr = Array.isArray(raw) ? raw : raw ? [raw] : [];
     return arr.flatMap((item) => {
       if (!item || typeof item !== 'object') return [];
       const rec = item as Record<string, unknown>;
       const pid = Number(rec.pid);
+      if (!Number.isFinite(pid) || pid <= 0) return [];
       const commandLine = typeof rec.commandLine === 'string' ? rec.commandLine.trim() : '';
-      return Number.isFinite(pid) && pid > 0 && commandLine ? [{ pid, commandLine }] : [];
+      const executablePath =
+        typeof rec.executablePath === 'string' ? rec.executablePath.trim() : '';
+      return [executablePath ? { pid, commandLine, executablePath } : { pid, commandLine }];
     });
   } catch {
     return null;
@@ -483,7 +496,9 @@ export async function queryRunningBlueStacksWindows(
   if (process.platform !== 'win32') return [];
   if (!runProc) {
     try {
-      return normalizeRunningWindows(await getSharedWin32Helper().call<unknown>('query', {}, 8000));
+      return normalizeRunningWindows(
+        await getSharedWin32Helper().call<unknown>('query', {}, 12_000),
+      );
     } catch {
       return [];
     }
@@ -501,23 +516,82 @@ ConvertTo-Json -InputObject @(Invoke-BsQuery) -Compress -Depth 3`;
     return [];
   }
 }
+const stripBsWinTitleSuffix = (title: string): string =>
+  title
+    .trim()
+    .toLowerCase()
+    .replace(/\s*-\s*bluestacks.*$/i, '')
+    .trim();
 export function matchBlueStacksWindow(
   windows: readonly BlueStacksRunningWindow[],
-  target: { displayName: string; instanceKey: string; adbPort: number; sharedPort: boolean },
+  target: {
+    displayName: string;
+    instanceKey: string;
+    adbPort: number;
+    sharedPort: boolean;
+    pids?: readonly number[];
+    otherInstancePids?: ReadonlySet<number>;
+  },
 ): BlueStacksRunningWindow | null {
+  const pidSet = target.pids && target.pids.length > 0 ? new Set(target.pids) : null;
+  if (pidSet) {
+    const byPid = windows.find((w) => pidSet.has(w.pid));
+    if (byPid) return byPid;
+  }
+  const otherPids = target.otherInstancePids;
   const normName = target.displayName.trim().toLowerCase();
+  const strippedName = stripBsWinTitleSuffix(target.displayName);
   const normKey = target.instanceKey.trim().toLowerCase();
-  const byTitle = (q: string) =>
-    q ? windows.find((w) => w.title.trim().toLowerCase() === q) : undefined;
-  const exact = byTitle(normName) ?? byTitle(normKey);
-  if (exact) return exact;
-  if (!target.sharedPort && target.adbPort > 0)
-    return windows.find((w) => w.listeningPorts.includes(target.adbPort)) ?? null;
+  const suffixMatch = /_(\d+)$/.exec(target.instanceKey);
+  const derivedAdbPort = suffixMatch?.[1] ? 5555 + Number(suffixMatch[1]) * 10 : 0;
+  const isPortCompatible = (w: BlueStacksRunningWindow) => {
+    const adbPorts = w.listeningPorts.filter(
+      (p) => p >= 5000 && p <= 65535 && !IGNORED_WIN_LISTENING_PORTS.has(p),
+    );
+    if (adbPorts.length === 0 || target.adbPort <= 0) return true;
+    if (adbPorts.includes(target.adbPort)) return true;
+    const hasBsAdbPorts = adbPorts.some((p) => p >= 5555 && (p - 5555) % 10 === 0);
+    if (!hasBsAdbPorts) return true;
+    if (!target.sharedPort) return false;
+    return Boolean(derivedAdbPort > 0 && adbPorts.includes(derivedAdbPort));
+  };
+  const exactHits = windows.filter((w) => {
+    const wt = w.title.trim().toLowerCase();
+    return Boolean(wt && ((normName && wt === normName) || (normKey && wt === normKey)));
+  });
+  const strippedHits = strippedName
+    ? windows.filter((w) => stripBsWinTitleSuffix(w.title) === strippedName)
+    : [];
+  const rawTitlePool = exactHits.length > 0 ? exactHits : strippedHits;
+  const compatibleTitlePool = rawTitlePool.filter((w) => {
+    if (pidSet && !pidSet.has(w.pid)) return false;
+    if (otherPids?.has(w.pid)) return false;
+    return isPortCompatible(w);
+  });
+  if (target.adbPort > 0) {
+    const portExact = compatibleTitlePool.find((w) => w.listeningPorts.includes(target.adbPort));
+    if (portExact) return portExact;
+  }
+  if (compatibleTitlePool.length === 1 && compatibleTitlePool[0]) return compatibleTitlePool[0];
+  if (!target.sharedPort && target.adbPort > 0) {
+    const byPort = windows.filter(
+      (w) =>
+        (!pidSet || pidSet.has(w.pid)) &&
+        !otherPids?.has(w.pid) &&
+        w.listeningPorts.includes(target.adbPort),
+    );
+    if (byPort.length === 1 && byPort[0]) return byPort[0];
+  }
   if (target.sharedPort && target.adbPort > 0) {
-    const onPort = windows.filter((w) => w.listeningPorts.includes(target.adbPort));
+    const onPort = windows.filter(
+      (w) =>
+        (!pidSet || pidSet.has(w.pid)) &&
+        !otherPids?.has(w.pid) &&
+        w.listeningPorts.includes(target.adbPort),
+    );
     if (onPort.length === 1 && onPort[0]) {
-      const winTitle = onPort[0].title.trim().toLowerCase();
-      if (!winTitle || winTitle === normName || winTitle === normKey) return onPort[0];
+      const winTitle = stripBsWinTitleSuffix(onPort[0].title);
+      if (winTitle && (winTitle === strippedName || winTitle === normKey)) return onPort[0];
     }
   }
   return null;

@@ -134,56 +134,77 @@ export const PostScheduleSheetConfigPatch = strictObj({
   closeBluestacksOnFinish: optBool,
 });
 export type PostScheduleSheetConfigPatch = z.infer<typeof PostScheduleSheetConfigPatch>;
-export const PostRecordsSheetConfig = strictObj({
-  enabled: boolF,
-  machineName: trimReq(60).default('电脑1号'),
-  bumperProfileGroupIds: StrArr.max(100).default([]),
-  bumperProfileIds: StrArr.max(500).default([]),
-  bumperBluestacksFolderIds: StrArr.max(100).default([]),
-  bumperBluestacksIds: StrArr.max(500).default([]),
-  selectedInstanceIds: StrArr.max(500).optional(),
-  includeUngrouped: optBool,
-  bumperSettings: BumperSettings.default(() => BumperSettings.parse({})),
-  groupBumpMode: SheetGroupBumpMode.default('time_sort'),
-  groupFallbackToDirect: boolT,
-  pageBumperSettings: BumperSettings.default(() =>
-    BumperSettings.parse({ maxPostsPerPage: 3, maxLikesPerPost: 50, shareToStoryProbability: 10 }),
-  ),
-  pageBumpMode: SheetPageBumpMode.default('page_timeline'),
-  pageFallbackToDirect: boolT,
-  commentPool: z.array(trimReq(1000)).max(2000).default([]),
-  useSeparatePageComments: boolF,
-  pageCommentPool: z.array(trimReq(1000)).max(2000).default([]),
-  collectMetricsOnThisPc: boolF,
-  activePollMinutes: intRange(1, 30).default(2),
-  semiActivePollMinutes: intRange(2, 120).default(10),
-  semiActiveAfterIdlePolls: intRange(1, 30).default(5),
-});
+const LEGACY_RECORDS_CONFIG_KEYS = new Set([
+  'pageBumperSettings',
+  'useSeparatePageComments',
+  'pageCommentPool',
+]);
+const stripLegacyRecordsKeys = (val: unknown): unknown => {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return val;
+  const entries = Object.entries(val);
+  if (!entries.some(([k]) => LEGACY_RECORDS_CONFIG_KEYS.has(k))) return val;
+  return Object.fromEntries(entries.filter(([k]) => !LEGACY_RECORDS_CONFIG_KEYS.has(k)));
+};
+export const PostRecordsSheetConfig = z.preprocess(
+  stripLegacyRecordsKeys,
+  strictObj({
+    enabled: boolF,
+    machineName: trimReq(60).default('电脑1号'),
+    bumperProfileGroupIds: StrArr.max(100).default([]),
+    bumperProfileIds: StrArr.max(500).default([]),
+    bumperBluestacksFolderIds: StrArr.max(100).default([]),
+    bumperBluestacksIds: StrArr.max(500).default([]),
+    selectedInstanceIds: StrArr.max(500).optional(),
+    includeUngrouped: optBool,
+    bumperSettings: BumperSettings.default(() => BumperSettings.parse({})),
+    groupBumpMode: SheetGroupBumpMode.default('time_sort'),
+    groupFallbackToDirect: boolT,
+    pageBumpMode: SheetPageBumpMode.default('page_timeline'),
+    pageFallbackToDirect: boolT,
+    commentPool: z.array(trimReq(1000)).max(2000).default([]),
+    collectMetricsOnThisPc: boolF,
+    activePollMinutes: intRange(1, 30).default(2),
+    semiActivePollMinutes: intRange(2, 120).default(10),
+    semiActiveAfterIdlePolls: intRange(1, 30).default(5),
+  }),
+);
 export type PostRecordsSheetConfig = z.infer<typeof PostRecordsSheetConfig>;
-export const PostRecordsSheetConfigPatch = strictObj({
-  enabled: optBool,
-  machineName: trimReq(60).optional(),
-  bumperProfileGroupIds: StrArr.max(100).optional(),
-  bumperProfileIds: StrArr.max(500).optional(),
-  bumperBluestacksFolderIds: StrArr.max(100).optional(),
-  bumperBluestacksIds: StrArr.max(500).optional(),
-  selectedInstanceIds: StrArr.max(500).optional(),
-  includeUngrouped: optBool,
-  bumperSettings: BumperSettingsPatch.optional(),
-  groupBumpMode: SheetGroupBumpMode.optional(),
-  groupFallbackToDirect: optBool,
-  pageBumperSettings: BumperSettingsPatch.optional(),
-  pageBumpMode: SheetPageBumpMode.optional(),
-  pageFallbackToDirect: optBool,
-  commentPool: z.array(trimReq(1000)).max(2000).optional(),
-  useSeparatePageComments: optBool,
-  pageCommentPool: z.array(trimReq(1000)).max(2000).optional(),
-  collectMetricsOnThisPc: optBool,
-  activePollMinutes: intRange(1, 30).optional(),
-  semiActivePollMinutes: intRange(2, 120).optional(),
-  semiActiveAfterIdlePolls: intRange(1, 30).optional(),
-});
+export const PostRecordsSheetConfigPatch = z.preprocess(
+  stripLegacyRecordsKeys,
+  strictObj({
+    enabled: optBool,
+    machineName: trimReq(60).optional(),
+    bumperProfileGroupIds: StrArr.max(100).optional(),
+    bumperProfileIds: StrArr.max(500).optional(),
+    bumperBluestacksFolderIds: StrArr.max(100).optional(),
+    bumperBluestacksIds: StrArr.max(500).optional(),
+    selectedInstanceIds: StrArr.max(500).optional(),
+    includeUngrouped: optBool,
+    bumperSettings: BumperSettingsPatch.optional(),
+    groupBumpMode: SheetGroupBumpMode.optional(),
+    groupFallbackToDirect: optBool,
+    pageBumpMode: SheetPageBumpMode.optional(),
+    pageFallbackToDirect: optBool,
+    commentPool: z.array(trimReq(1000)).max(2000).optional(),
+    collectMetricsOnThisPc: optBool,
+    activePollMinutes: intRange(1, 30).optional(),
+    semiActivePollMinutes: intRange(2, 120).optional(),
+    semiActiveAfterIdlePolls: intRange(1, 30).optional(),
+  }),
+);
 export type PostRecordsSheetConfigPatch = z.infer<typeof PostRecordsSheetConfigPatch>;
+export const ManualDispatchScheduleInput = strictObj({
+  id: Id,
+  rowNumbers: z.array(z.number().int().min(2).max(100_000)).min(1).max(100),
+  carrier: z.enum(['browser', 'bluestacks']),
+  accountIds: z.array(trimReq(120)).min(1).max(500),
+  groupIds: z.array(trimReq(120)).max(500).default([]),
+  postToTimeline: boolF,
+  closeOnFinish: optBool,
+}).refine((v) => v.groupIds.length > 0 || v.postToTimeline, {
+  message: '请至少选择一个目标小组或开启「同时发时间线」',
+});
+export type ManualDispatchScheduleInput = z.infer<typeof ManualDispatchScheduleInput>;
 export const sheetScheduleRetryFields = {
   attemptCount: NonNegInt.optional(),
   nextRetryAt: NumNull.optional(),
@@ -255,6 +276,7 @@ export const SpreadsheetMeta = z.object({
   spreadsheetId: z.string(),
   title: z.string(),
   url: z.string(),
+  timeZone: z.string().optional(),
   tabs: z.array(tabSchema),
 });
 export type SpreadsheetMeta = z.infer<typeof SpreadsheetMeta>;
@@ -285,14 +307,40 @@ export const SheetSyncLogEntry = z.object({
   createdAt: z.number(),
 });
 export type SheetSyncLogEntry = z.infer<typeof SheetSyncLogEntry>;
+export const GoogleSheetsActiveStep = z.object({
+  label: z.string(),
+  status: z.enum(['pending', 'running', 'done', 'failed']),
+});
+export type GoogleSheetsActiveStep = z.infer<typeof GoogleSheetsActiveStep>;
 export const GoogleSheetsActiveProfile = z.object({
   profileId: z.string(),
   linkId: z.string(),
   kind: z.enum(['post_schedule', 'post_records', 'metrics']),
   title: z.string(),
   status: z.string(),
+  carrier: z.enum(['chrome', 'bluestacks']).optional(),
+  deviceLabel: z.string().optional(),
+  accountName: z.string().optional(),
+  state: z.enum(['running', 'queued']).optional(),
+  progress: z.string().optional(),
+  currentTarget: z.string().optional(),
+  steps: z.array(GoogleSheetsActiveStep).optional(),
 });
 export type GoogleSheetsActiveProfile = z.infer<typeof GoogleSheetsActiveProfile>;
+export const GoogleSheetsQueuedJob = z.object({
+  id: z.string(),
+  linkId: z.string(),
+  kind: z.enum(['post_schedule', 'post_records', 'metrics']),
+  title: z.string(),
+  carrier: z.enum(['chrome', 'bluestacks']),
+  targetId: z.string(),
+  deviceLabel: z.string(),
+  accountName: z.string().optional(),
+  status: z.string(),
+  progress: z.string().optional(),
+  resourceCode: z.string().optional(),
+});
+export type GoogleSheetsQueuedJob = z.infer<typeof GoogleSheetsQueuedJob>;
 export const GoogleSheetsOverview = z.object({
   auth: GoogleAuthStatus,
   imageHost: SheetImageHostStatus,
@@ -301,6 +349,7 @@ export const GoogleSheetsOverview = z.object({
   runningScheduleCount: NonNegInt,
   runningRecordsCount: NonNegInt,
   activeProfiles: z.array(GoogleSheetsActiveProfile).default([]),
+  queuedJobs: z.array(GoogleSheetsQueuedJob).optional(),
 });
 export type GoogleSheetsOverview = z.infer<typeof GoogleSheetsOverview>;
 export const LibraryImportMode = z.enum(['incremental', 'overwrite']);
@@ -333,6 +382,21 @@ export function parseGoogleSpreadsheetUrl(raw: string) {
           gid: gidParam && /^\d+$/.test(gidParam) ? Number(gidParam) : null,
         }
       : null;
+  } catch {
+    return null;
+  }
+}
+export function parseGoogleDriveFolderId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^[A-Za-z0-9_-]{10,120}$/.test(trimmed)) return trimmed;
+  try {
+    const u = new URL(trimmed);
+    const folderMatch = /\/folders\/([A-Za-z0-9_-]{10,120})/i.exec(u.pathname);
+    if (folderMatch?.[1]) return folderMatch[1];
+    const qId = u.searchParams.get('id')?.trim();
+    if (qId && /^[A-Za-z0-9_-]{10,120}$/.test(qId)) return qId;
+    return null;
   } catch {
     return null;
   }

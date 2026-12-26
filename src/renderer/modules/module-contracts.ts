@@ -16,7 +16,14 @@ export type FeatureModuleId =
   | 'bluestacks-page-bumper'
   | 'bluestacks-group-inviter'
   | 'window-layout'
-  | 'records';
+  | 'records'
+  | 'plugin-hub'
+  | 'plugin-manager'
+  | `plugin:${string}`;
+export type FeatureNavIconId = Exclude<
+  FeatureModuleId,
+  'plugin-hub' | 'plugin-manager' | `plugin:${string}`
+>;
 export type SheetsModuleId = 'sheets-schedule' | 'sheets-records';
 export type StepBudget = z.infer<typeof TaskStepBudget>;
 export interface ProfileActivityDescriptor {
@@ -39,10 +46,10 @@ export interface ProfileActivityDescriptor {
 }
 export interface FeatureNavItem {
   id: FeatureModuleId;
-  group: 'control' | 'automation' | 'bluestacks' | 'sheets' | 'monitor';
+  group: 'control' | 'automation' | 'bluestacks' | 'sheets' | 'monitor' | 'plugins';
   title: string;
   tooltip?: string | undefined;
-  icon: FeatureModuleId;
+  icon: FeatureNavIconId;
   runningCount?: number | undefined;
   badgeCount?: number | undefined;
   badgeTone?: 'run' | 'warn' | 'err' | 'ok' | undefined;
@@ -76,6 +83,8 @@ export const BREADCRUMB_LABELS: Record<string, string> = {
   'bluestacks-group-inviter': '蓝蝶小组邀请人',
   'window-layout': '窗口排版',
   records: '数据与记录',
+  'plugin-hub': '插件工具箱 · 主菜单',
+  'plugin-manager': '插件工具箱 · 插件管理与能力总线',
 };
 export function buildFeatureNavItems(p: {
   carrier?: 'browser' | 'bluestacks';

@@ -1,0 +1,365 @@
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+.afc-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  max-height: 100vh;
+  width: 100%;
+  max-width: 1360px;
+  min-width: 0;
+  margin: 0 auto;
+  padding: 10px 14px;
+  gap: 8px;
+  overflow: hidden;
+  box-sizing: border-box;
+  background: var(--bg, #111113);
+  color: var(--text, #f4f4f5);
+}
+
+.afc-shell *,
+.afc-shell *::before,
+.afc-shell *::after {
+  box-sizing: border-box;
+}
+
+.afc-top-dock {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.afc-top-dock .wb-svm-scroll {
+  max-height: 140px;
+}
+
+@media (min-height: 760px) {
+  .afc-top-dock .wb-svm-scroll {
+    max-height: 176px;
+  }
+}
+
+@media (max-height: 640px) {
+  .afc-top-dock .wb-svm-scroll {
+    max-height: 112px;
+  }
+}
+
+.afc-mono {
+  font-family: var(--font-mono, 'JetBrains Mono', Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.afc-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 2px;
+}
+
+.afc-scroll > * {
+  flex: 0 0 auto;
+}
+
+.afc-status-strip {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--rail, #141417);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+}
+
+.afc-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.afc-model-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.afc-model-bar .afc-hint {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.afc-model-select {
+  min-width: 150px;
+  max-width: 240px;
+  width: auto;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.afc-thinking-select {
+  min-width: 82px;
+  max-width: 108px;
+  width: auto;
+  height: 26px;
+  padding: 0 6px;
+  font-size: 12px;
+}
+
+.afc-model-bar .wb-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.afc-section {
+  background: var(--surface, #18181b);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  border-radius: 6px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.afc-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.afc-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text, #f4f4f5);
+}
+
+.afc-hint {
+  font-size: 11.5px;
+  color: var(--text-3, #71717a);
+}
+
+.afc-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2, #a1a1aa);
+  margin-bottom: 4px;
+}
+
+.afc-field {
+  min-width: 0;
+}
+
+.afc-url-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.afc-url-row .wb-input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.afc-catalog-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 150px 135px auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.afc-catalog-preview {
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--rail, #141417);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  font-size: 11.5px;
+  color: var(--text-2, #a1a1aa);
+  word-break: break-word;
+}
+
+.afc-grid-cols {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.afc-grid-filters {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.afc-grid-rows {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.afc-grid-adv {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+@media (max-width: 1100px) {
+  .afc-grid-cols,
+  .afc-grid-filters,
+  .afc-grid-rows,
+  .afc-grid-adv {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .afc-catalog-row {
+    grid-template-columns: minmax(0, 1fr) 130px 120px auto;
+  }
+}
+
+@media (max-width: 700px) {
+  .afc-grid-cols,
+  .afc-grid-filters,
+  .afc-grid-rows,
+  .afc-grid-adv,
+  .afc-catalog-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.afc-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 33px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  background: var(--rail, #141417);
+  font-size: 12px;
+  color: var(--text, #f4f4f5);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.afc-check input {
+  accent-color: var(--brand, #2e9b77);
+}
+
+.afc-banner {
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: 1px solid var(--line);
+  word-break: break-word;
+}
+
+.afc-banner-ok {
+  background: var(--ok-soft);
+  color: #6ee7b7;
+  border-color: rgba(52, 168, 127, 0.3);
+}
+.afc-banner-warn {
+  background: var(--warn-soft);
+  color: #fcd34d;
+  border-color: rgba(201, 138, 46, 0.3);
+}
+.afc-banner-err {
+  background: var(--err-soft);
+  color: #fca5a5;
+  border-color: rgba(207, 75, 75, 0.35);
+}
+
+.afc-progress-box {
+  flex: 0 0 auto;
+  background: var(--rail, #141417);
+  border: 1px solid var(--line-strong, rgba(255, 255, 255, 0.14));
+  border-radius: 6px;
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.28);
+}
+
+.afc-track {
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.afc-fill {
+  height: 100%;
+  background: var(--brand, #2e9b77);
+  transition: width 220ms ease;
+}
+
+.afc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.afc-exc-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line);
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.afc-exc-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 2px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.afc-btn-xs {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.afc-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

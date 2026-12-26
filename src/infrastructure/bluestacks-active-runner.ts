@@ -2,7 +2,11 @@ import type {
   BluestacksActiveRunnerPort,
   BluestacksActiveStepParam,
 } from '../application/bluestacks/bs-types.js';
-import { resolveEffectiveBsAccountId, type BluestacksInstance } from '../shared/bluestacks.js';
+import {
+  bluestacksDisplayTitle,
+  resolveEffectiveBsAccountId,
+  type BluestacksInstance,
+} from '../shared/bluestacks.js';
 import {
   createScreenOps,
   returnToFbLiteHome,
@@ -198,7 +202,7 @@ export class BluestacksActiveRunner {
           const targetCount =
             step.sourceMode === 'resource-table' ? Math.max(1, step.count ?? 1) : 1;
           const accountId = resolveEffectiveBsAccountId(inst);
-          const accountName = inst.accountName || inst.displayName || '';
+          const accountName = inst.accountName || bluestacksDisplayTitle(inst) || '';
           for (let pubIdx = 0; pubIdx < targetCount; pubIdx++) {
             if (callbacks.checkRiskLimit) {
               const cap = await callbacks.checkRiskLimit('post');

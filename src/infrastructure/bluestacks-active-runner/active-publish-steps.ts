@@ -69,6 +69,34 @@ export interface VerifyPublishOutcomeOpts {
   onHomeUnconfirmed?: () => Promise<boolean>;
 }
 
+async function abortOnAbnormalScreen(
+  ops: ScreenOps,
+  xml: Awaited<ReturnType<ScreenOps['xml']>>,
+  png: Buffer,
+  abortLabel: string,
+): Promise<void> {
+  const detail =
+    typeof ops.abnormalDetail === 'function'
+      ? await ops.abnormalDetail(xml, png)
+      : await ops
+          .abnormal(xml, png)
+          .then((state) => (state ? { state, reason: '', ocrText: '', png } : null));
+  if (!detail) return;
+  const fallbackMsg = `账号异常 (${detail.state})，已中止${abortLabel}`;
+  if (typeof ops.reportAbnormalAndThrow === 'function') {
+    await ops.reportAbnormalAndThrow(detail.state, detail.reason || fallbackMsg, {
+      xml,
+      png: detail.png ?? png,
+      ...(detail.ocrText ? { ocrText: detail.ocrText } : {}),
+      stage: 'active-abnormal',
+    });
+  }
+  await ops.captureFailureEvidence?.('active-abnormal', detail.reason || fallbackMsg, {
+    xml,
+    png: detail.png ?? png,
+  });
+  throw new Error(fallbackMsg);
+}
 export async function verifyPublishOutcome(
   ops: ScreenOps,
   opts: VerifyPublishOutcomeOpts,
@@ -76,8 +104,7 @@ export async function verifyPublishOutcome(
   for (const deadline = Date.now() + opts.timeoutMs; Date.now() < deadline;) {
     await ops.wait(1200);
     const { xml: afterXml, png: afterPng } = await ops.capture();
-    const abn = await ops.abnormal(afterXml, afterPng);
-    if (abn) throw new Error(`账号异常 (${abn})，已中止${opts.abortLabel}`);
+    await abortOnAbnormalScreen(ops, afterXml, afterPng, opts.abortLabel);
     const bodyText = (await ops.ocr(afterPng, makeCanonicalRect(0, 120, 900, 1480))).replace(
       /\s+/g,
       '',
@@ -94,14 +121,7 @@ export async function verifyPublishOutcome(
     if (detectHomeTabBar(afterXml)) {
       await ops.wait(opts.homeWaitMs);
       const { xml: homeXml, png: homePng } = await ops.capture();
-      const homeAbn = await ops.abnormal(homeXml, homePng);
-      if (homeAbn) {
-        await ops.captureFailureEvidence?.('active-abnormal', `账号异常: ${homeAbn}`, {
-          xml: homeXml,
-          png: homePng,
-        });
-        throw new Error(`账号异常 (${homeAbn})，已中止${opts.abortLabel}核验`);
-      }
+      await abortOnAbnormalScreen(ops, homeXml, homePng, `${opts.abortLabel}核验`);
       const homeText = (await ops.ocr(homePng, opts.homeRect)).replace(/\s+/g, '');
       if (POST_ERROR_OCR_RE.test(homeText)) {
         await ops.captureFailureEvidence?.('active-publish-err', opts.errReason, {
@@ -559,8 +579,7 @@ export async function runPostOrStoryStep(
           onHomeUnconfirmed: async () => {
             const ownProf = await ops.openOwnProfileTimeline?.().catch(() => null);
             if (!ownProf) return false;
-            const abn = await ops.abnormal(ownProf.xml, ownProf.png);
-            if (abn) throw new Error(`账号异常 (${abn})，已中止时间线核验`);
+            await abortOnAbnormalScreen(ops, ownProf.xml, ownProf.png, '时间线核验');
             const profText = (
               await ops.ocr(ownProf.png, makeCanonicalRect(0, 120, 900, 1480))
             ).replace(/\s+/g, '');

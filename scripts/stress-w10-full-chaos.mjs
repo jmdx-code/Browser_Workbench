@@ -80,20 +80,12 @@ async function runStorm1() {
         groupFallbackToDirect: false,
         pageBumpMode: 'direct',
         pageFallbackToDirect: false,
-        useSeparatePageComments: true,
         commentPool: ['GC1', 'GC2', 'GC3'],
-        pageCommentPool: ['PC1', 'PC2', 'PC3'],
         bumperSettings: {
           maxLikesPerPost: 9,
           likeProbability: 88,
           consumeCommentOnUse: true,
           shareToStoryProbability: 17,
-        },
-        pageBumperSettings: {
-          maxLikesPerPost: 6,
-          likeProbability: 92,
-          consumeCommentOnUse: true,
-          shareToStoryProbability: 23,
         },
       },
     });
@@ -159,7 +151,7 @@ async function runStorm1() {
           Promise.resolve().then(() =>
             repo.updateLink({
               id: rec.id,
-              recordsConfig: { pageCommentPool: [`PC-${i}`, 'PC-TAIL'] },
+              recordsConfig: { bumperSettings: { likeProbability: 75 + (i % 20) } },
             }),
           ),
         );
@@ -195,11 +187,8 @@ async function runStorm1() {
     assert.equal(finalRec.recordsConfig.groupFallbackToDirect, false);
     assert.equal(finalRec.recordsConfig.pageBumpMode, 'direct');
     assert.equal(finalRec.recordsConfig.pageFallbackToDirect, false);
-    assert.equal(finalRec.recordsConfig.useSeparatePageComments, true);
     assert.equal(finalRec.recordsConfig.bumperSettings.maxLikesPerPost, 9);
     assert.equal(finalRec.recordsConfig.bumperSettings.shareToStoryProbability, 17);
-    assert.equal(finalRec.recordsConfig.pageBumperSettings.maxLikesPerPost, 6);
-    assert.equal(finalRec.recordsConfig.pageBumperSettings.shareToStoryProbability, 23);
 
     assert.ok(finalSched?.scheduleConfig);
     assert.equal(finalSched.scheduleConfig.enabled, true);
@@ -339,7 +328,6 @@ async function runStorm3() {
       recordsConfig: {
         enabled: true,
         bumperSettings: { shareToStoryProbability: 0, maxLikesPerPost: 25 },
-        pageBumperSettings: { shareToStoryProbability: 45, maxLikesPerPost: 15 },
       },
     });
     await store1.close();
@@ -389,8 +377,8 @@ async function runStorm3() {
     try {
       const ro = new DatabaseSync(dbPath, { readOnly: true });
       try {
-        assert.equal(ro.prepare('PRAGMA user_version').get().user_version, 65);
-        assert.equal(workspaceSchemaVersion, 65);
+        assert.equal(ro.prepare('PRAGMA user_version').get().user_version, workspaceSchemaVersion);
+        assert.ok(workspaceSchemaVersion >= 65);
         assert.deepEqual(ro.prepare('PRAGMA foreign_key_check').all(), []);
       } finally {
         ro.close();
@@ -411,15 +399,13 @@ async function runStorm3() {
       assert.equal(bs.riskLimitSettings.dailyMaxStoryShares, 5);
       assert.deepEqual(bs.riskLimitSettings.perInstanceOverrides[bsOv], { dailyMaxBumps: 18 });
       assert.equal(bs.bumperSettings.shareToStoryProbability, 10);
-      assert.equal(bs.pageBumperSettings.shareToStoryProbability, 10);
 
       assert.equal(store3.groupInviter.getSettings().invitesPerGroup, 50);
       assert.equal(store3.groupBumper.settings().shareToStoryProbability, 10);
-      assert.equal(store3.groupBumper.pageSettings().shareToStoryProbability, 22);
+      assert.equal(store3.groupBumper.pageSettings().shareToStoryProbability, 10);
 
       const recAfter = store3.googleSheets.getLink(rec.id);
       assert.equal(recAfter?.recordsConfig?.bumperSettings.shareToStoryProbability, 10);
-      assert.equal(recAfter?.recordsConfig?.pageBumperSettings.shareToStoryProbability, 45);
     } finally {
       await store3.close();
     }
@@ -451,18 +437,9 @@ async function runStorm4() {
         groupFallbackToDirect: false,
         pageBumpMode: 'page_timeline',
         pageFallbackToDirect: true,
-        useSeparatePageComments: true,
         commentPool: ['Grp1', 'Grp2', 'Grp3'],
-        pageCommentPool: ['Pg1', 'Pg2'],
         bumperSettings: {
           maxLikesPerPost: 3,
-          dailyMaxLikesPerAccount: 100,
-          maxConcurrentProfiles: 20,
-          maxPostAgeHours: 72,
-        },
-        pageBumperSettings: {
-          maxLikesPerPost: 2,
-          dailyMaxLikesPerAccount: 100,
           maxConcurrentProfiles: 20,
           maxPostAgeHours: 72,
         },
@@ -563,13 +540,11 @@ async function runStorm4() {
         publishScheduledMaterial: async () => ({ postedCount: 0, timelinePosted: false }),
         bumpDirectPosts: async (input) => {
           assert.equal(input.settings.maxLikesPerPost, 3);
-          assert.equal(input.pageSettings?.maxLikesPerPost, 2);
           assert.equal(input.groupBumpMode, 'time_sort');
           assert.equal(input.groupFallbackToDirect, false);
           assert.equal(input.pageBumpMode, 'page_timeline');
           assert.equal(input.pageFallbackToDirect, true);
-          assert.equal(input.useSeparatePageComments, true);
-          assert.deepEqual(input.pageCommentPool, ['Pg1', 'Pg2']);
+          assert.deepEqual(input.commentPool, ['Grp1', 'Grp2', 'Grp3']);
           const out = [];
           for (let idx = 0; idx < input.posts.length; idx++) {
             const p = input.posts[idx];
@@ -619,8 +594,7 @@ async function runStorm4() {
 
     for (let i = 0; i < 30; i++) {
       const code = `S4-${String(i).padStart(2, '0')}`;
-      const isPage = i % 2 === 1;
-      const cap = isPage ? 2 : 3;
+      const cap = 3;
       const stored = repo.getRecordPost(rec.id, code);
       assert.ok(stored);
       assert.ok(

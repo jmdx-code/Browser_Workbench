@@ -69,6 +69,12 @@ export class FeatureExecutionRegistry {
   }
   register = (participant: FeatureExecutionParticipant) =>
     void this.items.set(participant.id, participant);
+  unregister(id: string): void {
+    this.items.delete(id);
+    for (const [profileId, holder] of this.reservations.entries()) {
+      if (holder === id) this.reservations.delete(profileId);
+    }
+  }
   hasParticipant = (id: string) => this.items.has(id);
   participants = (): readonly FeatureExecutionParticipant[] => [...this.items.values()];
   isProfileBusy = (profileId: string, excludeModuleId?: string | readonly string[]) =>

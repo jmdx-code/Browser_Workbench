@@ -523,7 +523,11 @@ test('W5 Bumper: long-press reaction inspects likeBounds (no self-unlike), XML c
       'page',
     );
     const logs = store.groupBumper.logs('', 10, Date.now() + 1000, '\uffff', 'page');
-    assert.equal(logs.length, 1, 'Shifted same post must hash to identical fallback postId');
+    assert.equal(
+      logs.length,
+      0,
+      'Missing-link post must be skipped without synthesizing a fallback postId',
+    );
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -1031,6 +1035,7 @@ test('extractNumericFbIdFromUrl & resolveProfileShareUrl parse actor URLs and re
     assert.equal(negRedirect.numericId, null);
     assert.match(negRedirect.resolvedUrl, /\/groups\/947494681288203\/$/);
   } finally {
+    srv.closeAllConnections();
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });
@@ -1038,8 +1043,20 @@ test('extractNumericFbIdFromUrl & resolveProfileShareUrl parse actor URLs and re
 test('Hook 2 (ensureReadyAndLoggedIn / syncCurrentIdentityIfNeeded) backfills missing numeric ID, detects 4-vs-5 tab drift, and verifies menu name', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'wb-hook2-'));
   const store = await WorkspaceStore.open(path.join(dir, 'workspace.sqlite'));
-  const tcpSrv = net.createServer();
-  await new Promise<void>((resolve) => tcpSrv.listen(0, '127.0.0.1', resolve));
+  const tcpSockets = new Set<net.Socket>();
+  const tcpSrv = net.createServer((sock) => {
+    tcpSockets.add(sock);
+    sock.on('close', () => tcpSockets.delete(sock));
+  });
+  let mgr: BluestacksDeviceManager | null = null;
+  for (let i = 0; i < 16; i += 1) {
+    const p = 25000 + Math.floor(Math.random() * 20000);
+    const ok = await new Promise<boolean>((resolve) => {
+      tcpSrv.once('error', () => resolve(false));
+      tcpSrv.listen(p, '127.0.0.1', () => resolve(true));
+    });
+    if (ok) break;
+  }
   try {
     const addr = tcpSrv.address();
     const adbPort = typeof addr === 'object' && addr ? addr.port : 5599;
@@ -1123,7 +1140,7 @@ test('Hook 2 (ensureReadyAndLoggedIn / syncCurrentIdentityIfNeeded) backfills mi
         return Buffer.from('package:com.facebook.lite\n');
       if (joined.includes('pm list packages android')) return Buffer.from('package:android\n');
       if (joined.includes('wm size')) return Buffer.from('Physical size: 900x1600\n');
-      if (joined.includes('ro.build.version.sdk')) return Buffer.from('30\n');
+      if (joined.includes('ro.build.version.sdk')) return Buffer.from('28\n');
       if (joined.includes('dumpsys package com.facebook.lite'))
         return Buffer.from('versionName=431.0.0.1\n');
       if (joined.includes('am start')) {
@@ -1159,7 +1176,7 @@ test('Hook 2 (ensureReadyAndLoggedIn / syncCurrentIdentityIfNeeded) backfills mi
       close: () => {},
     };
 
-    const mgr = new BluestacksDeviceManager(store.bluestacks, ocr, undefined, {
+    mgr = new BluestacksDeviceManager(store.bluestacks, ocr, undefined, {
       adbPath: 'mock-adb',
       runProc,
     });
@@ -1242,6 +1259,8 @@ test('Hook 2 (ensureReadyAndLoggedIn / syncCurrentIdentityIfNeeded) backfills mi
     assert.equal(deepLinkHomeCalls, 1);
     assert.equal(changedMenu.accountName, 'Page B');
   } finally {
+    mgr?.dispose();
+    for (const sock of tcpSockets) sock.destroy();
     await new Promise<void>((resolve) => tcpSrv.close(() => resolve()));
     store.close();
     await rm(dir, { recursive: true, force: true });

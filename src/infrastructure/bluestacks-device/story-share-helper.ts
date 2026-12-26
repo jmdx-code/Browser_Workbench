@@ -24,7 +24,7 @@ export const STORY_SHARE_CTA_RE =
 export const STORY_SHARING_PROGRESS_RE =
   /正在分享|正在发布|正在發佈|正在上传|正在上傳|sharingtostory|sharingphoto|sharingpost|addingtoyourstory/i;
 export const SHARE_TO_STORY_OPTION_RE =
-  /^(?:快拍|限時動態|限时动态|story|yourstory)$|分享到快拍|分享到你的快拍|分享到限時動態|新增到限時動態|shareto[Yy]?our[Ss]?tory|sharetostory|yourstory|addtostory|添加到快拍/i;
+  /快拍|限時動態|限时动态|shareto(?:your)?story|addto(?:your)?story|yourstory|(?:^|[^a-z])story(?:[^a-z]|$)|ဇာတ်လမ်း|စတိုရီ|tincủabạn|thêmvàotin|สตอรี่/i;
 export const SHARE_MORE_OPTIONS_RE =
   /更多选项|更多選項|分享选项|分享選項|moreoptions|shareoptions|^(?:更多|more)$/i;
 export type StoryShareState = {
@@ -70,6 +70,15 @@ export async function trySharePostToStory(input: TrySharePostToStoryInput): Prom
   };
   await ops.tap(shareBounds.cx, shareBounds.cy, 1400);
   const { xml: sheetXml, png: sheetPng } = await ops.capture();
+  let latestSheetXml: LiteXmlNode | null = sheetXml;
+  let latestSheetPng: Buffer = sheetPng;
+  const observedCandidates = new Map<string, { label: string; bounds: RectBounds }>();
+  const recordCandidate = (bounds: RectBounds, label: string) => {
+    const key = `${bounds.x1},${bounds.y1},${bounds.x2},${bounds.y2}`;
+    const clean = label.trim().slice(0, 48);
+    const prev = observedCandidates.get(key);
+    if (!prev || (!prev.label && clean)) observedCandidates.set(key, { label: clean, bounds });
+  };
   const resolveSheetSearchRoot = (sXml: LiteXmlNode | null): LiteXmlNode | null => {
     if (!sXml) return null;
     const allNodes = flattenLiteNodes(sXml).filter(
@@ -77,7 +86,7 @@ export async function trySharePostToStory(input: TrySharePostToStoryInput): Prom
         n !== sXml &&
         n.bounds.y1 >= 250 &&
         n.bounds.y2 <= 1600 &&
-        n.bounds.w >= 760 &&
+        n.bounds.w >= 700 &&
         !(n.bounds.y1 <= 40 && n.bounds.h >= 1450),
     );
     const fullSheetContainers = allNodes.filter((n) => n.bounds.h >= 600 && n.bounds.y2 >= 1300);
@@ -97,31 +106,35 @@ export async function trySharePostToStory(input: TrySharePostToStoryInput): Prom
     const wideCands = filterClickableNodes(
       searchRoot,
       (n) =>
-        n.bounds.y1 >= 520 &&
+        n.bounds.y1 >= 420 &&
         n.bounds.y2 <= 1580 &&
-        n.bounds.w >= 300 &&
+        n.bounds.w >= 260 &&
         n.bounds.h >= 36 &&
-        n.bounds.h <= 170,
+        n.bounds.h <= 220,
       (a, b) => b.bounds.y1 - a.bounds.y1 || a.bounds.x1 - b.bounds.x1,
     ).slice(0, 20);
-    const wideHit =
-      wideCands.find((n) => matchesText(`${n.text} ${n.contentDesc}`)) ??
-      (await ops.findOcr(sPng, wideCands, pattern))?.node ??
-      null;
-    if (wideHit) return wideHit;
+    for (const n of wideCands) recordCandidate(n.bounds, `${n.text} ${n.contentDesc}`);
+    const wideXmlHit = wideCands.find((n) => matchesText(`${n.text} ${n.contentDesc}`));
+    if (wideXmlHit) return wideXmlHit;
+    const wideOcrHit = await ops.findOcr(sPng, wideCands, pattern);
+    if (wideOcrHit) {
+      recordCandidate(wideOcrHit.node.bounds, wideOcrHit.text);
+      return wideOcrHit.node;
+    }
     const tileCands = filterClickableNodes(
       searchRoot,
       (n) =>
-        n.bounds.y1 >= 650 &&
+        n.bounds.y1 >= 440 &&
         n.bounds.y2 <= 1580 &&
-        n.bounds.w >= 70 &&
-        n.bounds.w <= 300 &&
-        n.bounds.h >= 55 &&
-        n.bounds.h <= 280,
+        n.bounds.w >= 56 &&
+        n.bounds.w <= 340 &&
+        n.bounds.h >= 44 &&
+        n.bounds.h <= 300,
       (a, b) => b.bounds.y1 - a.bounds.y1 || a.bounds.x1 - b.bounds.x1,
-    ).slice(0, 20);
+    ).slice(0, 24);
     for (const tile of tileCands) {
       const xmlTxt = `${tile.text} ${tile.contentDesc}`.replace(/\s+/g, '');
+      recordCandidate(tile.bounds, xmlTxt);
       if (xmlTxt && pattern.test(xmlTxt)) return tile;
       const ocrRects =
         tile.bounds.h <= 145
@@ -130,22 +143,53 @@ export async function trySharePostToStory(input: TrySharePostToStoryInput): Prom
                 Math.max(0, tile.bounds.x1 - 28),
                 tile.bounds.y1,
                 Math.min(900, tile.bounds.x2 + 28),
-                Math.min(1590, tile.bounds.y2 + 82),
+                Math.min(1590, tile.bounds.y2 + 90),
               ),
             ]
           : [
               makeCanonicalRect(
                 Math.max(0, tile.bounds.x1 - 28),
-                tile.bounds.y1 + Math.round(tile.bounds.h * 0.52),
+                tile.bounds.y1 + Math.round(tile.bounds.h * 0.5),
                 Math.min(900, tile.bounds.x2 + 28),
-                Math.min(1590, tile.bounds.y2 + 40),
+                Math.min(1590, tile.bounds.y2 + 44),
               ),
               tile.bounds,
             ];
       for (const rect of ocrRects) {
         const ocrTxt = (await ops.ocr(sPng, rect).catch(() => '')).replace(/\s+/g, '');
+        if (ocrTxt) recordCandidate(tile.bounds, ocrTxt);
         if (ocrTxt && pattern.test(ocrTxt)) return tile;
       }
+    }
+    return null;
+  };
+  const findHorizontalCarouselY = (sXml: LiteXmlNode | null): number | null => {
+    const searchRoot = resolveSheetSearchRoot(sXml);
+    if (!searchRoot) return null;
+    const horiz = flattenLiteNodes(searchRoot).find(
+      (n) =>
+        (n.className.includes('HorizontalScrollView') ||
+          (n.className.includes('RecyclerView') && n.bounds.h <= 420)) &&
+        n.bounds.y1 >= 440 &&
+        n.bounds.y2 <= 1560 &&
+        n.bounds.w >= 500 &&
+        n.bounds.h >= 70 &&
+        n.bounds.h <= 420,
+    );
+    if (horiz) return horiz.bounds.cy;
+    const rowTiles = filterClickableNodes(
+      searchRoot,
+      (n) =>
+        n.bounds.y1 >= 520 &&
+        n.bounds.y2 <= 1540 &&
+        n.bounds.w >= 56 &&
+        n.bounds.w <= 320 &&
+        n.bounds.h >= 55 &&
+        n.bounds.h <= 280,
+    );
+    for (const anchor of rowTiles) {
+      const sameRow = rowTiles.filter((t) => Math.abs(t.bounds.cy - anchor.bounds.cy) <= 45);
+      if (sameRow.length >= 3) return anchor.bounds.cy;
     }
     return null;
   };
@@ -188,16 +232,59 @@ export async function trySharePostToStory(input: TrySharePostToStoryInput): Prom
   let storyOption =
     prefetchedStoryOption ?? (await findSheetOption(sheetXml, sheetPng, SHARE_TO_STORY_OPTION_RE));
   if (!storyOption) {
-    const moreOption =
-      prefetchedMoreOption ?? (await findSheetOption(sheetXml, sheetPng, SHARE_MORE_OPTIONS_RE));
-    if (moreOption) {
-      await ops.tap(moreOption.bounds.cx, moreOption.bounds.cy, 1500);
-      const { xml: subXml, png: subPng } = await ops.capture();
-      storyOption = await findSheetOption(subXml, subPng, SHARE_TO_STORY_OPTION_RE);
+    const carouselY = findHorizontalCarouselY(latestSheetXml);
+    if (carouselY !== null) {
+      for (let swipeIdx = 0; swipeIdx < 2 && !storyOption; swipeIdx++) {
+        await ops.swipe(780, carouselY, 140, carouselY, 360, 900);
+        ({ xml: latestSheetXml, png: latestSheetPng } = await ops.capture());
+        storyOption = await findSheetOption(
+          latestSheetXml,
+          latestSheetPng,
+          SHARE_TO_STORY_OPTION_RE,
+        );
+      }
     }
   }
   if (!storyOption) {
-    emitStoryOutcome(false, 'story_option_not_found');
+    const moreOption =
+      prefetchedMoreOption ??
+      (await findSheetOption(latestSheetXml, latestSheetPng, SHARE_MORE_OPTIONS_RE));
+    if (moreOption) {
+      await ops.tap(moreOption.bounds.cx, moreOption.bounds.cy, 1500);
+      ({ xml: latestSheetXml, png: latestSheetPng } = await ops.capture());
+      storyOption = await findSheetOption(latestSheetXml, latestSheetPng, SHARE_TO_STORY_OPTION_RE);
+      if (!storyOption) {
+        const subRoot = resolveSheetSearchRoot(latestSheetXml);
+        const canScrollSub =
+          subRoot !== null &&
+          flattenLiteNodes(subRoot).some(
+            (n) =>
+              (n.scrollable || n.className.includes('RecyclerView')) &&
+              n.bounds.y1 >= 400 &&
+              n.bounds.y2 <= 1560 &&
+              n.bounds.h >= 240,
+          );
+        if (canScrollSub) {
+          await ops.swipe(450, 1280, 450, 760, 380, 900);
+          ({ xml: latestSheetXml, png: latestSheetPng } = await ops.capture());
+          storyOption = await findSheetOption(
+            latestSheetXml,
+            latestSheetPng,
+            SHARE_TO_STORY_OPTION_RE,
+          );
+        }
+      }
+    }
+  }
+  if (!storyOption) {
+    const candidates = [...observedCandidates.values()].slice(0, 12);
+    devDiag.emit('WARN', 'TASK_RUNNER', 'STORY_SHARE_CANDIDATES', {
+      data: {
+        candidateCount: candidates.length,
+        candidates,
+      },
+    });
+    emitStoryOutcome(false, 'story_option_not_found', { candidateCount: candidates.length });
     await dismissShareOverlay();
     return false;
   }

@@ -1,13 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import type { BluestacksPosterRunnerPort } from '../application/bluestacks/bs-types.js';
 import {
+  bluestacksDisplayTitle,
   extractNumericFbIdFromUrl,
   isFacebookShareUrl,
+  isValidNumericBsAccountId,
+  nameSimilarity,
   resolveDisplayBsNumericId,
   resolveEffectiveBsAccountId,
   type BluestacksInstance,
 } from '../shared/bluestacks.js';
+import { devDiag } from '../shared/dev-diagnostics.js';
 import type { BumperTarget } from '../shared/group-bumper.js';
 import {
   canPosterMaterialUseColorBackground,
@@ -25,9 +30,14 @@ import {
   type ScreenOps,
 } from './bluestacks-device-manager.js';
 import {
+  compareAvatarToRegion,
+  comparePostMediaSimilarity,
+  computePostTextSimilarity,
   detectHomeTabBar,
   extractActionBars,
+  extractMediaVisualVariants,
   extractPostCards,
+  findGroupSortButtonNode,
   findJoinGroupButtonNode,
   findTextInputNode,
   flattenLiteNodes,
@@ -36,6 +46,7 @@ import {
   makeCanonicalRect,
   resolveSharePostUrl,
   signatureSimilarity,
+  type LitePostCard,
   type LiteXmlNode,
   type OcrRecognizer,
 } from './bluestacks-vision.js';
@@ -45,11 +56,34 @@ const PENDING_APPROVAL_RE =
   /待审核|待審核|等待管理员审核|等待管理員審核|submittedforapproval|pendingapproval|postispending|adminapproval|စိစစ်|ခွင့်ပြု|ဆိုင်းငံ့|chờphêduyệt|đangchờduyệt|รออนุมัติ/i;
 const POST_CONFIRM_TOAST_RE =
   /已发布|已發佈|已分享|分享成功|发布成功|發佈成功|posted|shared|yourpostisnowlive|postpublished|မျှဝေပြီး|တင်ပြီး|เผยแพร่แล้ว|แชร์แล้ว|đãđăng|đãchiasẻ/i;
-const RECENT_POST_RE = /刚刚|剛剛|justnow|1分钟前|1m\b|ယခုလေးတင်|vừaxong|เมื่อสักครู่/i;
+const RECENT_POST_RE =
+  /刚刚|剛剛|just\s*now|\bnow\b|[1-5]\s*分钟前|[1-5]\s*m\b|\d+\s*seconds?\s*ago|ယခုလေးတင်|vừa\s*xong|vừaxong|เมื่อสักครู่/i;
 const URL_IN_NODE_RE = /https?:\/\/(?:www\.|m\.|mbasic\.)?facebook\.com\/[^\s"'<>]+/i;
 export interface BluestacksPosterLogSink {
   recordPost(input: PosterLog): Promise<boolean> | boolean;
 }
+type AbnormalState = 'logged-out' | 'verification' | 'restricted';
+type AbnormalEvidence = {
+  xml?: LiteXmlNode | null;
+  png?: Buffer;
+  ocrText?: string;
+  stage?: string;
+};
+type AbnormalDeviceExt = BluestacksDeviceManager & {
+  reportAbnormalAccountState?: (
+    instanceId: string,
+    accountState: AbnormalState,
+    detailReason?: string,
+    evidence?: AbnormalEvidence,
+  ) => Promise<unknown>;
+};
+type ComposerSubmitOutcome = {
+  submitted: boolean;
+  pendingApproval?: boolean;
+  postId?: string;
+  postUrl?: string;
+  note?: string;
+};
 const matchNodeXmlOrOcr = async (
   ops: ScreenOps,
   png: Buffer,
@@ -68,11 +102,38 @@ export class BluestacksGroupPosterRunner {
     private readonly ocr: OcrRecognizer,
     private readonly logSink?: BluestacksPosterLogSink,
   ) {}
+  private async handleAbnormalDetected(
+    ops: ScreenOps,
+    instanceId: string,
+    state: AbnormalState,
+    stage: string,
+    message: string,
+    cached?: { xml?: LiteXmlNode | null; png?: Buffer; ocrText?: string },
+  ): Promise<never> {
+    await (this.devices as AbnormalDeviceExt)
+      .reportAbnormalAccountState?.(instanceId, state, message, { ...cached, stage })
+      .catch(() => null);
+    await ops.captureFailureEvidence?.(stage, message, cached);
+    throw new Error(message);
+  }
+  private async captureTopCardBaseline(
+    xml: LiteXmlNode | null,
+    png: Buffer,
+  ): Promise<Float32Array | null> {
+    const topCard = extractPostCards(xml)[0];
+    if (!topCard) return null;
+    return getRegionSignature(png, topCard.cardBounds).catch(() => null);
+  }
+  private async readCardTimestampText(png: Buffer, ops: ScreenOps, card: LitePostCard) {
+    return this.ocr.recognizeShortLine
+      ? this.ocr.recognizeShortLine(png, card.header.timestampBounds).catch(() => '')
+      : ops.ocr(png, card.header.timestampBounds).catch(() => '');
+  }
   private async openGroupAndEnterComposer(
     ops: ScreenOps,
     group: BumperTarget,
     onStatus: (text: string) => void,
-  ): Promise<boolean> {
+  ): Promise<{ opened: boolean; preTopCardSig: Float32Array | null }> {
     onStatus(`正在进入小组 · ${group.name}`);
     let { xml, png } = await navigateInFbLite(
       ops,
@@ -82,12 +143,15 @@ export class BluestacksGroupPosterRunner {
     const joinBtn = findJoinGroupButtonNode(xml);
     if (joinBtn && (await isSolidBlueButton(png, joinBtn.bounds))) {
       const xmlJoinLabel = (joinBtn.text.trim() || joinBtn.contentDesc.trim()).replace(/\s+/g, '');
-      const joinLabel = xmlJoinLabel || (await ops.ocr(png, joinBtn.bounds));
-      if (
-        /加入|join|ပါဝင်|thamgia/i.test(joinLabel) &&
-        !/邀请|邀請|invite|已加入|joined|已申请|已申請|pending|访问|訪問|visit|ဖိတ်/i.test(
+      const joinLabel = (xmlJoinLabel || (await ops.ocr(png, joinBtn.bounds))).replace(/\s+/g, '');
+      const isExcludedJoin =
+        /邀请|邀請|invite|已加入|joined|已申请|已申請|pending|访问|訪問|visit|ဖိတ်/i.test(
           joinLabel,
-        )
+        );
+      if (
+        !isExcludedJoin &&
+        (/加入|j[o0]in|ပါဝင်|thamgia/i.test(joinLabel) ||
+          (!xmlJoinLabel && joinBtn.bounds.w >= 836))
       ) {
         onStatus(`正在自动加入小组 · ${group.name}`);
         await ops.tap(joinBtn.bounds.cx, joinBtn.bounds.cy, 2600);
@@ -106,7 +170,7 @@ export class BluestacksGroupPosterRunner {
           )
         ) {
           await ops.dismissDiscard().catch(() => null);
-          return false;
+          return { opened: false, preTopCardSig: null };
         }
       }
     }
@@ -140,18 +204,19 @@ export class BluestacksGroupPosterRunner {
         ),
         targetBar = hit ?? fallbackBar;
       if (targetBar) {
+        const preTopCardSig = await this.captureTopCardBaseline(xml, png);
         await ops.tap(targetBar.bounds.cx, targetBar.bounds.cy, 1800);
-        if (await ops.waitForComposerReady(8000)) return true;
+        if (await ops.waitForComposerReady(8000)) return { opened: true, preTopCardSig };
       }
       await ops.swipe(450, 960, 450, 560, 420, 1200);
       ({ xml, png } = await ops.capture());
     }
-    return false;
+    return { opened: false, preTopCardSig: null };
   }
   private async openOwnTimelineComposer(
     ops: ScreenOps,
     onStatus: (text: string) => void,
-  ): Promise<boolean> {
+  ): Promise<{ opened: boolean; preTopCardSig: Float32Array | null }> {
     onStatus('正在打开个人/专页时间线发帖框…');
     await navigateInFbLite(ops, 'home', { waitMs: 2200, inspectHealthy: true }).catch((e) => {
       if (e instanceof Error && e.message.startsWith('FB Lite 账号'))
@@ -160,7 +225,8 @@ export class BluestacksGroupPosterRunner {
     });
     await ops.tapHomeTab0(1500);
     const { xml, png } = await ops.capture();
-    if (findTextInputNode(xml)) return true;
+    const preTopCardSig = await this.captureTopCardBaseline(xml, png);
+    if (findTextInputNode(xml)) return { opened: true, preTopCardSig };
     const cands = filterClickableNodes(
       xml,
       (n) =>
@@ -183,11 +249,11 @@ export class BluestacksGroupPosterRunner {
       [420, 310] as [number, number],
     ]) {
       await ops.tap(x, y, 1800);
-      if (await ops.waitForComposerReady(14000)) return true;
+      if (await ops.waitForComposerReady(14000)) return { opened: true, preTopCardSig };
       if (detectHomeTabBar(await ops.xml()) === null) break;
     }
     if (detectHomeTabBar(await ops.xml()) === null) await ops.back(600);
-    return false;
+    return { opened: false, preTopCardSig: null };
   }
   private async attachNewestGalleryMedia(
     ops: ScreenOps,
@@ -201,21 +267,24 @@ export class BluestacksGroupPosterRunner {
     targetInfo: { isTimeline: boolean; groupId: string },
     ops: ScreenOps,
     signal: AbortSignal,
-  ) {
+    targetCard?: LitePostCard,
+  ): Promise<{ postId: string; postUrl: string; pendingApproval?: boolean } | null> {
     if (!xml) return null;
     const mode = targetInfo.isTimeline ? 'page' : 'group',
       tryResolve = (raw: string) =>
         isFacebookShareUrl(raw)
           ? resolveSharePostUrl(raw, targetInfo.groupId, mode).catch(() => null)
           : Promise.resolve(null);
-    for (const n of flattenLiteNodes(xml)) {
-      const m = URL_IN_NODE_RE.exec(`${n.text} ${n.contentDesc}`);
-      if (m?.[0]) {
-        const res = await tryResolve(m[0]);
-        if (res?.postUrl) return res;
+    if (!targetCard) {
+      for (const n of flattenLiteNodes(xml)) {
+        const m = URL_IN_NODE_RE.exec(`${n.text} ${n.contentDesc}`);
+        if (m?.[0]) {
+          const res = await tryResolve(m[0]);
+          if (res?.postUrl) return res;
+        }
       }
     }
-    const topMore = extractPostCards(xml)[0]?.header.moreMenuBounds;
+    const topMore = (targetCard ?? extractPostCards(xml)[0])?.header.moreMenuBounds;
     const rawClip =
       topMore && typeof this.devices.copyLinkFromMoreMenu === 'function'
         ? await this.devices
@@ -225,19 +294,312 @@ export class BluestacksGroupPosterRunner {
     const res = rawClip ? await tryResolve(rawClip) : null;
     return res?.postUrl ? res : null;
   }
-  private async fillAndSubmitComposer(
+  private async openOwnProfileTimelineWithFirstPost(ops: ScreenOps): Promise<{
+    xml: LiteXmlNode | null;
+    png: Buffer;
+  } | null> {
+    let prof = await ops.openOwnProfileTimeline?.().catch(() => null);
+    if (!prof) return null;
+    const hasOwnPostCard = (xml: LiteXmlNode | null) =>
+      extractPostCards(xml).some((c) => c.header.bounds.y1 >= 220);
+    for (let s = 0; s < 2 && !hasOwnPostCard(prof.xml); s++) {
+      await ops.swipe(450, 1120, 450, 560, 420, 1200);
+      prof = await ops.capture();
+    }
+    return prof;
+  }
+  private async verifyByCheckingLatestOwnPost(
     ops: ScreenOps,
+    inst: BluestacksInstance,
     material: PosterMaterial,
     targetInfo: { isTimeline: boolean; groupId: string },
+    preTopCardSig: Float32Array | null,
+    mediaRefVariants: Float32Array[] | null,
     signal: AbortSignal,
     onStatus: (text: string) => void,
-  ): Promise<{
-    submitted: boolean;
-    pendingApproval?: boolean;
-    postId?: string;
-    postUrl?: string;
-    note?: string;
-  }> {
+  ): Promise<
+    | { status: 'matched'; outcome: ComposerSubmitOutcome }
+    | { status: 'pending'; note: string }
+    | { status: 'error'; note: string }
+    | { status: 'none' }
+  > {
+    onStatus('未收到明确发布回执，正在主动回查最新贴文…');
+    const effectiveAccountId = resolveEffectiveBsAccountId(inst);
+    const accountName = (inst.accountName || bluestacksDisplayTitle(inst)).trim();
+    const captionTrimmed = material.caption.trim();
+    const captionCompactLen = captionTrimmed.replace(/\s+/g, '').length;
+    const inspectScreen = async (
+      xml: LiteXmlNode | null,
+      png: Buffer,
+    ): Promise<
+      | { status: 'matched'; outcome: ComposerSubmitOutcome }
+      | { status: 'pending'; note: string }
+      | { status: 'error'; note: string }
+      | { status: 'none' }
+    > => {
+      const abn = await ops.abnormal(xml, png);
+      if (abn) {
+        await this.handleAbnormalDetected(
+          ops,
+          inst.id,
+          abn,
+          'poster-abnormal',
+          `账号异常 (${abn})，已中止主动核验`,
+          { xml, png },
+        );
+      }
+      const screenCompact = (
+        await ops.ocr(png, makeCanonicalRect(0, 120, 900, 1480)).catch(() => '')
+      ).replace(/\s+/g, '');
+      if (POST_ERROR_OCR_RE.test(screenCompact)) {
+        return { status: 'error', note: '该小组发帖受限或发布失败' };
+      }
+      if (!targetInfo.isTimeline && PENDING_APPROVAL_RE.test(screenCompact)) {
+        return { status: 'pending', note: '已提交（等待小组管理员审核）' };
+      }
+      const cards = extractPostCards(xml).slice(0, 2);
+      for (const card of cards) {
+        let notSamePreTopCard = true;
+        if (preTopCardSig) {
+          const curSig = await getRegionSignature(png, card.cardBounds).catch(() => null);
+          if (curSig && signatureSimilarity(preTopCardSig, curSig) >= 0.96) {
+            notSamePreTopCard = false;
+            continue;
+          }
+        }
+        const tsText = await this.readCardTimestampText(png, ops, card);
+        const isRecent = RECENT_POST_RE.test(tsText.trim());
+        let authorMatched = targetInfo.isTimeline;
+        if (!targetInfo.isTimeline) {
+          const headerOcr = await ops.ocr(png, card.header.authorNameBounds).catch(() => '');
+          const nameSim = accountName ? nameSimilarity(headerOcr, accountName) : 0;
+          const avatarSim = inst.avatarUrl
+            ? await compareAvatarToRegion(png, card.header.avatarBounds, inst.avatarUrl).catch(
+                () => 0,
+              )
+            : 0;
+          authorMatched = nameSim >= 0.5 || avatarSim >= 0.68;
+          if (!authorMatched) continue;
+        }
+        const bodyTop = card.header.bounds.y2;
+        const bodyBot = card.actionBar ? card.actionBar.y1 : card.cardBounds.y2;
+        const bodyRect = makeCanonicalRect(0, bodyTop, 900, Math.max(bodyTop + 24, bodyBot));
+        const bodyOcr = captionTrimmed ? await ops.ocr(png, bodyRect).catch(() => '') : '';
+        const captionSim = captionTrimmed ? computePostTextSimilarity(captionTrimmed, bodyOcr) : 0;
+        const mediaRect = makeCanonicalRect(20, bodyTop, 880, Math.max(bodyTop + 24, bodyBot));
+        const mediaSim = mediaRefVariants?.length
+          ? await comparePostMediaSimilarity(mediaRefVariants, png, mediaRect).catch(() => 0)
+          : 0;
+        const textMatch =
+          captionCompactLen >= 4 && captionSim >= 0.62 && (isRecent || notSamePreTopCard);
+        const mediaMatch =
+          Boolean(mediaRefVariants?.length) &&
+          mediaSim >= (isRecent ? 0.74 : 0.84) &&
+          notSamePreTopCard;
+        let extracted: { postId: string; postUrl: string; pendingApproval?: boolean } | null = null;
+        let copiedLinkIsNew = false;
+        if (textMatch || mediaMatch) {
+          extracted = await this.extractPostUrlFromScreen(xml, targetInfo, ops, signal, card);
+        } else if (authorMatched && isRecent && notSamePreTopCard) {
+          extracted = await this.extractPostUrlFromScreen(xml, targetInfo, ops, signal, card);
+          copiedLinkIsNew = Boolean(extracted?.postUrl);
+        }
+        if (textMatch || mediaMatch || copiedLinkIsNew) {
+          devDiag.emit('INFO', 'TASK_RUNNER', 'BLUESTACKS_POSTER_VERIFY_SIMILARITY_MATCH', {
+            profileId: inst.id,
+            data: {
+              groupId: targetInfo.groupId,
+              isTimeline: targetInfo.isTimeline,
+              isRecent,
+              authorMatched,
+              captionSim: Number(captionSim.toFixed(3)),
+              mediaSim: Number(mediaSim.toFixed(3)),
+              copiedLinkIsNew,
+              hasUrl: Boolean(extracted?.postUrl),
+              pendingApproval: Boolean(extracted?.pendingApproval),
+            },
+          });
+          if (extracted?.pendingApproval && !targetInfo.isTimeline) {
+            return {
+              status: 'matched',
+              outcome: {
+                submitted: true,
+                pendingApproval: true,
+                postId: extracted.postId || 'pending_approval',
+                postUrl: extracted.postUrl,
+                note: '已提交（等待小组管理员审核）',
+              },
+            };
+          }
+          return {
+            status: 'matched',
+            outcome: {
+              submitted: true,
+              pendingApproval: targetInfo.isTimeline ? false : !extracted?.postUrl,
+              ...(extracted?.postId ? { postId: extracted.postId } : {}),
+              ...(extracted?.postUrl ? { postUrl: extracted.postUrl } : {}),
+              ...(!extracted?.postUrl
+                ? {
+                    note: targetInfo.isTimeline
+                      ? '已发布至时间线，暂未提取到贴文链接'
+                      : '已提交发布，未提取到帖子链接（待审核/待核验）',
+                  }
+                : {}),
+            },
+          };
+        }
+      }
+      return { status: 'none' };
+    };
+    if (targetInfo.isTimeline) {
+      const prof = await this.openOwnProfileTimelineWithFirstPost(ops);
+      if (prof) return inspectScreen(prof.xml, prof.png);
+      return { status: 'none' };
+    }
+    await ops.open(
+      `https://www.facebook.com/groups/${encodeURIComponent(targetInfo.groupId)}/?sorting_setting=CHRONOLOGICAL`,
+      2600,
+    );
+    let { xml, png } = await ops.capture();
+    if (findGroupSortButtonNode(xml)) {
+      await switchGroupSortToNewest(ops);
+      ({ xml, png } = await ops.capture());
+    }
+    const groupRes = await inspectScreen(xml, png);
+    if (groupRes.status !== 'none') return groupRes;
+    if (isValidNumericBsAccountId(effectiveAccountId)) {
+      await ops.open(
+        `https://www.facebook.com/groups/${encodeURIComponent(targetInfo.groupId)}/user/${encodeURIComponent(effectiveAccountId)}/`,
+        2600,
+      );
+      ({ xml, png } = await ops.capture());
+      const userRes = await inspectScreen(xml, png);
+      if (userRes.status !== 'none') return userRes;
+    }
+    return this.verifyByCheckingPendingContent(
+      ops,
+      inst,
+      material,
+      targetInfo,
+      mediaRefVariants,
+      signal,
+      onStatus,
+    );
+  }
+  private async verifyByCheckingPendingContent(
+    ops: ScreenOps,
+    inst: BluestacksInstance,
+    material: PosterMaterial,
+    targetInfo: { isTimeline: boolean; groupId: string },
+    mediaRefVariants: Float32Array[] | null,
+    signal: AbortSignal,
+    onStatus: (text: string) => void,
+  ): Promise<
+    | { status: 'matched'; outcome: ComposerSubmitOutcome }
+    | { status: 'error'; note: string }
+    | { status: 'none' }
+  > {
+    if (targetInfo.isTimeline) return { status: 'none' };
+    onStatus('未在小组动态匹配到新帖，正在核对我的待审核内容…');
+    const pendingContentUrl = `https://www.facebook.com/groups/${encodeURIComponent(targetInfo.groupId)}/my_pending_content`;
+    await ops.open(pendingContentUrl, 2600);
+    const { xml, png } = await ops.capture();
+    const abn = await ops.abnormal(xml, png);
+    if (abn) {
+      await this.handleAbnormalDetected(
+        ops,
+        inst.id,
+        abn,
+        'poster-abnormal',
+        `账号异常 (${abn})，已中止待审核内容核验`,
+        { xml, png },
+      );
+    }
+    const rawOcr = await ops.ocr(png, makeCanonicalRect(0, 120, 900, 1480)).catch(() => '');
+    const compactOcr = rawOcr.replace(/\s+/g, '');
+    if (POST_ERROR_OCR_RE.test(compactOcr)) {
+      return { status: 'error', note: '该小组发帖受限或发布失败' };
+    }
+    const xmlCompact = flattenLiteNodes(xml)
+      .map((n) => `${n.text}${n.contentDesc}`)
+      .join('')
+      .replace(/\s+/g, '');
+    const captionTrimmed = material.caption.trim();
+    const captionNorm = captionTrimmed.replace(/\s+/g, '').slice(0, 14);
+    const captionCompactLen = captionTrimmed.replace(/\s+/g, '').length;
+    const cards = extractPostCards(xml).slice(0, 3);
+    let matchedCard: LitePostCard | undefined;
+    let matched = false;
+    for (const card of cards) {
+      const bodyTop = card.header.bounds.y2;
+      const bodyBot = card.actionBar ? card.actionBar.y1 : card.cardBounds.y2;
+      const bodyRect = makeCanonicalRect(0, bodyTop, 900, Math.max(bodyTop + 24, bodyBot));
+      const bodyOcr = captionTrimmed ? await ops.ocr(png, bodyRect).catch(() => '') : '';
+      const captionSim = captionTrimmed ? computePostTextSimilarity(captionTrimmed, bodyOcr) : 0;
+      const mediaRect = makeCanonicalRect(20, bodyTop, 880, Math.max(bodyTop + 24, bodyBot));
+      const mediaSim = mediaRefVariants?.length
+        ? await comparePostMediaSimilarity(mediaRefVariants, png, mediaRect).catch(() => 0)
+        : 0;
+      const tsText = await this.readCardTimestampText(png, ops, card);
+      const isRecent = RECENT_POST_RE.test(tsText.trim());
+      if (
+        (captionCompactLen >= 4 && captionSim >= 0.55) ||
+        (Boolean(mediaRefVariants?.length) && mediaSim >= 0.74) ||
+        (isRecent && PENDING_APPROVAL_RE.test(compactOcr))
+      ) {
+        matched = true;
+        matchedCard = card;
+        break;
+      }
+    }
+    if (!matched) {
+      const wholeTextSim = captionTrimmed ? computePostTextSimilarity(captionTrimmed, rawOcr) : 0;
+      if (
+        (captionNorm.length >= 4 &&
+          (compactOcr.includes(captionNorm) || xmlCompact.includes(captionNorm))) ||
+        (captionCompactLen >= 4 && wholeTextSim >= 0.55)
+      ) {
+        matched = true;
+      }
+    }
+    if (!matched) return { status: 'none' };
+    const extracted = await this.extractPostUrlFromScreen(
+      xml,
+      targetInfo,
+      ops,
+      signal,
+      matchedCard,
+    ).catch(() => null);
+    const finalUrl = extracted?.postUrl || pendingContentUrl;
+    const finalPostId = extracted?.postId || 'pending_approval';
+    devDiag.emit('INFO', 'TASK_RUNNER', 'BLUESTACKS_POSTER_PENDING_CONTENT_MATCH', {
+      profileId: inst.id,
+      data: {
+        groupId: targetInfo.groupId,
+        postId: finalPostId,
+        postUrl: finalUrl,
+      },
+    });
+    return {
+      status: 'matched',
+      outcome: {
+        submitted: true,
+        pendingApproval: true,
+        postId: finalPostId,
+        postUrl: finalUrl,
+        note: '已提交（在小组待审核内容中确认，等待管理员审核）',
+      },
+    };
+  }
+  private async fillAndSubmitComposer(
+    ops: ScreenOps,
+    inst: BluestacksInstance,
+    material: PosterMaterial,
+    targetInfo: { isTimeline: boolean; groupId: string },
+    preTopCardSig: Float32Array | null,
+    signal: AbortSignal,
+    onStatus: (text: string) => void,
+  ): Promise<ComposerSubmitOutcome> {
     const pushedRemote: string[] = [];
     let lastCaptured: { xml?: LiteXmlNode | null; png?: Buffer; ocrText?: string } = {};
     const abortComposer = async (note: string, stage = 'poster-abort') => {
@@ -340,7 +702,8 @@ export class BluestacksGroupPosterRunner {
       }
       ({ xml: compXml, png: compPng } = await ops.capture());
       lastCaptured = { xml: compXml, png: compPng };
-      if (findTextInputNode(compXml) === null)
+      const currentInput = findTextInputNode(compXml);
+      if (currentInput === null)
         return await abortComposer('未回到发帖编辑框，已取消发布', 'poster-composer-lost');
       const postBtns = filterClickableNodes(
         compXml,
@@ -364,6 +727,27 @@ export class BluestacksGroupPosterRunner {
         }
       }
       if (!submitBtn) return await abortComposer('未找到有效的发布按钮');
+      let mediaRefVariants: Float32Array[] | null = null;
+      if (hasLocalMedia && candidateMediaPath && material.mediaKind !== 'video') {
+        const buf = await readFile(candidateMediaPath).catch(() => null);
+        if (buf) mediaRefVariants = await extractMediaVisualVariants(buf).catch(() => null);
+      }
+      if (hasLocalMedia) {
+        const previewY1 = currentInput.bounds.y2 + 8;
+        const previewY2 =
+          submitBtn.bounds.y1 > previewY1 + 60 ? Math.min(1380, submitBtn.bounds.y1 - 12) : 1380;
+        if (previewY2 - previewY1 >= 48) {
+          const previewVariants = await extractMediaVisualVariants({
+            png: compPng,
+            bounds: makeCanonicalRect(40, previewY1, 860, previewY2),
+          }).catch(() => null);
+          if (previewVariants?.length) {
+            mediaRefVariants = mediaRefVariants?.length
+              ? [...mediaRefVariants, ...previewVariants]
+              : previewVariants;
+          }
+        }
+      }
       onStatus('正在提交发布并验证结果…');
       const submitTapX =
         submitBtn.bounds.y1 <= 155 && submitBtn.bounds.w > 180
@@ -378,7 +762,11 @@ export class BluestacksGroupPosterRunner {
         ...(postUrl ? { postUrl } : {}),
         ...(note ? { note } : {}),
       });
-      const hasReadbackEvidence = (xml: LiteXmlNode | null, compactText: string): boolean => {
+      const hasReadbackEvidence = async (
+        xml: LiteXmlNode | null,
+        png: Buffer,
+        compactText: string,
+      ): Promise<boolean> => {
         if (!xml || findTextInputNode(xml) !== null) return false;
         const xmlCompact = flattenLiteNodes(xml)
           .map((n) => `${n.text}${n.contentDesc}`)
@@ -389,6 +777,10 @@ export class BluestacksGroupPosterRunner {
           (compactText.includes(captionNorm) || xmlCompact.includes(captionNorm))
         )
           return true;
+        for (const card of extractPostCards(xml).slice(0, 2)) {
+          const tsText = await this.readCardTimestampText(png, ops, card);
+          if (RECENT_POST_RE.test(tsText.trim())) return true;
+        }
         return (
           (RECENT_POST_RE.test(compactText) || RECENT_POST_RE.test(xmlCompact)) &&
           (extractPostCards(xml).length > 0 || extractActionBars(xml).length > 0)
@@ -413,12 +805,14 @@ export class BluestacksGroupPosterRunner {
           postAbnormal = await ops.abnormal(afterXml, afterPng);
         lastCaptured = { xml: afterXml, png: afterPng };
         if (postAbnormal) {
-          await ops.captureFailureEvidence?.(
+          await this.handleAbnormalDetected(
+            ops,
+            inst.id,
+            postAbnormal,
             'poster-abnormal',
-            `账号异常: ${postAbnormal}`,
+            `账号异常 (${postAbnormal})，已中止发帖`,
             lastCaptured,
           );
-          throw new Error(`账号异常 (${postAbnormal})，已中止发帖`);
         }
         const afterCompact = (
           await ops.ocr(afterPng, makeCanonicalRect(0, 120, 900, 1480))
@@ -426,12 +820,13 @@ export class BluestacksGroupPosterRunner {
         lastCaptured.ocrText = afterCompact;
         if (POST_ERROR_OCR_RE.test(afterCompact))
           return await abortComposer('该小组发帖受限或发布失败', 'poster-error-ocr');
-        if (PENDING_APPROVAL_RE.test(afterCompact)) return ok('已提交（等待小组管理员审核）', true);
+        if (!targetInfo.isTimeline && PENDING_APPROVAL_RE.test(afterCompact))
+          return ok('已提交（等待小组管理员审核）', true);
         sawNullXml ||= afterXml === null;
         sawInputPresent = afterXml !== null && findTextInputNode(afterXml) !== null;
         let hasToast = POST_CONFIRM_TOAST_RE.test(afterCompact),
           readbackXml = afterXml,
-          hasFeedReadback = hasReadbackEvidence(afterXml, afterCompact);
+          hasFeedReadback = await hasReadbackEvidence(afterXml, afterPng, afterCompact);
         const onFeedScreen =
           afterXml !== null &&
           !sawInputPresent &&
@@ -484,17 +879,26 @@ export class BluestacksGroupPosterRunner {
           await ops.wait(1200);
           const { xml: feedXml, png: feedPng } = await ops.capture(),
             feedAbnormal = await ops.abnormal(feedXml, feedPng);
-          if (feedAbnormal) throw new Error(`账号异常 (${feedAbnormal})，已中止发帖核验`);
+          if (feedAbnormal) {
+            await this.handleAbnormalDetected(
+              ops,
+              inst.id,
+              feedAbnormal,
+              'poster-abnormal',
+              `账号异常 (${feedAbnormal})，已中止发帖核验`,
+              { xml: feedXml, png: feedPng },
+            );
+          }
           const feedCompact = (
             await ops.ocr(feedPng, makeCanonicalRect(0, 120, 900, 1480))
           ).replace(/\s+/g, '');
           if (POST_ERROR_OCR_RE.test(feedCompact))
             return await abortComposer('该小组发帖受限或发布失败');
-          if (PENDING_APPROVAL_RE.test(feedCompact))
+          if (!targetInfo.isTimeline && PENDING_APPROVAL_RE.test(feedCompact))
             return ok('已提交（等待小组管理员审核）', true);
           hasToast ||= POST_CONFIRM_TOAST_RE.test(feedCompact);
           readbackXml = feedXml ?? readbackXml;
-          hasFeedReadback = hasReadbackEvidence(feedXml, feedCompact);
+          hasFeedReadback = await hasReadbackEvidence(feedXml, feedPng, feedCompact);
         }
         if (
           targetInfo.isTimeline &&
@@ -505,32 +909,46 @@ export class BluestacksGroupPosterRunner {
           !/正在发布|正在發佈|正在上传|正在上傳|posting|uploading/i.test(afterCompact)
         ) {
           didCheckOwnTimeline = true;
-          const ownProf = await ops.openOwnProfileTimeline?.().catch(() => null);
+          const ownProf = await this.openOwnProfileTimelineWithFirstPost(ops);
           if (ownProf) {
             const profAbnormal = await ops.abnormal(ownProf.xml, ownProf.png);
-            if (profAbnormal) throw new Error(`账号异常 (${profAbnormal})，已中止时间线核验`);
+            if (profAbnormal) {
+              await this.handleAbnormalDetected(
+                ops,
+                inst.id,
+                profAbnormal,
+                'poster-abnormal',
+                `账号异常 (${profAbnormal})，已中止时间线核验`,
+                { xml: ownProf.xml, png: ownProf.png },
+              );
+            }
             const profCompact = (
               await ops.ocr(ownProf.png, makeCanonicalRect(0, 120, 900, 1480))
             ).replace(/\s+/g, '');
             lastCaptured = { xml: ownProf.xml, png: ownProf.png, ocrText: profCompact };
             if (POST_ERROR_OCR_RE.test(profCompact))
               return await abortComposer('时间线发帖受限或发布失败', 'poster-error-ocr');
-            if (hasReadbackEvidence(ownProf.xml, profCompact)) {
+            if (await hasReadbackEvidence(ownProf.xml, ownProf.png, profCompact)) {
               readbackXml = ownProf.xml;
               hasFeedReadback = true;
             }
           }
         }
         if (hasToast || hasFeedReadback) {
-          let extracted = await this.extractPostUrlFromScreen(readbackXml, targetInfo, ops, signal);
+          let extracted =
+            targetInfo.isTimeline &&
+            !didCheckOwnTimeline &&
+            typeof this.devices.openOwnProfileTimeline === 'function'
+              ? null
+              : await this.extractPostUrlFromScreen(readbackXml, targetInfo, ops, signal);
           if (!extracted?.postUrl && targetInfo.isTimeline && !didCheckOwnTimeline) {
             didCheckOwnTimeline = true;
-            const ownProf = await ops.openOwnProfileTimeline?.().catch(() => null);
+            const ownProf = await this.openOwnProfileTimelineWithFirstPost(ops);
             if (ownProf?.xml) {
               const profCompact = (
                 await ops.ocr(ownProf.png, makeCanonicalRect(0, 120, 900, 1480))
               ).replace(/\s+/g, '');
-              if (hasReadbackEvidence(ownProf.xml, profCompact) || hasToast) {
+              if ((await hasReadbackEvidence(ownProf.xml, ownProf.png, profCompact)) || hasToast) {
                 extracted = await this.extractPostUrlFromScreen(
                   ownProf.xml,
                   targetInfo,
@@ -540,18 +958,47 @@ export class BluestacksGroupPosterRunner {
               }
             }
           }
+          if (!extracted?.postUrl && targetInfo.isTimeline) {
+            extracted = await this.extractPostUrlFromScreen(readbackXml, targetInfo, ops, signal);
+          }
+          if (extracted?.pendingApproval && !targetInfo.isTimeline) {
+            return ok(
+              '已提交（等待小组管理员审核）',
+              true,
+              extracted.postId || 'pending_approval',
+              extracted.postUrl,
+            );
+          }
           return extracted?.postUrl
             ? ok(undefined, false, extracted.postId, extracted.postUrl)
-            : ok('已提交发布，未提取到帖子链接（待审核/待核验）', true);
+            : targetInfo.isTimeline
+              ? ok('已发布至时间线，暂未提取到贴文链接', false, extracted?.postId)
+              : ok('已提交发布，未提取到帖子链接（待审核/待核验）', true);
         }
         if (Date.now() >= verifyDeadline) break;
         await ops.wait(2200);
       }
       if (sawInputPresent)
         return await abortComposer('发帖框未关闭，未能确认发布成功', 'poster-composer-unclosed');
+      const activeRes = await this.verifyByCheckingLatestOwnPost(
+        ops,
+        inst,
+        material,
+        targetInfo,
+        preTopCardSig,
+        mediaRefVariants,
+        signal,
+        onStatus,
+      );
+      if (activeRes.status === 'matched') return activeRes.outcome;
+      if (activeRes.status === 'pending' && !targetInfo.isTimeline) return ok(activeRes.note, true);
+      if (activeRes.status === 'error') {
+        await ops.captureFailureEvidence?.('poster-error-ocr', activeRes.note, lastCaptured);
+        return { submitted: false, note: activeRes.note };
+      }
       const unconfirmedNote = sawNullXml
         ? 'UNKNOWN: 未获取到界面节点树，未能确认发布结果'
-        : 'UNKNOWN: 未检测到发布成功提示或帖子回读证据';
+        : 'UNKNOWN: 主动回查时间线/小组最新贴文未匹配到本次内容，请人工核对';
       await ops.captureFailureEvidence?.('poster-unconfirmed', unconfirmedNote, lastCaptured);
       return {
         submitted: false,
@@ -603,10 +1050,10 @@ export class BluestacksGroupPosterRunner {
           });
           return false;
         };
-      const opened = isTimeline
+      const entry = isTimeline
         ? await this.openOwnTimelineComposer(ops, callbacks.status)
         : await this.openGroupAndEnterComposer(ops, target.group, callbacks.status);
-      if (!opened) {
+      if (!entry.opened) {
         await ops.captureFailureEvidence?.(
           'poster-open-entry',
           isTimeline ? '未能打开时间线发帖入口' : `未能打开小组发帖入口: ${target.group.id}`,
@@ -616,8 +1063,10 @@ export class BluestacksGroupPosterRunner {
       const groupId = isTimeline ? '__page_timeline__' : target.group.id;
       const res = await this.fillAndSubmitComposer(
         ops,
+        inst,
         material,
         { isTimeline, groupId },
+        entry.preTopCardSig,
         signal,
         callbacks.status,
       );
@@ -640,7 +1089,7 @@ export class BluestacksGroupPosterRunner {
         id: randomUUID(),
         profileId: inst.id,
         accountId: effectiveAccountId,
-        accountName: inst.accountName || inst.displayName,
+        accountName: inst.accountName || bluestacksDisplayTitle(inst),
         accountAvatar: inst.avatarUrl,
         identityType,
         groupId,
@@ -652,7 +1101,7 @@ export class BluestacksGroupPosterRunner {
           material.mediaSource,
           material.mediaKind,
         ),
-        postId: res.pendingApproval ? 'pending_approval' : res.postId || 'pending_approval',
+        postId: res.postId || (isTimeline ? '' : 'pending_approval'),
         postUrl: res.postUrl ?? '',
         postedAt: Date.now(),
       };
@@ -677,7 +1126,12 @@ export class BluestacksGroupPosterRunner {
         if (executed > 0) await gapWait();
         let ok = false;
         try {
-          ok = await executeOneTarget({ kind: 'group', group: job.group }, job.material);
+          ok = await executeOneTarget(
+            job.group.id === '__page_timeline__'
+              ? { kind: 'timeline' }
+              : { kind: 'group', group: job.group },
+            job.material,
+          );
         } finally {
           options.releaseGroupJob?.(job.group.id, job.material.id, ok);
         }

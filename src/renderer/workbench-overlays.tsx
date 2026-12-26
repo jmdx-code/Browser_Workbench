@@ -362,6 +362,9 @@ export function WorkbenchOverlays(p: {
             open={p.liveQueueOpen}
             onClose={p.onCloseLiveQueue}
             cards={p.liveRunCards}
+            profiles={ws?.profiles}
+            pendingPosts={s.mods.groupPoster?.pendingReviewOperations}
+            pendingBumps={s.mods.groupBumper?.pendingReviewOperations}
             busy={s.busy}
             onShowBrowser={(id) =>
               void s.mutate(() => api.showBrowser(id).then(() => '已定位显示对应浏览器窗口'))
@@ -375,6 +378,7 @@ export function WorkbenchOverlays(p: {
               )
             }
             onStopCard={s.actions.handleStopCard}
+            onStopGoogleSheetsLink={s.actions.handleStopGoogleSheetsLink}
             onStopAll={s.actions.handleStopAllCards}
           />
         )}

@@ -1,24 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BluestacksState } from '../../../shared/bluestacks.js';
 import type { Group, Profile } from '../../../shared/contracts.js';
-import type {
-  GoogleSheetLink,
-  GoogleSheetsOverview,
-  PostRecordsSheetConfig,
-  PostRecordsSheetConfigPatch,
-  PostScheduleSheetConfig,
-  PostScheduleSheetConfigPatch,
-  SheetGridSnapshot,
+import {
+  resolveScheduleColumns,
+  type GoogleSheetLink,
+  type GoogleSheetsOverview,
+  type PostRecordsSheetConfig,
+  type PostRecordsSheetConfigPatch,
+  type PostScheduleSheetConfig,
+  type PostScheduleSheetConfigPatch,
+  type SheetGridRow,
+  type SheetGridSnapshot,
 } from '../../../shared/google-sheets.js';
+import type { BumperTarget } from '../../../shared/group-bumper.js';
 import { api } from '../../api.js';
 import { ConfirmDialog } from '../../confirm-dialog.js';
-import { UI_ROW, UiSegmented } from '../../ui/primitives.js';
+import { IconActivity, IconClock } from '../../icons.js';
+import { UI_ROW } from '../../ui/primitives.js';
 import { Btn, errMsg } from '../shared/module-ui.js';
 import { GoogleSheetsTopbar } from './google-sheets-topbar.js';
 import { SheetBottomTabs } from './sheet-bottom-tabs.js';
 import { RecordsBumpConfigModal, RecordsFrequencyModal } from './sheet-config-modal.js';
 import { SheetConnectModal } from './sheet-connect-modal.js';
 import { SheetDataGrid } from './sheet-data-grid.js';
+import { SheetManualDispatchModal } from './sheet-manual-dispatch-modal.js';
 
 export type SheetsPageKind = 'post_schedule' | 'post_records';
 
@@ -55,9 +60,6 @@ function mergeRecordsCfg(
     bumperSettings: patch.bumperSettings
       ? { ...base.bumperSettings, ...patch.bumperSettings }
       : base.bumperSettings,
-    pageBumperSettings: patch.pageBumperSettings
-      ? { ...base.pageBumperSettings, ...patch.pageBumperSettings }
-      : base.pageBumperSettings,
   };
 }
 
@@ -74,9 +76,15 @@ export function GoogleSheetsPage(p: {
   profileGroups: readonly Group[];
   profiles: readonly Profile[];
   bluestacksState?: BluestacksState | null;
+  sharedGroups?: readonly BumperTarget[];
+  activeCarrier?: 'browser' | 'bluestacks';
+  selectedProfileIds?: ReadonlySet<string>;
+  selectedBluestacksIds?: ReadonlySet<string>;
+  onRefreshSharedGroups?: () => Promise<unknown>;
   globalMaxConcurrency?: number | null;
   onSelectKind?: (kind: SheetsPageKind) => void;
   onOpenAuthMenu: () => void;
+  onOpenRiskLimits?: ((carrier: 'browser' | 'bluestacks') => void) | undefined;
   onAfterLibrarySync?: () => void;
   onNotify: (msg: string) => void;
 }) {
@@ -142,7 +150,8 @@ export function GoogleSheetsPage(p: {
       kind: 'post_schedule' | 'post_records';
       bindScheduleId?: string;
     } | null>(null),
-    [modal, setModal] = useState<'bump' | 'freq' | null>(null),
+    [modal, setModal] = useState<'bump' | 'freq' | 'manual' | null>(null),
+    [selectedScheduleRows, setSelectedScheduleRows] = useState<Set<number>>(new Set()),
     [logsExpanded, setLogsExpanded] = useState(false),
     [confirmDisconnect, setConfirmDisconnect] = useState<GoogleSheetLink | null>(null);
 
@@ -155,6 +164,9 @@ export function GoogleSheetsPage(p: {
     if (activeLink && activeLink.id !== activeLinkId) setActiveLinkId(activeLink.id);
     else if (!activeLink && activeLinkId !== null) setActiveLinkId(null);
   }, [activeLink, activeLinkId]);
+  useEffect(() => {
+    setSelectedScheduleRows(new Set());
+  }, [activeLink?.id]);
 
   const refreshOverview = useCallback(async () => {
     const next = await api.googleSheetsOverview();
@@ -287,6 +299,49 @@ export function GoogleSheetsPage(p: {
   }, [activeLinkIdResolved, effectiveOverview?.auth.authorized, loadGrid]);
 
   const activeGrid = activeLink ? (gridByLink[activeLink.id] ?? null) : null;
+  const scheduleCols = useMemo(
+    () => resolveScheduleColumns(activeGrid?.headers ?? []),
+    [activeGrid?.headers],
+  );
+  const isScheduleRowSelectable = useCallback(
+    (row: SheetGridRow) => {
+      if (row.isHintRow) return false;
+      if (scheduleCols.caption < 0 && scheduleCols.media < 0) {
+        return (
+          row.displayValues.some((v) => v.trim().length > 0) ||
+          row.values.some((v) => v.trim().length > 0)
+        );
+      }
+      const cap =
+        scheduleCols.caption >= 0
+          ? (
+              row.displayValues[scheduleCols.caption] ??
+              row.values[scheduleCols.caption] ??
+              ''
+            ).trim()
+          : '';
+      const media =
+        scheduleCols.media >= 0
+          ? (row.displayValues[scheduleCols.media] ?? row.values[scheduleCols.media] ?? '').trim()
+          : '';
+      return cap.length > 0 || media.length > 0;
+    },
+    [scheduleCols],
+  );
+  useEffect(() => {
+    if (kind !== 'post_schedule' || !activeGrid) return;
+    const valid = new Set(activeGrid.rows.filter(isScheduleRowSelectable).map((r) => r.rowNumber));
+    setSelectedScheduleRows((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<number>();
+      for (const n of prev) {
+        if (valid.has(n)) next.add(n);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [kind, activeGrid, isScheduleRowSelectable]);
   const activeLogs = useMemo(() => {
     const logs = effectiveOverview?.logs ?? [];
     return activeLink
@@ -437,6 +492,18 @@ export function GoogleSheetsPage(p: {
   }
 
   const isRunning = Boolean(activeLink && activeLink.runtime.activeRunningCount > 0);
+  const prevRunningRef = useRef<{ linkId: string | null; running: boolean }>({
+    linkId: null,
+    running: false,
+  });
+  useEffect(() => {
+    const linkId = activeLink?.id ?? null;
+    const prev = prevRunningRef.current;
+    prevRunningRef.current = { linkId, running: isRunning };
+    if (linkId && prev.linkId === linkId && prev.running && !isRunning && isAuthorized) {
+      void loadGrid(linkId, true, true);
+    }
+  }, [activeLink?.id, isRunning, isAuthorized, loadGrid]);
   const overviewGlobalConcurrency =
     (effectiveOverview as { globalMaxConcurrency?: number | null } | null)?.globalMaxConcurrency ??
     null;
@@ -451,21 +518,67 @@ export function GoogleSheetsPage(p: {
   const kindOptions = useMemo(() => {
     const links = effectiveOverview?.links ?? [];
     return KIND_ORDER.map((value) => {
-      const c = links.filter((l) => l.kind === value).length;
-      return { value, label: KIND_META[value][0], ...(c > 0 ? { count: c } : {}) };
+      const matching = links.filter((l) => l.kind === value);
+      const autoActive = matching.some((l) =>
+        value === 'post_schedule'
+          ? Boolean(l.scheduleConfig?.enabled)
+          : Boolean(l.recordsConfig?.enabled),
+      );
+      return { value, label: KIND_META[value][0], count: matching.length, autoActive };
     });
   }, [effectiveOverview?.links]);
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col gap-2 overflow-hidden bg-[var(--bg)] p-3">
       {p.onSelectKind && (
-        <div className="flex shrink-0 items-center pt-0.5">
-          <UiSegmented<SheetsPageKind>
-            ariaLabel="切换云表类型"
-            value={kind}
-            options={kindOptions}
-            onChange={p.onSelectKind}
-          />
+        <div className="flex shrink-0 items-center justify-between gap-2 pt-0.5">
+          <div
+            className="inline-flex h-9 items-center gap-1 rounded-xl border border-[var(--line-strong)] bg-slate-100/90 p-1 shadow-2xs"
+            role="tablist"
+            aria-label="切换云表类型"
+          >
+            {kindOptions.map((opt) => {
+              const active = kind === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => p.onSelectKind?.(opt.value)}
+                  className={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-3.5 text-[13px] font-semibold whitespace-nowrap transition-all ${
+                    active
+                      ? 'bg-slate-900 text-white shadow-xs'
+                      : 'text-slate-600 hover:bg-white/80 hover:text-slate-900'
+                  }`}
+                >
+                  {opt.value === 'post_schedule' ? (
+                    <IconClock size={14} />
+                  ) : (
+                    <IconActivity size={14} />
+                  )}
+                  <span>{opt.label}</span>
+                  {opt.count > 0 && (
+                    <span
+                      className={`inline-flex min-w-[18px] items-center justify-center rounded-full px-1.5 py-0.2 text-[11px] font-bold tabular-nums ${
+                        active ? 'bg-white/20 text-white' : 'bg-slate-200/80 text-slate-700'
+                      }`}
+                    >
+                      {opt.count}
+                    </span>
+                  )}
+                  {opt.autoActive && (
+                    <i
+                      className={`inline-block h-1.5 w-1.5 rounded-full ${
+                        active ? 'bg-emerald-400' : 'bg-emerald-500'
+                      }`}
+                      title="已开启自动运行"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
       {!isAuthorized && (
@@ -501,12 +614,20 @@ export function GoogleSheetsPage(p: {
         stoppingLink={stoppingLink}
         patchingConfig={patchingConfig}
         machineNameDraft={machineNameDraft}
+        selectedRowCount={kind === 'post_schedule' ? selectedScheduleRows.size : 0}
         onOpenConnect={() => setConnectTarget({ kind })}
         onOpenConnectRecordForSchedule={(id) =>
           setConnectTarget({ kind: 'post_records', bindScheduleId: id })
         }
         onOpenBumpModal={() => setModal('bump')}
         onOpenFreqModal={() => setModal('freq')}
+        onOpenManualDispatch={() => {
+          if (selectedScheduleRows.size === 0) {
+            onNotify('请先在下方排贴表中勾选要发布的贴文行');
+            return;
+          }
+          setModal('manual');
+        }}
         onRunAction={(l, w) => void runAction(l, w)}
         onStopActiveLink={(id) => void stopActiveLink(id)}
         onPatchScheduleConfig={(id, patch, toast) =>
@@ -536,6 +657,12 @@ export function GoogleSheetsPage(p: {
           emptyHint={emptyHint}
           showToolbar={true}
           enableStatusFilter={true}
+          selectable={kind === 'post_schedule'}
+          selectedRowNumbers={kind === 'post_schedule' ? selectedScheduleRows : undefined}
+          onSelectedRowNumbersChange={
+            kind === 'post_schedule' ? setSelectedScheduleRows : undefined
+          }
+          isRowSelectable={kind === 'post_schedule' ? isScheduleRowSelectable : undefined}
           onResetStuckRows={
             kind === 'post_schedule' && activeLink && isAuthorized
               ? () =>
@@ -641,6 +768,7 @@ export function GoogleSheetsPage(p: {
         <RecordsBumpConfigModal
           link={activeLink}
           onClose={() => setModal(null)}
+          onOpenRiskLimits={p.onOpenRiskLimits}
           onAutoSavePatch={(patch) =>
             patchLinkCfg('recordsConfig', activeLink.id, patch, { rethrow: true })
           }
@@ -654,6 +782,27 @@ export function GoogleSheetsPage(p: {
           onAutoSavePatch={(patch) =>
             patchLinkCfg('recordsConfig', activeLink.id, patch, { rethrow: true })
           }
+        />
+      )}
+      {modal === 'manual' && activeLink?.kind === 'post_schedule' && (
+        <SheetManualDispatchModal
+          link={activeLink}
+          gridSnapshot={activeGrid}
+          selectedRowNumbers={[...selectedScheduleRows].sort((a, b) => a - b)}
+          activeCarrier={p.activeCarrier}
+          selectedProfileIds={p.selectedProfileIds}
+          selectedBluestacksIds={p.selectedBluestacksIds}
+          profiles={p.profiles}
+          profileGroups={p.profileGroups}
+          bluestacksState={p.bluestacksState}
+          sharedGroups={p.sharedGroups}
+          onRefreshSharedGroups={p.onRefreshSharedGroups}
+          onClose={() => setModal(null)}
+          onDispatched={(summary) => {
+            setSelectedScheduleRows(new Set());
+            onNotify(summary);
+            void refreshOverview();
+          }}
         />
       )}
       {confirmDisconnect && (

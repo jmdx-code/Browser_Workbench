@@ -60,7 +60,19 @@ export type KernelBackend = {
   scopeForClose?(tabId: number): Promise<void>;
   attach(tabId: number): Promise<KernelTargetInfo>;
   detach(tabId: number): Promise<void>;
-  create(url: string, ownershipId?: string, foreground?: boolean): Promise<{ tabId: number }>;
+  create(
+    url: string,
+    ownershipId?: string,
+    foreground?: boolean,
+    keepTabOpen?: boolean,
+  ): Promise<{ tabId: number }>;
+  adoptBrowserTab?(input: {
+    tabId?: number | undefined;
+    urlMatch?: string | undefined;
+    ownershipId?: string | undefined;
+    foreground?: boolean | undefined;
+  }): Promise<{ tabId: number; url: string }>;
+  releaseTab?(tabId: number): Promise<void>;
   remove(tabId: number): Promise<void>;
   send(target: KernelTarget, method: string, params: KernelJsonObject): Promise<KernelJsonObject>;
   project?(tabId: number, request: PageProjectionRequest): Promise<PageProjection>;

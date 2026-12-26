@@ -12,6 +12,10 @@ import {
 
 export type SpaNavExecOp = <T>(label: string, work: () => Promise<T>) => Promise<T>;
 export type SpaNavGuard = () => Awaitable<void>;
+export type SpaNavPageSource = Page | (() => Page);
+
+const resolvePage = (source: SpaNavPageSource): Page =>
+  typeof source === 'function' ? source() : source;
 
 export interface FacebookNavCapabilities {
   onFacebook: boolean;
@@ -226,7 +230,10 @@ function matchesDestinationUrl(
   }
 }
 
-export async function probeFacebookNavCapabilities(page: Page): Promise<FacebookNavCapabilities> {
+export async function probeFacebookNavCapabilities(
+  pageSource: SpaNavPageSource,
+): Promise<FacebookNavCapabilities> {
+  const page = resolvePage(pageSource);
   if (typeof page.url !== 'function' || typeof page.evaluate !== 'function') {
     return { ...EMPTY_CAPABILITIES };
   }
@@ -383,7 +390,7 @@ export async function probeFacebookNavCapabilities(page: Page): Promise<Facebook
 
 async function markAndClickSpaLink(
   execOp: SpaNavExecOp,
-  page: Page,
+  pageSource: SpaNavPageSource,
   guard: SpaNavGuard,
   signal: AbortSignal,
   label: string,
@@ -393,7 +400,7 @@ async function markAndClickSpaLink(
   const found = await findTarget().catch(() => false);
   if (!found) return false;
   await execOp(label, async () => {
-    const loc = page.locator(SPA_NAV_MARKER_CSS).first();
+    const loc = resolvePage(pageSource).locator(SPA_NAV_MARKER_CSS).first();
     if (typeof loc.scrollIntoViewIfNeeded === 'function') {
       await loc.scrollIntoViewIfNeeded({ timeout: 2_000 }).catch(() => {});
     }
@@ -404,7 +411,7 @@ async function markAndClickSpaLink(
 }
 
 async function waitForUrlMatch(
-  page: Page,
+  pageSource: SpaNavPageSource,
   guard: SpaNavGuard,
   signal: AbortSignal,
   timeoutMs: number,
@@ -413,16 +420,16 @@ async function waitForUrlMatch(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await guard();
-    const cur = safePageUrl(page);
+    const cur = safePageUrl(resolvePage(pageSource));
     if (classifyFacebookAbnormalUrl(cur)) return true;
     if (predicate(cur)) return true;
     await sleepAbortable(220, signal);
   }
-  return predicate(safePageUrl(page));
+  return predicate(safePageUrl(resolvePage(pageSource)));
 }
 
 async function markTargetInScope(
-  page: Page,
+  pageSource: SpaNavPageSource,
   scope: 'banner' | 'left_nav' | 'popover' | 'main',
   matcherInput: {
     kind: string;
@@ -431,7 +438,7 @@ async function markTargetInScope(
     ownProfileHref?: string | null;
   },
 ): Promise<boolean> {
-  return page.evaluate(
+  return resolvePage(pageSource).evaluate(
     ({ attr, scope: sc, matcher }) => {
       for (const old of Array.from(document.querySelectorAll(`[${attr}]`))) {
         old.removeAttribute(attr);
@@ -612,8 +619,8 @@ async function markTargetInScope(
   );
 }
 
-async function markBannerMenuButton(page: Page): Promise<boolean> {
-  return page.evaluate((attr) => {
+async function markBannerMenuButton(pageSource: SpaNavPageSource): Promise<boolean> {
+  return resolvePage(pageSource).evaluate((attr) => {
     for (const old of Array.from(document.querySelectorAll(`[${attr}]`))) {
       old.removeAttribute(attr);
     }
@@ -661,7 +668,7 @@ async function markBannerMenuButton(page: Page): Promise<boolean> {
 
 async function gotoFallback(
   execOp: SpaNavExecOp,
-  page: Page,
+  pageSource: SpaNavPageSource,
   guard: SpaNavGuard,
   url: string,
   destination: FacebookSpaDestination,
@@ -678,12 +685,12 @@ async function gotoFallback(
     url,
     data: {
       destination: typeof destination === 'string' ? destination : destination.kind,
-      fromUrl: safePageUrl(page),
+      fromUrl: safePageUrl(resolvePage(pageSource)),
     },
   });
   await execOp('spa-nav-fallback-goto', async () => {
     try {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      await resolvePage(pageSource).goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     } catch (err) {
       if (!isTransientNavError(err)) throw err;
     }
@@ -692,7 +699,7 @@ async function gotoFallback(
 
 export async function navigateViaFacebookUI(
   execOp: SpaNavExecOp,
-  page: Page,
+  pageSource: SpaNavPageSource,
   guard: SpaNavGuard,
   signal: AbortSignal,
   destination: FacebookSpaDestination,
@@ -701,7 +708,7 @@ export async function navigateViaFacebookUI(
   await guard();
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_SPA_TIMEOUT_MS;
 
-  const currentUrl = safePageUrl(page);
+  const currentUrl = safePageUrl(resolvePage(pageSource));
   const emitSpaClicked = (
     method: 'banner' | 'left_nav' | 'menu_popover' | 'selector' | 'back',
     toUrl: string,
@@ -723,13 +730,15 @@ export async function navigateViaFacebookUI(
   };
 
   if (typeof destination !== 'string' && destination.kind === 'back') {
-    if (typeof page.goBack === 'function') {
+    if (typeof resolvePage(pageSource).goBack === 'function') {
       await execOp('spa-nav-back', async () => {
-        await page.goBack({ timeout: 5_000 }).catch(() => {});
+        await resolvePage(pageSource)
+          .goBack({ timeout: 5_000 })
+          .catch(() => {});
       });
-      await waitForUrlMatch(page, guard, signal, 1_800, (u) => u !== currentUrl);
+      await waitForUrlMatch(pageSource, guard, signal, 1_800, (u) => u !== currentUrl);
     }
-    const backUrl = safePageUrl(page);
+    const backUrl = safePageUrl(resolvePage(pageSource));
     if (backUrl !== currentUrl) {
       emitSpaClicked('back', backUrl);
     }
@@ -738,10 +747,10 @@ export async function navigateViaFacebookUI(
 
   const caps = opts?.capabilities?.onFacebook
     ? opts.capabilities
-    : await probeFacebookNavCapabilities(page).catch(async (err) => {
+    : await probeFacebookNavCapabilities(pageSource).catch(async (err) => {
         if (!isTransientNavError(err)) return { ...EMPTY_CAPABILITIES };
         await sleepAbortable(350, signal);
-        return probeFacebookNavCapabilities(page).catch(() => ({ ...EMPTY_CAPABILITIES }));
+        return probeFacebookNavCapabilities(pageSource).catch(() => ({ ...EMPTY_CAPABILITIES }));
       });
 
   if (caps.isPageIdentity) {
@@ -761,7 +770,7 @@ export async function navigateViaFacebookUI(
     if (caps.onFacebook) {
       const beforeUrl = currentUrl;
       try {
-        const selectorLoc = page.locator(destination.selector);
+        const selectorLoc = resolvePage(pageSource).locator(destination.selector);
         const count =
           typeof selectorLoc.count === 'function' ? await selectorLoc.count().catch(() => 0) : 1;
         if (count > 0) {
@@ -780,20 +789,21 @@ export async function navigateViaFacebookUI(
             }
           }
           await execOp('spa-nav-selector', async () => {
+            const activeLoc = resolvePage(pageSource).locator(destination.selector);
             const loc =
-              chosenIdx > 0 && typeof selectorLoc.nth === 'function'
-                ? selectorLoc.nth(chosenIdx)
-                : selectorLoc.first();
+              chosenIdx > 0 && typeof activeLoc.nth === 'function'
+                ? activeLoc.nth(chosenIdx)
+                : activeLoc.first();
             if (typeof loc.scrollIntoViewIfNeeded === 'function') {
               await loc.scrollIntoViewIfNeeded({ timeout: 2_000 }).catch(() => {});
             }
             await loc.click({ timeout: 4_000 });
           });
-          const ok = await waitForUrlMatch(page, guard, signal, timeoutMs, (u) =>
+          const ok = await waitForUrlMatch(pageSource, guard, signal, timeoutMs, (u) =>
             destination.expectedUrlMatch ? destination.expectedUrlMatch.test(u) : u !== beforeUrl,
           );
           if (ok) {
-            const toUrl = safePageUrl(page);
+            const toUrl = safePageUrl(resolvePage(pageSource));
             emitSpaClicked('selector', toUrl);
             return { status: 'navigated', method: 'selector', url: toUrl };
           }
@@ -806,9 +816,13 @@ export async function navigateViaFacebookUI(
     }
     const fbUrl = destination.fallbackUrl ?? opts?.fallbackUrl;
     if (fbUrl) {
-      await gotoFallback(execOp, page, guard, fbUrl, destination, opts);
+      await gotoFallback(execOp, pageSource, guard, fbUrl, destination, opts);
     }
-    return { status: 'navigated', method: 'fallback_goto', url: safePageUrl(page) };
+    return {
+      status: 'navigated',
+      method: 'fallback_goto',
+      url: safePageUrl(resolvePage(pageSource)),
+    };
   }
 
   const fallbackUrl =
@@ -819,9 +833,13 @@ export async function navigateViaFacebookUI(
 
   if (!caps.onFacebook) {
     if (fallbackUrl) {
-      await gotoFallback(execOp, page, guard, fallbackUrl, destination, opts);
+      await gotoFallback(execOp, pageSource, guard, fallbackUrl, destination, opts);
     }
-    return { status: 'navigated', method: 'fallback_goto', url: safePageUrl(page) };
+    return {
+      status: 'navigated',
+      method: 'fallback_goto',
+      url: safePageUrl(resolvePage(pageSource)),
+    };
   }
 
   const trySubTab = async (
@@ -830,16 +848,16 @@ export async function navigateViaFacebookUI(
     for (let attempt = 0; attempt < 5; attempt++) {
       const clicked = await markAndClickSpaLink(
         execOp,
-        page,
+        pageSource,
         guard,
         signal,
         `spa-sub-${subKind}`,
         async () =>
-          (await markTargetInScope(page, 'left_nav', { kind: subKind })) ||
-          (await markTargetInScope(page, 'main', { kind: subKind })),
+          (await markTargetInScope(pageSource, 'left_nav', { kind: subKind })) ||
+          (await markTargetInScope(pageSource, 'main', { kind: subKind })),
       ).catch(() => false);
       if (clicked) {
-        return waitForUrlMatch(page, guard, signal, timeoutMs, (u) =>
+        return waitForUrlMatch(pageSource, guard, signal, timeoutMs, (u) =>
           matchesDestinationUrl(u, subKind, caps.ownProfileHref, opts?.expectedUrlMatch),
         );
       }
@@ -849,9 +867,10 @@ export async function navigateViaFacebookUI(
   };
 
   if (typeof destination === 'string') {
-    if (/\/marketplace\/item(?:\/|$)/i.test(safePageUrl(page))) {
+    if (/\/marketplace\/item(?:\/|$)/i.test(safePageUrl(resolvePage(pageSource)))) {
       await execOp('spa-close-marketplace-item-modal', async () => {
-        const clickedClose = await page
+        const activePage = resolvePage(pageSource);
+        const clickedClose = await activePage
           .evaluate(() => {
             const dialogs = Array.from(
               document.querySelectorAll<HTMLElement>('[role="dialog"], [aria-modal="true"]'),
@@ -881,12 +900,12 @@ export async function navigateViaFacebookUI(
             return false;
           })
           .catch(() => false);
-        if (!clickedClose && typeof page.keyboard?.press === 'function') {
-          await page.keyboard.press('Escape').catch(() => {});
+        if (!clickedClose && typeof activePage.keyboard?.press === 'function') {
+          await activePage.keyboard.press('Escape').catch(() => {});
         }
       }).catch(() => {});
       await sleepAbortable(350, signal).catch(() => {});
-      const postCloseUrl = safePageUrl(page);
+      const postCloseUrl = safePageUrl(resolvePage(pageSource));
       if (
         matchesDestinationUrl(
           postCloseUrl,
@@ -919,12 +938,12 @@ export async function navigateViaFacebookUI(
       }
       const clickedBanner = await markAndClickSpaLink(
         execOp,
-        page,
+        pageSource,
         guard,
         signal,
         `spa-banner-${bannerKind}`,
         () =>
-          markTargetInScope(page, 'banner', {
+          markTargetInScope(pageSource, 'banner', {
             kind: bannerKind,
             ownProfileHref: activeCaps.ownProfileHref,
           }),
@@ -932,7 +951,7 @@ export async function navigateViaFacebookUI(
 
       if (!clickedBanner) return null;
       const landed = await waitForUrlMatch(
-        page,
+        pageSource,
         guard,
         signal,
         timeoutMs,
@@ -946,7 +965,7 @@ export async function navigateViaFacebookUI(
           (bannerKind === 'friends' && /^https:\/\/www\.facebook\.com\/friends/i.test(u)),
       );
       if (!landed) return null;
-      const landedUrl = safePageUrl(page);
+      const landedUrl = safePageUrl(resolvePage(pageSource));
       if (/^\/marketplace\/ineligible\/?$/i.test(new URL(landedUrl).pathname)) {
         return { status: 'unavailable', reason: 'MARKETPLACE_UNAVAILABLE', url: landedUrl };
       }
@@ -961,7 +980,7 @@ export async function navigateViaFacebookUI(
           return { status: 'navigated', method: 'banner', url: landedUrl };
         }
         if (await trySubTab(destination)) {
-          const subUrl = safePageUrl(page);
+          const subUrl = safePageUrl(resolvePage(pageSource));
           emitSpaClicked('banner', subUrl);
           return { status: 'navigated', method: 'banner', url: subUrl };
         }
@@ -981,28 +1000,28 @@ export async function navigateViaFacebookUI(
         destination === 'friends_suggestions';
       const clickedLeft = await markAndClickSpaLink(
         execOp,
-        page,
+        pageSource,
         guard,
         signal,
         `spa-left-${destination}`,
         async () =>
-          (await markTargetInScope(page, 'left_nav', {
+          (await markTargetInScope(pageSource, 'left_nav', {
             kind: destination,
             ownProfileHref: activeCaps.ownProfileHref,
           })) ||
           (scanMainToo &&
-            (await markTargetInScope(page, 'main', {
+            (await markTargetInScope(pageSource, 'main', {
               kind: destination,
               ownProfileHref: activeCaps.ownProfileHref,
             }))),
       ).catch(() => false);
 
       if (!clickedLeft) return null;
-      const landed = await waitForUrlMatch(page, guard, signal, timeoutMs, (u) =>
+      const landed = await waitForUrlMatch(pageSource, guard, signal, timeoutMs, (u) =>
         matchesDestinationUrl(u, destination, activeCaps.ownProfileHref, opts?.expectedUrlMatch),
       );
       if (!landed) return null;
-      const landedUrl = safePageUrl(page);
+      const landedUrl = safePageUrl(resolvePage(pageSource));
       if (/^\/marketplace\/ineligible\/?$/i.test(new URL(landedUrl).pathname)) {
         return { status: 'unavailable', reason: 'MARKETPLACE_UNAVAILABLE', url: landedUrl };
       }
@@ -1018,18 +1037,18 @@ export async function navigateViaFacebookUI(
     if (destination === 'story_create') {
       const clickedStoryCard = await markAndClickSpaLink(
         execOp,
-        page,
+        pageSource,
         guard,
         signal,
         'spa-main-story-create',
-        () => markTargetInScope(page, 'main', { kind: 'story_create' }),
+        () => markTargetInScope(pageSource, 'main', { kind: 'story_create' }),
       ).catch(() => false);
       if (clickedStoryCard) {
-        const landed = await waitForUrlMatch(page, guard, signal, timeoutMs, (u) =>
+        const landed = await waitForUrlMatch(pageSource, guard, signal, timeoutMs, (u) =>
           matchesDestinationUrl(u, destination, caps.ownProfileHref, opts?.expectedUrlMatch),
         );
         if (landed) {
-          const toUrl = safePageUrl(page);
+          const toUrl = safePageUrl(resolvePage(pageSource));
           emitSpaClicked('left_nav', toUrl);
           return { status: 'navigated', method: 'left_nav', url: toUrl };
         }
@@ -1041,7 +1060,7 @@ export async function navigateViaFacebookUI(
     if (tier2Result) return tier2Result;
 
     // Tier 3: narrow-viewport [role="banner"] Menu popover
-    if (caps.hasMenuButton || (await markBannerMenuButton(page).catch(() => false))) {
+    if (caps.hasMenuButton || (await markBannerMenuButton(pageSource).catch(() => false))) {
       const menuKind =
         destination === 'groups_discover' || destination === 'groups_joins'
           ? 'groups'
@@ -1050,24 +1069,29 @@ export async function navigateViaFacebookUI(
             : destination;
       let openedMenu = false;
       try {
-        openedMenu = await markAndClickSpaLink(execOp, page, guard, signal, 'spa-banner-menu', () =>
-          markBannerMenuButton(page),
+        openedMenu = await markAndClickSpaLink(
+          execOp,
+          pageSource,
+          guard,
+          signal,
+          'spa-banner-menu',
+          () => markBannerMenuButton(pageSource),
         ).catch(() => false);
         if (openedMenu) {
           await sleepAbortable(450, signal);
           const popoverMatched = await markAndClickSpaLink(
             execOp,
-            page,
+            pageSource,
             guard,
             signal,
             `spa-popover-${menuKind}`,
             async () =>
-              (await markTargetInScope(page, 'popover', {
+              (await markTargetInScope(pageSource, 'popover', {
                 kind: destination,
                 ownProfileHref: caps.ownProfileHref,
               })) ||
               (menuKind !== destination &&
-                (await markTargetInScope(page, 'popover', {
+                (await markTargetInScope(pageSource, 'popover', {
                   kind: menuKind,
                   ownProfileHref: caps.ownProfileHref,
                 }))),
@@ -1076,7 +1100,7 @@ export async function navigateViaFacebookUI(
           if (popoverMatched) {
             openedMenu = false;
             const landed = await waitForUrlMatch(
-              page,
+              pageSource,
               guard,
               signal,
               timeoutMs,
@@ -1093,7 +1117,7 @@ export async function navigateViaFacebookUI(
                   /^https:\/\/www\.facebook\.com\/friends/i.test(u)),
             );
             if (landed) {
-              const landedUrl = safePageUrl(page);
+              const landedUrl = safePageUrl(resolvePage(pageSource));
               if (/^\/marketplace\/ineligible\/?$/i.test(new URL(landedUrl).pathname)) {
                 return {
                   status: 'unavailable',
@@ -1112,7 +1136,7 @@ export async function navigateViaFacebookUI(
                   destination === 'friends_suggestions') &&
                 (await trySubTab(destination))
               ) {
-                const subUrl = safePageUrl(page);
+                const subUrl = safePageUrl(resolvePage(pageSource));
                 emitSpaClicked('menu_popover', subUrl);
                 return { status: 'navigated', method: 'menu_popover', url: subUrl };
               }
@@ -1121,7 +1145,9 @@ export async function navigateViaFacebookUI(
         }
       } finally {
         if (openedMenu) {
-          await execOp('spa-close-menu', () => page.keyboard.press('Escape')).catch(() => {});
+          await execOp('spa-close-menu', () =>
+            resolvePage(pageSource).keyboard.press('Escape'),
+          ).catch(() => {});
           await sleepAbortable(180, signal).catch(() => {});
         }
       }
@@ -1133,7 +1159,11 @@ export async function navigateViaFacebookUI(
         destination === 'groups_discover' ||
         destination === 'groups_joins')
     ) {
-      return { status: 'unavailable', reason: 'GROUPS_UNAVAILABLE', url: safePageUrl(page) };
+      return {
+        status: 'unavailable',
+        reason: 'GROUPS_UNAVAILABLE',
+        url: safePageUrl(resolvePage(pageSource)),
+      };
     }
 
     // Tier 4: Reels theater transition — exit theater to / via Banner/Logo once and retry Tier 1-2
@@ -1156,13 +1186,13 @@ export async function navigateViaFacebookUI(
     if (startedOnReelsTheater && reelsExitTargets.has(destination)) {
       const clickedHome = await markAndClickSpaLink(
         execOp,
-        page,
+        pageSource,
         guard,
         signal,
         'spa-exit-reel-home',
         async () =>
-          (await markTargetInScope(page, 'banner', { kind: 'home' })) ||
-          (await page
+          (await markTargetInScope(pageSource, 'banner', { kind: 'home' })) ||
+          (await resolvePage(pageSource)
             .evaluate((attr) => {
               for (const old of Array.from(document.querySelectorAll(`[${attr}]`))) {
                 old.removeAttribute(attr);
@@ -1182,12 +1212,16 @@ export async function navigateViaFacebookUI(
             .catch(() => false)),
       ).catch(() => false);
       if (clickedHome) {
-        const onHome = await waitForUrlMatch(page, guard, signal, Math.min(timeoutMs, 3_000), (u) =>
-          matchesDestinationUrl(u, 'home', caps.ownProfileHref),
+        const onHome = await waitForUrlMatch(
+          pageSource,
+          guard,
+          signal,
+          Math.min(timeoutMs, 3_000),
+          (u) => matchesDestinationUrl(u, 'home', caps.ownProfileHref),
         );
         if (onHome) {
           await sleepAbortable(350, signal).catch(() => {});
-          const refreshedCaps = await probeFacebookNavCapabilities(page).catch(() => caps);
+          const refreshedCaps = await probeFacebookNavCapabilities(pageSource).catch(() => caps);
           const tier1Retry = await tryTier1Banner(refreshedCaps);
           if (tier1Retry) return tier1Retry;
           const tier2Retry = await tryTier2LeftNav(refreshedCaps);
@@ -1198,17 +1232,17 @@ export async function navigateViaFacebookUI(
   } else if (destination.kind === 'group_target') {
     const clickedGroup = await markAndClickSpaLink(
       execOp,
-      page,
+      pageSource,
       guard,
       signal,
       'spa-group-target',
       async () =>
-        (await markTargetInScope(page, 'left_nav', {
+        (await markTargetInScope(pageSource, 'left_nav', {
           kind: 'group_target',
           groupId: destination.groupId,
           groupName: destination.groupName,
         })) ||
-        (await markTargetInScope(page, 'main', {
+        (await markTargetInScope(pageSource, 'main', {
           kind: 'group_target',
           groupId: destination.groupId,
           groupName: destination.groupName,
@@ -1216,11 +1250,11 @@ export async function navigateViaFacebookUI(
     ).catch(() => false);
 
     if (clickedGroup) {
-      const landed = await waitForUrlMatch(page, guard, signal, timeoutMs, (u) =>
+      const landed = await waitForUrlMatch(pageSource, guard, signal, timeoutMs, (u) =>
         matchesDestinationUrl(u, destination, caps.ownProfileHref, opts?.expectedUrlMatch),
       );
       if (landed) {
-        const toUrl = safePageUrl(page);
+        const toUrl = safePageUrl(resolvePage(pageSource));
         emitSpaClicked('left_nav', toUrl);
         return { status: 'navigated', method: 'left_nav', url: toUrl };
       }
@@ -1229,14 +1263,18 @@ export async function navigateViaFacebookUI(
 
   // Tier 5: Safe fallback
   if (fallbackUrl) {
-    await gotoFallback(execOp, page, guard, fallbackUrl, destination, opts);
+    await gotoFallback(execOp, pageSource, guard, fallbackUrl, destination, opts);
   }
-  return { status: 'navigated', method: 'fallback_goto', url: safePageUrl(page) };
+  return {
+    status: 'navigated',
+    method: 'fallback_goto',
+    url: safePageUrl(resolvePage(pageSource)),
+  };
 }
 
 export async function performNaturalSearch(
   execOp: SpaNavExecOp,
-  page: Page,
+  pageSource: SpaNavPageSource,
   guard: SpaNavGuard,
   signal: AbortSignal,
   scope: 'global' | 'marketplace' | 'groups',
@@ -1247,7 +1285,7 @@ export async function performNaturalSearch(
   await guard();
 
   const findAndMarkSearchInput = async (): Promise<'input' | 'button' | 'none'> =>
-    page.evaluate(
+    resolvePage(pageSource).evaluate(
       ({ attr, sc }) => {
         for (const old of Array.from(document.querySelectorAll(`[${attr}]`))) {
           old.removeAttribute(attr);
@@ -1333,44 +1371,48 @@ export async function performNaturalSearch(
       { attr: FACEBOOK_SPA_NAV_ATTR, sc: scope },
     );
 
-  if (typeof page.url !== 'function' || typeof page.evaluate !== 'function') return false;
+  const initialPage = resolvePage(pageSource);
+  if (typeof initialPage.url !== 'function' || typeof initialPage.evaluate !== 'function') {
+    return false;
+  }
   let state = await findAndMarkSearchInput().catch(() => 'none' as const);
   if (state === 'button') {
     await execOp('spa-open-search', async () => {
-      await page.locator(SPA_NAV_MARKER_CSS).first().click({ timeout: 3_000 });
+      await resolvePage(pageSource).locator(SPA_NAV_MARKER_CSS).first().click({ timeout: 3_000 });
     });
     await sleepAbortable(350, signal);
     state = await findAndMarkSearchInput().catch(() => 'none' as const);
   }
   if (state !== 'input') return false;
 
-  const beforeUrl = safePageUrl(page);
+  const beforeUrl = safePageUrl(resolvePage(pageSource));
   await execOp('spa-natural-search', async () => {
-    const loc = page.locator(SPA_NAV_MARKER_CSS).first();
+    const activePage = resolvePage(pageSource);
+    const loc = activePage.locator(SPA_NAV_MARKER_CSS).first();
     await loc.click({ timeout: 3_000 });
-    await page.keyboard.press('Control+A').catch(() => {});
-    await page.keyboard.press('Backspace').catch(() => {});
+    await activePage.keyboard.press('Control+A').catch(() => {});
+    await activePage.keyboard.press('Backspace').catch(() => {});
     for (const ch of Array.from(query)) {
       await guard();
-      await page.keyboard.type(ch);
+      await activePage.keyboard.type(ch);
       await sleepAbortable(55 + Math.floor(Math.random() * 81), signal);
     }
     await guard();
-    await page.keyboard.press('Enter');
+    await activePage.keyboard.press('Enter');
   });
-  await waitForUrlMatch(page, guard, signal, DEFAULT_SPA_TIMEOUT_MS, (u) => u !== beforeUrl);
+  await waitForUrlMatch(pageSource, guard, signal, DEFAULT_SPA_TIMEOUT_MS, (u) => u !== beforeUrl);
   await sleepAbortable(450, signal);
   return true;
 }
 
 export async function returnToHomeSmoothly(
   execOp: SpaNavExecOp,
-  page: Page,
+  pageSource: SpaNavPageSource,
   guard: SpaNavGuard,
   signal: AbortSignal,
   opts?: SpaNavigateOptions,
 ): Promise<SpaNavigateResult> {
-  const result = await navigateViaFacebookUI(execOp, page, guard, signal, 'home', opts);
+  const result = await navigateViaFacebookUI(execOp, pageSource, guard, signal, 'home', opts);
   await sleepAbortable(1_000 + Math.floor(Math.random() * 1_000), signal);
   return result;
 }

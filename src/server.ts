@@ -12,6 +12,7 @@ import type { GoogleSheetsService } from './application/google-sheets-service.js
 import type { GroupBumperService } from './application/group-bumper-service.js';
 import type { GroupInviterService } from './application/group-inviter-service.js';
 import type { GroupPosterService } from './application/group-poster-service.js';
+import type { PluginHostService } from './application/plugin-host-service.js';
 import type { ProfileInspectionService } from './application/profile-inspection.js';
 import { TaskNotificationMonitor } from './application/task-notification-monitor.js';
 import type { WindowLayoutService } from './application/window-layout.js';
@@ -26,6 +27,7 @@ import type { WindowsOcrClient } from './infrastructure/bluestacks-vision.js';
 import { releaseControllerPort, reserveControllerPort } from './infrastructure/controller-port.js';
 import { startDesktopHostingMonitor } from './infrastructure/desktop-hosting-monitor.js';
 import { DevDiagnosticsFileWriter } from './infrastructure/dev-diagnostics-writer.js';
+import { startEventLoopMonitor } from './infrastructure/event-loop-monitor.js';
 import type { ExtensionUpdates } from './infrastructure/extension-updates.js';
 import { GraphAvatar } from './infrastructure/graph-avatar.js';
 import { scheduleStartupAccountAvatarLocalization } from './infrastructure/group-bumper-avatar.js';
@@ -44,6 +46,10 @@ import { loadServerConfig } from './infrastructure/server-config.js';
 import { buildServerKernelHooks } from './infrastructure/server-kernel-wiring.js';
 import { buildServerAppRoutes } from './infrastructure/server-routes-wiring.js';
 import { runBoundedServerShutdown } from './infrastructure/server-shutdown.js';
+import {
+  StartupStageTracker,
+  appendStartupDiagnosticLog,
+} from './infrastructure/startup-diagnostics.js';
 import { applyPendingWorkspaceReset } from './infrastructure/workspace-reset.js';
 import {
   applyPendingWorkspaceRestore,
@@ -54,6 +60,10 @@ import type { ProfileLifecyclePort } from './shared/profile-lifecycle.js';
 import { LayoutDisplays } from './shared/window-layout.js';
 const controllerLoopDelay = monitorEventLoopDelay({ resolution: 20 });
 controllerLoopDelay.enable();
+const startupTracker = new StartupStageTracker((msg) => {
+  process.parentPort?.postMessage(msg);
+});
+startupTracker.enterStage('extension_sync');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
 const extensionSources = [
@@ -70,6 +80,7 @@ for (const candidate of extensionSources) {
 }
 if (!extensionSource) throw Error('BUNDLED_EXTENSION_MISSING');
 const bundledExtension = await syncProductExtensionDirectory(extensionSource);
+startupTracker.enterStage('config_load');
 const { softwareVersion, identity, executionAcceptance } = await loadServerConfig(root);
 if (
   Boolean(process.env.WORKBENCH_AI_WORKSPACE_DIR?.trim()) ||
@@ -98,11 +109,13 @@ const browserLabels = new LocalBrowserLabels([
 ]);
 const graphAvatar = new GraphAvatar(() => process.env.WORKBENCH_GRAPH_AVATAR_TOKEN);
 const port = Number(process.env.WORKBENCH_PORT ?? process.env.BRIDGE_TEST_PORT ?? 18767);
+startupTracker.enterStage('port_bind');
 const binding = await reserveControllerPort(port);
 let repository: WorkspaceStore;
 let persistence: PersistenceClient;
 let restoreRequested = false;
 try {
+  startupTracker.enterStage('sqlite_open');
   restoreRequested = (await new FilesystemWorkspaceRestore(dataDir).status()).state === 'READY';
   await applyPendingWorkspaceRestore(dataDir, softwareVersion);
   persistence = await PersistenceClient.open(dataDir, (completed, total) => {
@@ -168,6 +181,7 @@ let groupPosterServiceRef: GroupPosterService | undefined;
 let groupInviterServiceRef: GroupInviterService | undefined;
 let autoSchedulerServiceRef: AutoSchedulerService | undefined;
 let googleSheetsServiceRef: GoogleSheetsService | undefined;
+let pluginHostRef: PluginHostService | undefined;
 let scheduleOfflineHygieneRef: ((profileId: string) => void) | undefined;
 let featureExecutionRef: FeatureExecutionRegistry | undefined;
 let agentBrowserManagerRef: AgentBrowserManager | undefined;
@@ -176,6 +190,7 @@ let mcpHttpHandler:
   ((req: http.IncomingMessage, res: http.ServerResponse) => Promise<boolean>) | undefined;
 let bridge: Awaited<ReturnType<typeof startBridgeServer>>;
 try {
+  startupTracker.enterStage('bridge_listen');
   await repository.tasks.recoverOnStartup(!restoreRequested);
   bridge = await startBridgeServer({
     extensionIdle: async (peer) => {
@@ -324,6 +339,10 @@ try {
             googleSheetsServiceRef = v;
           },
           getGoogleSheetsService: () => googleSheetsServiceRef,
+          setPluginHost: (v) => {
+            pluginHostRef = v;
+          },
+          getPluginHost: () => pluginHostRef,
           setAgentBrowserManager: (v) => {
             agentBrowserManagerRef = v;
           },
@@ -337,6 +356,12 @@ try {
   });
   await autoSchedulerServiceRef?.start();
   googleSheetsServiceRef?.start();
+  startupTracker.enterStage('plugin_load');
+  await pluginHostRef?.discoverAndLoadAll().catch((err: unknown) => {
+    devDiag.emit('WARN', 'SYSTEM', 'PLUGIN_HOST_STARTUP_FAILED', {
+      reason: err instanceof Error ? err.message : 'STARTUP_FAILED',
+    });
+  });
   eventHub.startDigestMonitor(async () => {
     const activeIds = (await featureExecutionRef?.activeModuleIds()) ?? [];
     const peerSig = [...bridge.core.peers.values()]
@@ -419,6 +444,7 @@ devDiag.emit('INFO', 'SYSTEM', 'SOFTWARE_STARTED', {
 const cleanupTimer = setInterval(() => {
   void dataCleanup?.automatic().catch(() => {});
 }, 60000);
+const eventLoopMonitor = startEventLoopMonitor();
 let autoInspectRunning = false;
 const runAutoInspectSweep = () => {
   if (autoInspectRunning || shuttingDown || !autoInspectSweepRef) return;
@@ -450,6 +476,14 @@ const notificationTimer = setInterval(async () => {
   } catch {}
 }, 1000);
 console.log('Browser Workbench dashboard: ' + bridge.origin);
+const startupReadySummary = startupTracker.finishReady();
+void appendStartupDiagnosticLog(dataDir, startupReadySummary);
+devDiag.emit('INFO', 'SYSTEM', 'STARTUP_STAGES_COMPLETED', {
+  data: {
+    totalElapsedMs: startupReadySummary.totalElapsedMs,
+    stages: startupReadySummary.stages.map((s) => ({ stage: s.stage, elapsedMs: s.elapsedMs })),
+  },
+});
 process.parentPort?.postMessage({ type: 'READY', origin: bridge.origin });
 const startupAvatarLocalization = scheduleStartupAccountAvatarLocalization({
   repository,
@@ -468,11 +502,13 @@ async function shutdown() {
       clearTimeout(autoInspectInitialTimer);
       clearInterval(autoInspectTimer);
       stopHostingMonitor();
+      eventLoopMonitor.stop();
       clearInterval(cleanupTimer);
     },
     stopServices: async () => {
       await Promise.allSettled([
         activeRuntime?.close(),
+        pluginHostRef?.shutdownAll(),
         autoSchedulerServiceRef?.shutdown(),
         googleSheetsServiceRef?.shutdown(),
         groupBumperServiceRef?.shutdown(),

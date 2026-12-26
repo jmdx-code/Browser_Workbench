@@ -5,7 +5,13 @@ import type { Core, Peer } from '../bridge/core.js';
 import type { CompatibleRepository } from '../domain/persistence.js';
 import type { CheckDailyRiskLimitFn } from '../shared/daily-risk-limits.js';
 import { devDiag } from '../shared/dev-diagnostics.js';
-import type { BumperScope, BumperSettings, BumperTarget } from '../shared/group-bumper.js';
+import type {
+  BumperPendingOperation,
+  BumperScope,
+  BumperSettings,
+  BumperTarget,
+  PendingRecheckItemResult,
+} from '../shared/group-bumper.js';
 import {
   FacebookGroupSessionHelper,
   InFlightBumperCoordinator,
@@ -61,6 +67,7 @@ import {
   typeBumperComment,
 } from './group-bumper/bumper-post-flow.js';
 import { createBumperSessionRuntime } from './group-bumper/bumper-session.js';
+import { recheckPendingBumperOperation } from './group-bumper/bumper-pending-recheck.js';
 import {
   refreshBumperTargetBatch,
   refreshBumperTargets,
@@ -160,6 +167,18 @@ export class GroupBumperBrowserAdapter implements BumperRunner {
     options?: Parameters<typeof refreshBumperTargetBatch>[3],
   ) {
     return refreshBumperTargetBatch(this.refresherDeps(), kind, items, options);
+  }
+  async recheckPendingOperation(op: BumperPendingOperation): Promise<PendingRecheckItemResult> {
+    return recheckPendingBumperOperation(
+      {
+        kernel: this.kernel,
+        core: this.core,
+        isBusy: this.isBusy,
+        hasControl: (id) => this.hasControl(id),
+        isReadingProfile: (id) => this.isReadingProfile(id),
+      },
+      op,
+    );
   }
   async stop(id: string) {
     const connection = this.connections.get(id);
@@ -307,13 +326,15 @@ export class GroupBumperBrowserAdapter implements BumperRunner {
               sourceMode,
             );
           callbacks.status(`正在查找 · ${group.name}`, quota.today);
-          if (quota.today >= settings.dailyMaxLikesPerAccount) {
-            stats.quotaReached = true;
-            callbacks.status(
-              `今日已达上限 (${quota.today}/${settings.dailyMaxLikesPerAccount})`,
-              quota.today,
+          if (this.checkDailyRiskLimit) {
+            const cap = await Promise.resolve(this.checkDailyRiskLimit(profileId, 'bump')).catch(
+              () => ({ allowed: true, reason: null }),
             );
-            break;
+            if (!cap.allowed) {
+              stats.quotaReached = true;
+              callbacks.status(cap.reason ?? '今日已达浏览器安全日限额，自动跳过保护', quota.today);
+              break;
+            }
           }
           const groupCtx: BumperGroupFeedContext = {
               group,

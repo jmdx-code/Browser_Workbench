@@ -858,13 +858,13 @@ describe('Cycle 5 Top-Down Fixes Regression Suite', () => {
     assert.equal(profileDisplayName({ id, alias: '用户8--', browserName: '用户8--' }), '用户8--');
     assert.equal(
       profileDisplayName({ id, alias: 'Chrome 1a761215', browserName: '   ' }),
-      'Chrome 1a761215',
+      '浏览器 · 1a761215',
     );
     assert.equal(
       profileDisplayName({ id, alias: '', browserName: null, name: '备选名' }),
       '备选名',
     );
-    assert.equal(profileDisplayName({ id, alias: '', browserName: null }), '1a761215');
+    assert.equal(profileDisplayName({ id, alias: '', browserName: null }), '浏览器 · 1a761215');
     assert.equal(profileDisplayName(null, '自定义兜底'), '自定义兜底');
     assert.equal(profileDisplayName(undefined), '浏览器');
   });

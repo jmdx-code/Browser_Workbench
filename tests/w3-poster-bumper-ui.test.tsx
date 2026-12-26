@@ -7,7 +7,11 @@ import { GroupBumperPage } from '../src/renderer/group-bumper-page.js';
 import { GroupPosterPage } from '../src/renderer/group-poster-page.js';
 import { parseElectronFilePaths } from '../src/renderer/matrix-grid.js';
 import { PosterMaterialCardGrid } from '../src/renderer/modules/poster-material-cards.js';
-import { PosterMaterialDetailModal } from '../src/renderer/modules/poster-material-detail-modal.js';
+import {
+  PendingReviewModal,
+  PosterMaterialDetailModal,
+} from '../src/renderer/modules/poster-material-detail-modal.js';
+import { mapBumperPendingItems } from '../src/renderer/group-bumper-controls.js';
 import { PopoverMenu } from '../src/renderer/popover-menu.js';
 import { PosterMaterialMatrix } from '../src/renderer/poster-material-matrix.js';
 import { BumperSettings } from '../src/shared/group-bumper.js';
@@ -19,6 +23,8 @@ vi.mock('../src/renderer/api.js', () => ({
     targetListCommand: vi.fn(),
     bumperAction: vi.fn(),
     bumperState: vi.fn(),
+    recheckBumperPending: vi.fn(),
+    resolveBumperPendingBatch: vi.fn(),
     posterAction: vi.fn(),
     posterState: vi.fn(),
     posterLogs: vi.fn(),
@@ -465,11 +471,32 @@ describe('W3 Group Poster & Bumper UI Suite', () => {
       settings: BumperSettings.parse({}),
       pageSettings: BumperSettings.parse({}),
       comments: [
-        { id: '00000000-0000-4000-8000-000000000001', text: 'Group A', usedCount: 0, createdAt: 1 },
+        {
+          id: '00000000-0000-4000-8000-000000000001',
+          text: 'Unified A',
+          usedCount: 0,
+          createdAt: 1,
+        },
+        {
+          id: '00000000-0000-4000-8000-000000000002',
+          text: 'Unified B',
+          usedCount: 0,
+          createdAt: 2,
+        },
       ],
       pageComments: [
-        { id: '00000000-0000-4000-8000-000000000002', text: 'Page A', usedCount: 0, createdAt: 1 },
-        { id: '00000000-0000-4000-8000-000000000003', text: 'Page B', usedCount: 0, createdAt: 2 },
+        {
+          id: '00000000-0000-4000-8000-000000000001',
+          text: 'Unified A',
+          usedCount: 0,
+          createdAt: 1,
+        },
+        {
+          id: '00000000-0000-4000-8000-000000000002',
+          text: 'Unified B',
+          usedCount: 0,
+          createdAt: 2,
+        },
       ],
       total: 0,
       pageTotal: 0,
@@ -493,7 +520,7 @@ describe('W3 Group Poster & Bumper UI Suite', () => {
     await click(
       [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('留言列表')),
     );
-    expect(host.textContent).toContain('专页作用域');
+    expect(host.textContent).toContain('共用同一套留言话术');
     expect(host.querySelector('[data-testid="bumper-comment-line-count"]')?.textContent).toBe(
       '2 条',
     );
@@ -510,8 +537,8 @@ describe('W3 Group Poster & Bumper UI Suite', () => {
     expect(api.bumperAction).not.toHaveBeenCalled();
     await click([...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存'));
     expect(api.bumperAction).toHaveBeenCalledWith(
-      'page-comments',
-      expect.objectContaining({ scope: 'page', texts: [] }),
+      'comments',
+      expect.objectContaining({ scope: 'group', texts: [] }),
     );
 
     // Standalone closeBrowserOnFinish toggle
@@ -520,9 +547,9 @@ describe('W3 Group Poster & Bumper UI Suite', () => {
     );
     expect(closeSwitch).toBeTruthy();
     await click(closeSwitch);
-    expect(window.localStorage.getItem('wb.pageBumper.closeBrowserOnFinish')).toBe('1');
+    expect(window.localStorage.getItem('wb.groupBumper.closeBrowserOnFinish')).toBe('1');
     expect(api.bumperAction).toHaveBeenLastCalledWith(
-      'page-settings',
+      'settings',
       expect.objectContaining({ closeBrowserOnFinish: true }),
     );
   });
@@ -676,5 +703,112 @@ describe('W3 Group Poster & Bumper UI Suite', () => {
         }),
       ],
     });
+  });
+
+  it('PendingReviewModal renders readable evidence, profileDisplayName, batch toolbar, and auto-recheck summary', async () => {
+    const items = mapBumperPendingItems(
+      [
+        {
+          id: '11111111-2222-3333-4444-555555555555',
+          profileId: 'p1',
+          accountId: '100088',
+          groupId: '88001',
+          groupName: 'Myanmar Group',
+          pageId: '61501',
+          pageName: 'Pwint Page',
+          postId: '991122',
+          postUrl: 'https://www.facebook.com/groups/88001/posts/991122/',
+          commentText: 'Hello Burmese community',
+          actionKind: 'comment',
+          reason: 'Comment receipt unconfirmed',
+          updatedAt: Date.now(),
+        },
+        {
+          id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          profileId: 'p1',
+          accountId: '100088',
+          groupId: '88001',
+          groupName: 'Myanmar Group',
+          pageId: '61501',
+          pageName: 'Pwint Page',
+          postId: '991123',
+          postUrl: 'https://www.facebook.com/groups/88001/posts/991123/',
+          actionKind: 'like',
+          reason: 'Like receipt unconfirmed',
+          updatedAt: Date.now(),
+        },
+      ],
+      [
+        {
+          id: 'p1',
+          alias: 'Chrome 3ac47f33',
+          browserName: 'Pwint Nilar',
+          name: null,
+        },
+      ],
+    );
+
+    expect(items[0]?.accountLabel).toBe('Pwint Nilar');
+    expect(items[0]?.postUrl).toBe('https://www.facebook.com/groups/88001/posts/991122/');
+    expect(items[0]?.commentText).toBe('Hello Burmese community');
+
+    const onRecheck = vi.fn().mockResolvedValue({
+      results: [
+        {
+          operationId: '11111111-2222-3333-4444-555555555555',
+          verdict: 'confirmed',
+          detail: '已确认留言',
+        },
+        {
+          operationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          verdict: 'inconclusive',
+          detail: '对应浏览器当前不在线',
+        },
+      ],
+      confirmedCount: 1,
+      notAppliedCount: 0,
+      inconclusiveCount: 1,
+    });
+    const onResolveBatch = vi.fn().mockResolvedValue(undefined);
+
+    await act(async () =>
+      root.render(
+        <PendingReviewModal
+          title="顶贴待核对操作"
+          items={items}
+          busy={false}
+          onResolve={async () => {}}
+          onRecheck={onRecheck}
+          onResolveBatch={onResolveBatch}
+          onClose={() => {}}
+        />,
+      ),
+    );
+
+    expect(host.textContent).toContain('Pwint Nilar');
+    expect(host.textContent).toContain('Hello Burmese community');
+    expect(host.textContent).toContain('打开原帖 ↗');
+    expect(host.textContent).not.toContain('11111111-2222-3333-4444-555555555555');
+    expect(host.textContent).toContain('#11111111');
+
+    const recheckAllBtn = [...host.querySelectorAll('button')].find(
+      (b) => b.textContent?.trim() === '一键自动复查',
+    );
+    await click(recheckAllBtn);
+    expect(onRecheck).toHaveBeenCalledWith([
+      '11111111-2222-3333-4444-555555555555',
+      'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    ]);
+    expect(host.textContent).toContain('确认已发 1 条，解锁未发 0 条，需人工核对 1 条');
+    expect(host.textContent).toContain('对应浏览器当前不在线');
+
+    const unlockAllBtn = [...host.querySelectorAll('button')].find(
+      (b) => b.textContent?.trim() === '全部解锁重试',
+    );
+    await click(unlockAllBtn);
+    expect(onResolveBatch).toHaveBeenCalledWith(
+      ['aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'],
+      'not_applied',
+    );
   });
 });

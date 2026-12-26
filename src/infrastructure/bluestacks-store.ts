@@ -71,7 +71,6 @@ const DEFAULT_BUMPER = BumperSettings.parse({
   searchMode: 'page_group_feed',
   maxConcurrentProfiles: 4,
 });
-const DEFAULT_PAGE_BUMPER = BumperSettings.parse({ maxPostsPerPage: 3, maxConcurrentProfiles: 4 });
 function initBluestacksSchema(db: DatabaseSync): void {
   ensureTargetLibrarySchema(db);
   ensurePostBumpRecordsSchema(db);
@@ -144,6 +143,12 @@ function initBluestacksSchema(db: DatabaseSync): void {
         Q.s(r.numeric_account_id).trim(),
         Q.s(r.id),
       );
+  for (const r of Q.allRows(
+    db,
+    "SELECT id,account_name FROM bluestacks_instances WHERE account_name <> ''",
+  ))
+    if (BS.isProfileMenuSubtitlePlaceholder(Q.s(r.account_name)))
+      Q.run(db, "UPDATE bluestacks_instances SET account_name='' WHERE id=?", Q.s(r.id));
 }
 const isCompositeRowAcc = (raw: string, r: Record<string, unknown>) =>
   BS.isCompositePlaceholderBsAccountId(raw, Q.s(r.display_name), Q.s(r.instance_key));
@@ -158,11 +163,14 @@ function mapInstanceRow(r: Record<string, unknown>, online = false): BS.Bluestac
         )
       : null,
     rawAccId = Q.s(r.account_id).trim(),
+    rawAccName = Q.s(r.account_name).trim(),
+    cleanAccName = BS.isProfileMenuSubtitlePlaceholder(rawAccName) ? '' : rawAccName,
     cleanAccId = isCompositeRowAcc(rawAccId, r) ? Q.s(r.numeric_account_id).trim() : rawAccId;
   const { managedIdentitiesJson: _m, ...base } = Q.camel(r);
   return BS.BluestacksInstanceSchema.parse({
     ...base,
     accountId: cleanAccId,
+    accountName: cleanAccName,
     alias: Q.nonEmptyTrimmed(r.alias),
     folderId: Q.nonEmptyTrimmed(r.folder_id),
     adbPort,
@@ -202,6 +210,149 @@ function mapLoginSummaryRow(r: Record<string, unknown>): BS.BluestacksLoginAccou
     updatedAt: Q.n(r.updated_at, 0),
   };
 }
+function pruneOfflinePhantomInstances(
+  db: DatabaseSync,
+  onlineKeys: ReadonlyArray<string>,
+  authoritativeNamedList = false,
+): void {
+  const onlineSet = new Set(onlineKeys);
+  const allRows = Q.allRows(
+    db,
+    'SELECT id,instance_key,adb_port,alias,folder_id,fb_lite_installed,account_state,account_id,account_name,avatar_url,identity_type,numeric_account_id,managed_identities_json,android_sdk,fb_lite_version FROM bluestacks_instances',
+  );
+  const namedPorts = new Set<number>();
+  const namedSuffixNums = new Set<number>();
+  const byPort = new Map<number, Record<string, unknown>[]>();
+  const bySuffix = new Map<number, Record<string, unknown>[]>();
+  const bareMasters: Record<string, unknown>[] = [];
+  for (const r of allRows) {
+    const k = Q.s(r.instance_key);
+    if (BS.isSyntheticIpPortInstanceKey(k)) continue;
+    const p = Q.n(r.adb_port);
+    if (p > 0) {
+      namedPorts.add(p);
+      const list = byPort.get(p) ?? [];
+      list.push(r);
+      byPort.set(p, list);
+    }
+    const m = /_(\d+)$/.exec(k);
+    if (m?.[1]) {
+      const suffixNum = Number(m[1]);
+      if (Number.isInteger(suffixNum) && suffixNum >= 1) {
+        namedSuffixNums.add(suffixNum);
+        const list = bySuffix.get(suffixNum) ?? [];
+        list.push(r);
+        bySuffix.set(suffixNum, list);
+      }
+    } else bareMasters.push(r);
+  }
+  if (!authoritativeNamedList && namedPorts.size === 0 && namedSuffixNums.size === 0) return;
+  const hasLoginStmt = db.prepare('SELECT 1 FROM bluestacks_login_accounts WHERE instance_id=?');
+  const moveLoginStmt = db.prepare(
+    'UPDATE bluestacks_login_accounts SET instance_id=? WHERE instance_id=?',
+  );
+  const updTargetStmt = db.prepare(
+    'UPDATE bluestacks_instances SET alias=?, folder_id=?, fb_lite_installed=COALESCE(fb_lite_installed, ?), account_state=?, account_id=?, account_name=?, avatar_url=?, identity_type=?, numeric_account_id=?, managed_identities_json=?, android_sdk=COALESCE(android_sdk, ?), fb_lite_version=COALESCE(fb_lite_version, ?) WHERE id=?',
+  );
+  const delStmt = db.prepare(
+    'DELETE FROM bluestacks_instances WHERE id=? AND NOT EXISTS (SELECT 1 FROM bluestacks_login_accounts WHERE instance_id=?)',
+  );
+  const cleanName = (raw: unknown): string => {
+    const t = Q.s(raw).trim();
+    return BS.isProfileMenuSubtitlePlaceholder(t) ? '' : t;
+  };
+  for (const s of allRows) {
+    const k = Q.s(s.instance_key);
+    if (!BS.isSyntheticIpPortInstanceKey(k) || onlineSet.has(k)) continue;
+    const sId = Q.s(s.id);
+    if (!sId) continue;
+    const port = Q.n(s.adb_port);
+    const derivedSuffix = port >= 5565 && (port - 5555) % 10 === 0 ? (port - 5555) / 10 : null;
+    const suffixMatch = derivedSuffix !== null && namedSuffixNums.has(derivedSuffix);
+    const portRows = byPort.get(port) ?? [];
+    const suffixRows = derivedSuffix !== null ? (bySuffix.get(derivedSuffix) ?? []) : [];
+    const target =
+      portRows.length === 1
+        ? portRows[0]
+        : suffixRows.length === 1
+          ? suffixRows[0]
+          : port === 5555 && bareMasters.length === 1
+            ? bareMasters[0]
+            : undefined;
+    const sAlias = Q.s(s.alias).trim();
+    const sFolder = Q.nonEmptyTrimmed(s.folder_id);
+    const sFbInst = s.fb_lite_installed === 1 ? 1 : s.fb_lite_installed === 0 ? 0 : null;
+    const sSdk = Number(s.android_sdk);
+    const sSdkVal = Number.isFinite(sSdk) && sSdk > 0 ? Math.round(sSdk) : null;
+    const sVerVal = Q.nonEmptyTrimmed(s.fb_lite_version);
+    const sName = cleanName(s.account_name);
+    const sAccId = Q.s(s.account_id).trim();
+    const sNumId = Q.s(s.numeric_account_id).trim();
+    if (target) {
+      const tId = Q.s(target.id);
+      const tAlias = Q.s(target.alias).trim();
+      const tFolder = Q.nonEmptyTrimmed(target.folder_id);
+      const tAv = Q.nonEmptyTrimmed(target.avatar_url);
+      const sAv = Q.nonEmptyTrimmed(s.avatar_url);
+      const tState = Q.s(target.account_state, 'unknown');
+      const tName = cleanName(target.account_name);
+      const tAccId = Q.s(target.account_id).trim();
+      const tNumId = Q.s(target.numeric_account_id).trim();
+      const tEmptyAcct = tState === 'unknown' && !tName && !tAccId && !tNumId;
+      const sState = Q.s(s.account_state, 'unknown');
+      const nextAlias = tAlias || sAlias || null;
+      const nextFolder = tFolder !== null ? tFolder : sFolder;
+      const copyAcct = tEmptyAcct && sState !== 'unknown';
+      const nextState = copyAcct ? sState : tState;
+      const nextAccId = copyAcct ? sAccId : tAccId;
+      const nextName = copyAcct ? sName : tName;
+      const nextAv = copyAcct ? (tAv ?? sAv) : tAv;
+      const nextIdType = copyAcct
+        ? Q.s(s.identity_type, 'unknown')
+        : Q.s(target.identity_type, 'unknown');
+      const nextNumId = copyAcct ? sNumId : tNumId;
+      const nextManaged = copyAcct
+        ? Q.s(s.managed_identities_json, '[]')
+        : Q.s(target.managed_identities_json, '[]');
+      updTargetStmt.run(
+        nextAlias,
+        nextFolder,
+        sFbInst,
+        nextState,
+        nextAccId,
+        nextName,
+        nextAv,
+        nextIdType,
+        nextNumId,
+        nextManaged,
+        sSdkVal,
+        sVerVal,
+        tId,
+      );
+      target.alias = nextAlias;
+      target.folder_id = nextFolder;
+      target.account_state = nextState;
+      target.account_id = nextAccId;
+      target.account_name = nextName;
+      target.avatar_url = nextAv;
+      target.identity_type = nextIdType;
+      target.numeric_account_id = nextNumId;
+      target.managed_identities_json = nextManaged;
+      if (hasLoginStmt.get(sId) && !hasLoginStmt.get(tId)) {
+        moveLoginStmt.run(tId, sId);
+      }
+      const canDropAlias = !sAlias || Boolean(nextAlias);
+      const canDropFolder = sFolder === null || nextFolder !== null;
+      if (!hasLoginStmt.get(sId) && canDropAlias && canDropFolder) {
+        delStmt.run(sId, sId);
+      }
+      continue;
+    }
+    if (sAlias || sFolder !== null || sName || sAccId || sNumId || hasLoginStmt.get(sId)) continue;
+    if (!authoritativeNamedList && !namedPorts.has(port) && !suffixMatch) continue;
+    delStmt.run(sId, sId);
+  }
+}
 export class SqliteBluestacksRepository {
   private readonly targetLibrary: SqliteTargetLibraryRepository;
   constructor(
@@ -218,16 +369,17 @@ export class SqliteBluestacksRepository {
     );
     const parseBumper = (raw: unknown, extra: Record<string, unknown>, fb: BumperSettings) =>
       Q.parseWithFallback(() => BumperSettings.parse({ ...extra, ...Q.parseJsonObject(raw) }), fb);
+    const unifiedBumper = parseBumper(
+      r?.bumper_settings,
+      { maxConcurrentProfiles: 4 },
+      DEFAULT_BUMPER,
+    );
     return {
       installDir: BS.normalizeLocalPathInput(Q.nonEmptyTrimmed(r?.install_dir)),
       confPath: BS.normalizeLocalPathInput(Q.nonEmptyTrimmed(r?.conf_path)),
       apkPath: BS.normalizeLocalPathInput(Q.nonEmptyTrimmed(r?.apk_path)),
-      bumperSettings: parseBumper(r?.bumper_settings, { maxConcurrentProfiles: 4 }, DEFAULT_BUMPER),
-      pageBumperSettings: parseBumper(
-        r?.page_bumper_settings,
-        { maxPostsPerPage: 3, maxConcurrentProfiles: 4 },
-        DEFAULT_PAGE_BUMPER,
-      ),
+      bumperSettings: unifiedBumper,
+      pageBumperSettings: unifiedBumper,
       riskLimitSettings: Q.parseWithFallback(
         () => BS.BluestacksRiskLimitSettings.parse(Q.parseJsonObject(r?.risk_limit_settings)),
         BS.DEFAULT_BLUESTACKS_RISK_LIMIT_SETTINGS,
@@ -244,10 +396,13 @@ export class SqliteBluestacksRepository {
   }
   saveRiskLimitSettings = (i: unknown) =>
     saveBluestacksJsonCol(this.db, 'risk_limit_settings', BS.BluestacksRiskLimitSettings.parse(i));
-  saveBumperSettings = (i: unknown) =>
-    saveBluestacksJsonCol(this.db, 'bumper_settings', BumperSettings.parse(i));
-  savePageBumperSettings = (i: unknown) =>
-    saveBluestacksJsonCol(this.db, 'page_bumper_settings', BumperSettings.parse(i));
+  saveBumperSettings = (i: unknown) => {
+    const parsed = BumperSettings.parse(i);
+    saveBluestacksJsonCol(this.db, 'bumper_settings', parsed);
+    saveBluestacksJsonCol(this.db, 'page_bumper_settings', parsed);
+    return parsed;
+  };
+  savePageBumperSettings = (i: unknown) => this.saveBumperSettings(i);
   saveInviterSettings = (i: unknown) =>
     saveBluestacksJsonCol(
       this.db,
@@ -441,8 +596,13 @@ export class SqliteBluestacksRepository {
   }
   upsertDiscoveredInstances(
     items: ReadonlyArray<DiscoveredInstanceRecord>,
+    options?: { prunePhantoms?: boolean; authoritativeNamedList?: boolean },
   ): BS.BluestacksInstance[] {
     const now = Date.now();
+    const safePortVal = (raw: number, fallback: number) =>
+      Number.isInteger(raw) && raw >= 1 && raw <= 65535 ? raw : fallback;
+    const safeDimVal = (raw: number, fallback: number) =>
+      Number.isInteger(raw) && raw >= 100 && raw <= 8000 ? raw : fallback;
     return transaction(this.db, () => {
       let nextOrder = Q.nextSortOrder(this.db, 'bluestacks_instances', 'folder_id IS NULL');
       const selectByKey = this.db.prepare(
@@ -466,9 +626,9 @@ export class SqliteBluestacksRepository {
             key,
             item.displayName.trim() || key,
             nextOrder++,
-            item.adbPort,
-            item.fbWidth,
-            item.fbHeight,
+            safePortVal(item.adbPort, 5555),
+            safeDimVal(item.fbWidth, 900),
+            safeDimVal(item.fbHeight, 1600),
             instNum,
             inst === false ? 'missing-app' : 'unknown',
             now,
@@ -488,9 +648,15 @@ export class SqliteBluestacksRepository {
                   : prevState;
           upd.run(
             item.displayName.trim() || Q.s(ex.display_name),
-            item.adbPort > 0 ? item.adbPort : Q.n(ex.adb_port),
-            item.fbWidth > 0 ? item.fbWidth : Q.n(ex.fb_width),
-            item.fbHeight > 0 ? item.fbHeight : Q.n(ex.fb_height),
+            item.adbPort >= 1 && item.adbPort <= 65535 && Number.isInteger(item.adbPort)
+              ? item.adbPort
+              : safePortVal(Q.n(ex.adb_port), 5555),
+            item.fbWidth >= 100 && item.fbWidth <= 8000 && Number.isInteger(item.fbWidth)
+              ? item.fbWidth
+              : safeDimVal(Q.n(ex.fb_width), 900),
+            item.fbHeight >= 100 && item.fbHeight <= 8000 && Number.isInteger(item.fbHeight)
+              ? item.fbHeight
+              : safeDimVal(Q.n(ex.fb_height), 1600),
             merged === true ? 1 : merged === false ? 0 : null,
             nextState,
             item.androidSdk ?? null,
@@ -500,7 +666,14 @@ export class SqliteBluestacksRepository {
           );
         }
       }
-      return this.listInstances(items.filter((i) => i.online).map((i) => i.instanceKey));
+      const onlineKeys = items
+        .filter((i) => i.online)
+        .map((i) => i.instanceKey.trim())
+        .filter(Boolean);
+      if (options?.prunePhantoms !== false) {
+        pruneOfflinePhantomInstances(this.db, onlineKeys, Boolean(options?.authoritativeNamedList));
+      }
+      return this.listInstances(onlineKeys);
     });
   }
   saveInspectionResult(input: {
@@ -680,7 +853,7 @@ export class SqliteBluestacksRepository {
     sourceMode: BumperScope = 'group',
   ) {
     const saved = this.savedSettings(),
-      settings = sourceMode === 'page' ? saved.pageBumperSettings : saved.bumperSettings,
+      settings = saved.bumperSettings,
       { today, postCount, duplicate } = queryBumperEligibilityCounts(
         this.db,
         accountId,
@@ -699,16 +872,10 @@ export class SqliteBluestacksRepository {
       duplicate,
       riskLimitReason: riskEval?.reason ?? null,
       allowed:
-        !duplicate &&
-        (riskEval ? riskEval.allowed : true) &&
-        today < settings.dailyMaxLikesPerAccount &&
-        postCount < settings.maxLikesPerPost,
+        !duplicate && (riskEval ? riskEval.allowed : true) && postCount < settings.maxLikesPerPost,
     };
   }
-  private consumeComment = (mode: BumperScope) => {
-    const s = this.savedSettings();
-    return (mode === 'page' ? s.pageBumperSettings : s.bumperSettings).consumeCommentOnUse;
-  };
+  private consumeComment = () => this.savedSettings().bumperSettings.consumeCommentOnUse;
   recordBump(input: BumperLog, commentId?: string): boolean {
     const row = BumperLogInputSchema.parse(input);
     if (!row.liked && !row.commentText && !row.storyShared) return false;
@@ -720,7 +887,7 @@ export class SqliteBluestacksRepository {
       sourceMode: mode,
       carrier: 'bluestacks',
       commentId,
-      consumeCommentOnUse: this.consumeComment(mode),
+      consumeCommentOnUse: this.consumeComment(),
       isDuplicate: () =>
         this.eligibility(row.accountId, row.profileId, row.postId, row.bumpedAt, mode).duplicate,
     });
@@ -737,19 +904,19 @@ export class SqliteBluestacksRepository {
         );
   targets = (kind: 'groups' | 'pages'): BumperTarget[] =>
     kind === 'groups' ? this.targetLibrary.listBumperGroups() : this.targetLibrary.listPages();
-  comments = (scope: BumperScope = 'group'): BumperComment[] =>
-    listBumperCommentsFromDb(this.db, scope, false);
+  comments = (_scope: BumperScope = 'group'): BumperComment[] =>
+    listBumperCommentsFromDb(this.db, 'group', false);
   pickComment = (
     postId: string,
     random = Math.random(),
     excludeIds: ReadonlyArray<string> = [],
-    scope: BumperScope = 'group',
+    _scope: BumperScope = 'group',
   ): BumperComment | null =>
     pickBumperCommentFromDb(
       this.db,
       postId,
-      scope,
-      this.consumeComment(scope),
+      'group',
+      this.consumeComment(),
       random,
       excludeIds,
       false,

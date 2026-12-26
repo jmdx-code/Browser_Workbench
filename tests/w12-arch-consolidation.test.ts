@@ -299,9 +299,11 @@ test('W12-3: Workboard.onLimitChange dynamically expands runRecordsPoll capacity
       },
     });
 
+    const todayStr = new Date().toISOString().slice(0, 10);
     const ctx = createGoogleSheetsContext(
       store.googleSheets,
       {
+        now: () => Date.parse(`${todayStr}T12:00:00Z`),
         workspace: {
           snapshot: async () => ({
             profiles: allProfiles,
@@ -325,7 +327,7 @@ test('W12-3: Workboard.onLimitChange dynamically expands runRecordsPoll capacity
             formulaRows: [
               ['发帖日期', '小组id', '小组名字', '专页id', '专页名字', '贴文链接', '电脑1号'],
               [
-                '2026-12-01',
+                todayStr,
                 'g1',
                 'Group 1',
                 'pg1',
@@ -337,7 +339,7 @@ test('W12-3: Workboard.onLimitChange dynamically expands runRecordsPoll capacity
             formattedRows: [
               ['发帖日期', '小组id', '小组名字', '专页id', '专页名字', '贴文链接', '电脑1号'],
               [
-                '2026-12-01',
+                todayStr,
                 'g1',
                 'Group 1',
                 'pg1',

@@ -313,7 +313,10 @@ test('W7 BUG-03/04/05: offline missing-app classification, closeWindowOnFinish o
       path.join(process.cwd(), 'src/infrastructure/bluestacks-device/device-instance-lifecycle.ts'),
       'utf8',
     );
-    assert.match(lifeSrc, /\['disconnect', existing\.serial\], \{ timeoutMs: 1500 \}/);
+    assert.match(
+      lifeSrc,
+      /\['disconnect', (?:existing\.serial|liveSerial)\], \{ timeoutMs: 1500 \}/,
+    );
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

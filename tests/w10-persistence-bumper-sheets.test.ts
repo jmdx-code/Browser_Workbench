@@ -205,13 +205,11 @@ test('W10-1: Zero-default Zod patches & W10 defaults (risk limits 200/50/50/300/
   const recPatch = UpdateSheetLinkInput.parse({
     id: uid(),
     recordsConfig: {
-      bumperSettings: { maxLikesPerPost: 3 },
-      pageBumperSettings: { shareToStoryProbability: 25 },
+      bumperSettings: { maxLikesPerPost: 3, shareToStoryProbability: 25 },
     },
   });
   assert.deepEqual(recPatch.recordsConfig, {
-    bumperSettings: { maxLikesPerPost: 3 },
-    pageBumperSettings: { shareToStoryProbability: 25 },
+    bumperSettings: { maxLikesPerPost: 3, shareToStoryProbability: 25 },
   });
   assert.equal('enabled' in (recPatch.recordsConfig ?? {}), false);
   assert.equal('machineName' in (recPatch.recordsConfig ?? {}), false);
@@ -221,8 +219,7 @@ test('W10-1: Zero-default Zod patches & W10 defaults (risk limits 200/50/50/300/
   assert.equal(fullRec.groupFallbackToDirect, true);
   assert.equal(fullRec.pageBumpMode, 'page_timeline');
   assert.equal(fullRec.pageFallbackToDirect, true);
-  assert.equal(fullRec.useSeparatePageComments, false);
-  assert.equal(fullRec.pageBumperSettings.shareToStoryProbability, 10);
+  assert.equal(fullRec.bumperSettings.shareToStoryProbability, 10);
   assert.equal(LibraryExportMode.parse('append'), 'append');
   assert.equal(LibraryExportMode.parse('overwrite'), 'overwrite');
 });
@@ -247,20 +244,12 @@ test('W10-2: syncMaxConcurrency + interleaved partial updateLink calls never wip
         groupFallbackToDirect: false,
         pageBumpMode: 'direct',
         pageFallbackToDirect: false,
-        useSeparatePageComments: true,
         commentPool: ['G1', 'G2', 'G3'],
-        pageCommentPool: ['P1', 'P2'],
         bumperSettings: {
           maxLikesPerPost: 7,
           likeProbability: 85,
           consumeCommentOnUse: true,
           shareToStoryProbability: 22,
-        },
-        pageBumperSettings: {
-          maxLikesPerPost: 4,
-          likeProbability: 90,
-          consumeCommentOnUse: true,
-          shareToStoryProbability: 33,
         },
       },
     });
@@ -294,9 +283,6 @@ test('W10-2: syncMaxConcurrency + interleaved partial updateLink calls never wip
         repo.updateLink({ id: rec.id, recordsConfig: { commentPool: ['G2', 'G3'] } }),
       ),
       Promise.resolve().then(() =>
-        repo.updateLink({ id: rec.id, recordsConfig: { pageCommentPool: ['P2'] } }),
-      ),
-      Promise.resolve().then(() =>
         repo.updateLink({ id: rec.id, recordsConfig: { bumperSettings: { likeProbability: 75 } } }),
       ),
       Promise.resolve().then(() =>
@@ -314,17 +300,11 @@ test('W10-2: syncMaxConcurrency + interleaved partial updateLink calls never wip
     assert.equal(afterRec.recordsConfig.groupFallbackToDirect, false);
     assert.equal(afterRec.recordsConfig.pageBumpMode, 'direct');
     assert.equal(afterRec.recordsConfig.pageFallbackToDirect, false);
-    assert.equal(afterRec.recordsConfig.useSeparatePageComments, true);
     assert.deepEqual(afterRec.recordsConfig.commentPool, ['G2', 'G3']);
-    assert.deepEqual(afterRec.recordsConfig.pageCommentPool, ['P2']);
     assert.equal(afterRec.recordsConfig.bumperSettings.maxLikesPerPost, 7);
     assert.equal(afterRec.recordsConfig.bumperSettings.likeProbability, 75);
     assert.equal(afterRec.recordsConfig.bumperSettings.shareToStoryProbability, 22);
     assert.equal(afterRec.recordsConfig.bumperSettings.maxConcurrentProfiles, 14);
-    assert.equal(afterRec.recordsConfig.pageBumperSettings.maxLikesPerPost, 4);
-    assert.equal(afterRec.recordsConfig.pageBumperSettings.likeProbability, 90);
-    assert.equal(afterRec.recordsConfig.pageBumperSettings.shareToStoryProbability, 33);
-    assert.equal(afterRec.recordsConfig.pageBumperSettings.maxConcurrentProfiles, 14);
 
     assert.ok(afterSched?.scheduleConfig);
     assert.equal(afterSched.scheduleConfig.enabled, true);
@@ -354,7 +334,6 @@ test('W10-3: Migration v64 -> v65 upgrades defaults while preserving enabled, cu
         enabled: true,
         machineName: 'PC-1',
         bumperSettings: { shareToStoryProbability: 0, maxLikesPerPost: 42 },
-        pageBumperSettings: { shareToStoryProbability: 0, maxLikesPerPost: 19 },
       },
     });
     await store1.close();
@@ -402,7 +381,7 @@ test('W10-3: Migration v64 -> v65 upgrades defaults while preserving enabled, cu
         const ver = (checkDb.prepare('PRAGMA user_version').get() as { user_version: number })
           .user_version;
         assert.equal(ver, workspaceSchemaVersion);
-        assert.equal(workspaceSchemaVersion, 65);
+        assert.equal(workspaceSchemaVersion, 67);
         assert.deepEqual(checkDb.prepare('PRAGMA foreign_key_check').all(), []);
       } finally {
         checkDb.close();
@@ -426,20 +405,19 @@ test('W10-3: Migration v64 -> v65 upgrades defaults while preserving enabled, cu
       assert.deepEqual(bs.riskLimitSettings.perInstanceOverrides[bsCustom], { dailyMaxPosts: 7 });
       assert.equal(bs.bumperSettings.shareToStoryProbability, 10);
       assert.equal(bs.bumperSettings.maxLikesPerPost, 77);
-      assert.equal(bs.pageBumperSettings.shareToStoryProbability, 35);
+      assert.equal(bs.pageBumperSettings.shareToStoryProbability, 10);
       assert.equal(bs.inviterSettings.invitesPerGroup, 50);
       assert.equal(bs.posterSettings.maxGroupsPerInstance, 3);
 
       assert.equal(store2.groupInviter.getSettings().invitesPerGroup, 50);
       assert.equal(store2.groupBumper.settings().shareToStoryProbability, 10);
       assert.equal(store2.groupBumper.settings().maxLikesPerPost, 66);
-      assert.equal(store2.groupBumper.pageSettings().shareToStoryProbability, 25);
+      assert.equal(store2.groupBumper.pageSettings().shareToStoryProbability, 10);
 
       const recAfter = store2.googleSheets.getLink(rec.id);
       assert.equal(recAfter?.recordsConfig?.bumperSettings.shareToStoryProbability, 10);
       assert.equal(recAfter?.recordsConfig?.bumperSettings.maxLikesPerPost, 42);
-      assert.equal(recAfter?.recordsConfig?.pageBumperSettings.shareToStoryProbability, 10);
-      assert.equal(recAfter?.recordsConfig?.pageBumperSettings.maxLikesPerPost, 19);
+      assert.equal('pageBumperSettings' in (recAfter?.recordsConfig ?? {}), false);
     } finally {
       await store2.close();
     }
@@ -613,16 +591,9 @@ test('W10-5: Cloud Sheets split Group vs Page bumping (maxLikesPerPost, modes, f
         groupFallbackToDirect: false,
         pageBumpMode: 'direct',
         pageFallbackToDirect: true,
-        useSeparatePageComments: true,
-        commentPool: ['GroupCmt1', 'GroupCmt2'],
-        pageCommentPool: ['PageCmt1', 'PageCmt2'],
+        commentPool: ['UnifiedCmt1', 'UnifiedCmt2'],
         bumperSettings: {
           maxLikesPerPost: 3,
-          consumeCommentOnUse: true,
-          maxPostAgeHours: 48,
-        },
-        pageBumperSettings: {
-          maxLikesPerPost: 2,
           consumeCommentOnUse: true,
           maxPostAgeHours: 48,
         },
@@ -710,7 +681,6 @@ test('W10-5: Cloud Sheets split Group vs Page bumping (maxLikesPerPost, modes, f
         capturedInputs.push(input);
         const out: DirectPostBumpResult[] = [];
         for (const post of input.posts) {
-          const isPage = post.groupId === '-';
           const res: DirectPostBumpResult = {
             postCode: post.postCode,
             postUrl: post.postUrl,
@@ -719,8 +689,7 @@ test('W10-5: Cloud Sheets split Group vs Page bumping (maxLikesPerPost, modes, f
             commented: true,
           };
           await input.onPostBumped(res);
-          if (isPage) await input.onPageCommentConsumed?.('PageCmt1');
-          else await input.onCommentConsumed?.('GroupCmt1');
+          if (post.postCode === 'POST-G1') await input.onCommentConsumed?.('UnifiedCmt1');
           out.push(res);
         }
         return out;
@@ -744,22 +713,19 @@ test('W10-5: Cloud Sheets split Group vs Page bumping (maxLikesPerPost, modes, f
     const firstCall = capturedInputs[0];
     assert.ok(firstCall);
     assert.equal(firstCall.settings.maxLikesPerPost, 3);
-    assert.equal(firstCall.pageSettings?.maxLikesPerPost, 2);
     assert.equal(firstCall.groupBumpMode, 'page_group_feed');
     assert.equal(firstCall.groupFallbackToDirect, false);
     assert.equal(firstCall.pageBumpMode, 'direct');
     assert.equal(firstCall.pageFallbackToDirect, true);
-    assert.equal(firstCall.useSeparatePageComments, true);
-    assert.deepEqual(firstCall.pageCommentPool, ['PageCmt1', 'PageCmt2']);
+    assert.deepEqual(firstCall.commentPool, ['UnifiedCmt1', 'UnifiedCmt2']);
 
     const afterLink = repo.getLink(rec.id);
-    assert.deepEqual(afterLink?.recordsConfig?.commentPool, ['GroupCmt2']);
-    assert.deepEqual(afterLink?.recordsConfig?.pageCommentPool, ['PageCmt2']);
+    assert.deepEqual(afterLink?.recordsConfig?.commentPool, ['UnifiedCmt2']);
 
     const grpRecord = repo.getRecordPost(rec.id, 'POST-G1');
     const pageRecord = repo.getRecordPost(rec.id, 'POST-P1');
     assert.equal(grpRecord?.localBumpedCount, 3);
-    assert.equal(pageRecord?.localBumpedCount, 2);
+    assert.equal(pageRecord?.localBumpedCount, 3);
   } finally {
     db.close();
   }

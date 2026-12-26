@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { Socket } from 'node:net';
 import {
+  bluestacksDisplayTitle,
   hasUnsupportedOcrScript,
   nameSimilarity,
   type BluestacksInstance,
@@ -135,6 +136,32 @@ export function isTcpPortOpen(port: number, timeoutMs = 160): Promise<boolean> {
     socket.connect(port, '127.0.0.1');
   });
 }
+export async function checkTcpPortsBatched(
+  ports: ReadonlyArray<number>,
+  probeFn: (port: number, timeoutMs?: number) => Promise<boolean> = isTcpPortOpen,
+  options: { batchSize?: number; timeoutMs?: number } = {},
+): Promise<Set<number>> {
+  const uniquePorts = [...new Set(ports.filter((p) => Number.isInteger(p) && p > 0 && p <= 65535))];
+  const rawBatch = Number(options.batchSize);
+  const rawTimeout = Number(options.timeoutMs);
+  const batchSize = Math.max(
+    1,
+    Math.min(32, Math.round(Number.isFinite(rawBatch) ? rawBatch : 16)),
+  );
+  const timeoutMs = Math.max(
+    80,
+    Math.min(5000, Math.round(Number.isFinite(rawTimeout) ? rawTimeout : 300)),
+  );
+  const open = new Set<number>();
+  for (let i = 0; i < uniquePorts.length; i += batchSize) {
+    const batch = uniquePorts.slice(i, i + batchSize);
+    const results = await Promise.all(
+      batch.map(async (port) => ({ port, ok: await probeFn(port, timeoutMs).catch(() => false) })),
+    );
+    for (const r of results) if (r.ok) open.add(r.port);
+  }
+  return open;
+}
 export interface ParsedBluestacksConfEntry {
   instanceKey: string;
   displayName: string;
@@ -154,7 +181,8 @@ export function parseBluestacksConfContent(content: string): ParsedBluestacksCon
       fbHeight?: number;
     }
   >();
-  for (const line of content.split(/\r?\n/)) {
+  const normalized = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
+  for (const line of normalized.split(/\r?\n/)) {
     const m =
       /^bst\.instance\.([^.]+)\.(display_name|adb_port|status\.adb_port|fb_width|fb_height)="([^"]*)"/.exec(
         line.trim(),
@@ -172,10 +200,22 @@ export function parseBluestacksConfContent(content: string): ParsedBluestacksCon
   return [...map].map(([instanceKey, v]) => ({
     instanceKey,
     displayName: v.displayName?.trim() || instanceKey,
-    configuredPort: v.adbPort && v.adbPort > 0 ? v.adbPort : 5555,
-    statusPort: v.statusPort && v.statusPort > 0 ? v.statusPort : null,
-    fbWidth: v.fbWidth && v.fbWidth >= 100 ? v.fbWidth : 900,
-    fbHeight: v.fbHeight && v.fbHeight >= 100 ? v.fbHeight : 1600,
+    configuredPort:
+      Number.isInteger(v.adbPort) && (v.adbPort ?? 0) >= 1 && (v.adbPort ?? 0) <= 65535
+        ? Number(v.adbPort)
+        : 5555,
+    statusPort:
+      Number.isInteger(v.statusPort) && (v.statusPort ?? 0) >= 1 && (v.statusPort ?? 0) <= 65535
+        ? Number(v.statusPort)
+        : null,
+    fbWidth:
+      Number.isInteger(v.fbWidth) && (v.fbWidth ?? 0) >= 100 && (v.fbWidth ?? 0) <= 8000
+        ? Number(v.fbWidth)
+        : 900,
+    fbHeight:
+      Number.isInteger(v.fbHeight) && (v.fbHeight ?? 0) >= 100 && (v.fbHeight ?? 0) <= 8000
+        ? Number(v.fbHeight)
+        : 1600,
   }));
 }
 let clipboardQueue: Promise<unknown> = Promise.resolve();
@@ -295,13 +335,34 @@ export const COMMON_INSTALL_DIRS = [
   'C:\\Program Files\\BlueStacks_nxt',
   'D:\\Program Files\\BlueStacks_nxt',
   'E:\\Program Files\\BlueStacks_nxt',
+  'F:\\Program Files\\BlueStacks_nxt',
+  'C:\\Program Files\\BlueStacks_nxt_cn',
+  'D:\\Program Files\\BlueStacks_nxt_cn',
+  'C:\\Program Files\\BlueStacks_msi5',
+  'D:\\Program Files\\BlueStacks_msi5',
+  'D:\\BlueStacks_nxt',
+  'E:\\BlueStacks_nxt',
+  'F:\\BlueStacks_nxt',
   'C:\\Program Files\\BlueStacks_bgp64',
 ];
 export const COMMON_CONF_PATHS = [
-  'D:\\BlueStacks_nxt\\bluestacks.conf',
+  ...(process.env.PROGRAMDATA
+    ? [
+        `${process.env.PROGRAMDATA}\\BlueStacks_nxt\\bluestacks.conf`,
+        `${process.env.PROGRAMDATA}\\BlueStacks_nxt_cn\\bluestacks.conf`,
+        `${process.env.PROGRAMDATA}\\BlueStacks_msi5\\bluestacks.conf`,
+      ]
+    : []),
   'C:\\ProgramData\\BlueStacks_nxt\\bluestacks.conf',
+  'D:\\BlueStacks_nxt\\bluestacks.conf',
+  'C:\\ProgramData\\BlueStacks_nxt_cn\\bluestacks.conf',
+  'D:\\BlueStacks_nxt_cn\\bluestacks.conf',
+  'C:\\ProgramData\\BlueStacks_msi5\\bluestacks.conf',
+  'D:\\BlueStacks_msi5\\bluestacks.conf',
   'E:\\BlueStacks_nxt\\bluestacks.conf',
   'F:\\BlueStacks_nxt\\bluestacks.conf',
+  'G:\\BlueStacks_nxt\\bluestacks.conf',
+  'H:\\BlueStacks_nxt\\bluestacks.conf',
 ];
 export type RunnerDevicePort = Pick<
   BluestacksDeviceManager,
@@ -312,6 +373,8 @@ export type RunnerDevicePort = Pick<
       BluestacksDeviceManager,
       | 'pasteIntoFocused'
       | 'detectAbnormalScreen'
+      | 'detectAbnormalScreenDetail'
+      | 'reportAbnormalAccountState'
       | 'isLoginOrLoggedOutXml'
       | 'getEvidenceRecorder'
       | 'openOwnProfileTimeline'
@@ -348,22 +411,73 @@ const detectAbnormalScreenCompat = async (
     : typeof devices.isLoginOrLoggedOutXml === 'function' && devices.isLoginOrLoggedOutXml(xml)
       ? 'logged-out'
       : null;
+type AbnormalScreenDetailResult = {
+  state: 'logged-out' | 'verification' | 'restricted';
+  reason: string;
+  ocrText: string;
+  png: Buffer | null;
+};
+const defaultAbnormalErrorMessage = (
+  state: 'logged-out' | 'verification' | 'restricted',
+  detailReason?: string,
+): string => {
+  const clean = detailReason?.trim();
+  if (clean) return clean;
+  return state === 'logged-out'
+    ? 'FB Lite 账号已退出登录'
+    : state === 'verification'
+      ? 'FB Lite 账号触发安全验证 (Checkpoint)'
+      : 'FB Lite 账号已被封禁或停用';
+};
+const detectAbnormalScreenDetailCompat = async (
+  devices: Pick<
+    RunnerDevicePort,
+    'detectAbnormalScreenDetail' | 'detectAbnormalScreen' | 'isLoginOrLoggedOutXml'
+  >,
+  serial: string,
+  xml: LiteXmlNode | null,
+  png: Buffer | undefined,
+  signal: AbortSignal,
+): Promise<AbnormalScreenDetailResult | null> => {
+  if (typeof devices.detectAbnormalScreenDetail === 'function') {
+    return await devices.detectAbnormalScreenDetail(serial, xml, png, signal);
+  }
+  const abn = await detectAbnormalScreenCompat(devices, serial, xml, png, signal);
+  if (!abn) return null;
+  return {
+    state: abn,
+    reason: defaultAbnormalErrorMessage(abn),
+    ocrText: '',
+    png: png ?? null,
+  };
+};
 const assertHealthyScreen = async (
-  devices: Pick<RunnerDevicePort, 'detectAbnormalScreen' | 'isLoginOrLoggedOutXml'>,
+  devices: Pick<
+    RunnerDevicePort,
+    | 'detectAbnormalScreenDetail'
+    | 'detectAbnormalScreen'
+    | 'reportAbnormalAccountState'
+    | 'isLoginOrLoggedOutXml'
+  >,
+  instId: string | undefined,
   serial: string,
   xml: LiteXmlNode | null,
   png: Buffer,
   signal: AbortSignal,
 ) => {
-  const abn = await detectAbnormalScreenCompat(devices, serial, xml, png, signal);
-  if (abn)
-    throw new Error(
-      abn === 'logged-out'
-        ? 'FB Lite 账号已退出登录'
-        : abn === 'verification'
-          ? 'FB Lite 账号触发安全验证 (Checkpoint)'
-          : 'FB Lite 账号已被封禁或停用',
-    );
+  const detail = await detectAbnormalScreenDetailCompat(devices, serial, xml, png, signal);
+  if (!detail) return;
+  if (instId && typeof devices.reportAbnormalAccountState === 'function') {
+    await devices
+      .reportAbnormalAccountState(instId, detail.state, detail.reason, {
+        xml,
+        png: detail.png ?? png,
+        ocrText: detail.ocrText,
+        stage: 'screen-abnormal',
+      })
+      .catch(() => null);
+  }
+  throw new Error(defaultAbnormalErrorMessage(detail.state, detail.reason));
 };
 const ocrCompact = async (ocr: OcrRecognizer, png: Buffer, rect: RectBounds) =>
   (await ocr.recognizeBounds(png, rect)).replace(/\s+/g, '');
@@ -415,7 +529,7 @@ export async function dismissComposerWithDiscard(
       n.bounds.h >= 36 &&
       n.bounds.h <= 120,
   );
-  const match = await findOcrNode(ocr, dlgPng, btns, /放弃|舍弃|不保存|discard/i);
+  const match = await findOcrNode(ocr, dlgPng, btns, /放弃|放棄|舍弃|捨棄|不保存|不儲存|discard/i);
   if (match) {
     await devices
       .tap900(serial, match.node.bounds.cx, match.node.bounds.cy, sw, sh, signal)
@@ -427,10 +541,11 @@ export const GALLERY_NEXT_RE =
   /继续|繼續|continue|下一步|完成|确定|確定|next|done|ရှေ့ဆက်|tiếp|ถัดไป/i;
 const GALLERY_CAMERA_RE = /相机|相機|camera|拍照|录像|錄影|ကင်မရာ|máyảnh|กล้อง/i;
 const MEDIA_PERM_SCREEN_RE =
-  /allowfacebookliteto|allowaccess|accessyourcamera|accessyourphotos|accessphotos|takepictures|permissioncontroller|允许.*访问|使用.*相机|访问.*照片|访问.*媒体|权限/i;
+  /allowfacebookliteto|allowaccess|accessyourcamera|accessyourphotos|accessphotos|takepictures|permissioncontroller|允许.*访问|允許.*存取|使用.*相机|使用.*相機|访问.*照片|存取.*相片|访问.*媒体|存取.*媒體|权限|權限/i;
 const MEDIA_PERM_ALLOW_RE =
-  /allowaccess|whileusingtheapp|onlythistime|allowall|^allow$|允许访问|使用该应用时允许|仅在使用该应用时允许|始终允许|^允许$|继续|continue/i;
-const MEDIA_PERM_DENY_RE = /notnow|deny|don'?tallow|以后再说|暂不|拒绝|不允许|禁止/i;
+  /allowaccess|whileusingtheapp|onlythistime|allowall|^allow$|允许访问|允許存取|使用该应用时允许|使用應用程式時允許|仅在使用该应用时允许|僅在使用應用程式時允許|始终允许|一律允許|^允许$|^允許$|继续|繼續|continue/i;
+const MEDIA_PERM_DENY_RE =
+  /notnow|deny|don'?tallow|以后再说|稍後再說|暂不|拒絕|拒绝|不允许|不允許|禁止/i;
 export async function dismissMediaPermissionPrompts(
   devices: Pick<RunnerDevicePort, 'screencap' | 'dumpXml' | 'tap900'>,
   ocr: OcrRecognizer,
@@ -645,7 +760,7 @@ export async function tapHomeTab0(
 const COMPOSER_INTERSTITIAL_RE =
   /检查分享对象|檢查分享對象|谁能看到|誰能看到|分享对象|分享對象|所有视频帖现在都是|所有影片貼文現在都是|沿用这一设置|沿用這一設置|今后的帖子|今後的貼文|小组规则|社團規則|reviewaudience|whocansee|videosarenowreels|allvideosarenow|defaultaudience|futureposts|postaudience|grouprules|chooseaudience|selectdefaultaudience/i;
 const COMPOSER_INTERSTITIAL_CTA_RE =
-  /继续|下一步|完成|保存|确定|我同意|知道了|continue|next|done|save|ok|gotit|agree/i;
+  /继续|繼續|下一步|完成|保存|儲存|确定|確定|我同意|知道了|continue|next|done|save|ok|gotit|agree/i;
 export async function dismissComposerInterstitial(
   devices: Pick<RunnerDevicePort, 'screencap' | 'dumpXml' | 'tap900'>,
   ocr: OcrRecognizer,
@@ -728,12 +843,54 @@ export function createScreenOps(
     Partial<
       Pick<
         BluestacksInstance,
-        'id' | 'displayName' | 'instanceKey' | 'fbLiteVersion' | 'accountId' | 'numericAccountId'
+        | 'id'
+        | 'alias'
+        | 'displayName'
+        | 'instanceKey'
+        | 'fbLiteVersion'
+        | 'accountId'
+        | 'numericAccountId'
       >
     >,
   signal: AbortSignal,
 ) {
   const { serial, fbWidth: sw, fbHeight: sh } = inst;
+  const captureFailureEvidence = async (
+    stage: string,
+    reason: string,
+    cached?: { xml?: LiteXmlNode | null; png?: Buffer; ocrText?: string; sensitive?: boolean },
+  ) => {
+    const recorder = devices.getEvidenceRecorder?.();
+    if (!recorder || cached?.sensitive) return null;
+    try {
+      const png = cached?.png ?? (await devices.screencap(serial, signal).catch(() => null));
+      if (!png) return null;
+      const xml =
+        cached && 'xml' in cached
+          ? (cached.xml ?? null)
+          : await devices.dumpXml(serial, sw, sh, signal).catch(() => null);
+      const ocrSummary =
+        cached?.ocrText ??
+        (await ocrCompact(ocr, png, makeCanonicalRect(0, 60, 900, 1520)).catch(() => ''));
+      return await recorder.capture({
+        instanceId: inst.id || inst.instanceKey || serial,
+        instanceName: bluestacksDisplayTitle({
+          alias: inst.alias ?? '',
+          displayName: inst.displayName ?? '',
+          instanceKey: inst.instanceKey ?? serial,
+        }),
+        fbLiteVersion: inst.fbLiteVersion ?? null,
+        stage,
+        reason,
+        png,
+        xml,
+        ocrSummary,
+        sensitive: cached?.sensitive,
+      });
+    } catch {
+      return null;
+    }
+  };
   return {
     serial,
     sw,
@@ -745,37 +902,44 @@ export function createScreenOps(
     xml: () => devices.dumpXml(serial, sw, sh, signal),
     png: () => devices.screencap(serial, signal),
     capture: () => captureScreenAndXml(devices, serial, sw, sh, signal),
-    captureFailureEvidence: async (
-      stage: string,
-      reason: string,
-      cached?: { xml?: LiteXmlNode | null; png?: Buffer; ocrText?: string; sensitive?: boolean },
-    ) => {
-      const recorder = devices.getEvidenceRecorder?.();
-      if (!recorder || cached?.sensitive) return null;
-      try {
-        const png = cached?.png ?? (await devices.screencap(serial, signal).catch(() => null));
-        if (!png) return null;
-        const xml =
-          cached && 'xml' in cached
-            ? (cached.xml ?? null)
-            : await devices.dumpXml(serial, sw, sh, signal).catch(() => null);
-        const ocrSummary =
-          cached?.ocrText ??
-          (await ocrCompact(ocr, png, makeCanonicalRect(0, 60, 900, 1520)).catch(() => ''));
-        return await recorder.capture({
-          instanceId: inst.id || inst.instanceKey || serial,
-          instanceName: inst.displayName || inst.instanceKey || serial,
-          fbLiteVersion: inst.fbLiteVersion ?? null,
-          stage,
-          reason,
-          png,
+    captureFailureEvidence,
+    reportAbnormalAndThrow: async (
+      state: 'logged-out' | 'verification' | 'restricted',
+      detailOrStage?: string,
+      cached?: {
+        xml?: LiteXmlNode | null;
+        png?: Buffer;
+        ocrText?: string;
+        stage?: string;
+        reason?: string;
+      },
+    ): Promise<never> => {
+      const isStageSlug = Boolean(detailOrStage && /^[a-z0-9-]+$/i.test(detailOrStage));
+      const stage =
+        cached?.stage ?? (isStageSlug && detailOrStage ? detailOrStage : 'screen-abnormal');
+      const reason =
+        cached?.reason ??
+        (!isStageSlug && detailOrStage ? detailOrStage : defaultAbnormalErrorMessage(state));
+      const png = cached?.png ?? (await devices.screencap(serial, signal).catch(() => null));
+      const xml = cached && 'xml' in cached ? (cached.xml ?? null) : null;
+      if (inst.id && typeof devices.reportAbnormalAccountState === 'function') {
+        await devices
+          .reportAbnormalAccountState(inst.id, state, reason, {
+            xml,
+            png,
+            ...(cached?.ocrText !== undefined ? { ocrText: cached.ocrText } : {}),
+            stage,
+          })
+          .catch(() => null);
+      } else {
+        await captureFailureEvidence(stage, reason, {
           xml,
-          ocrSummary,
-          sensitive: cached?.sensitive,
+          ...(png ? { png } : {}),
+          ...(cached?.ocrText !== undefined ? { ocrText: cached.ocrText } : {}),
+          sensitive: state === 'logged-out',
         });
-      } catch {
-        return null;
       }
+      throw new Error(reason);
     },
     tap: (x: number, y: number, waitMs = 0) =>
       waitAfter(devices.tap900(serial, x, y, sw, sh, signal), waitMs, signal),
@@ -803,13 +967,15 @@ export function createScreenOps(
       await devices.openDeepLink(serial, url, sw, sh, signal);
       await abortableWait(waitMs, signal);
       const res = await captureScreenAndXml(devices, serial, sw, sh, signal);
-      await assertHealthyScreen(devices, serial, res.xml, res.png, signal);
+      await assertHealthyScreen(devices, inst.id, serial, res.xml, res.png, signal);
       return res;
     },
     healthy: (xml: LiteXmlNode | null, png: Buffer) =>
-      assertHealthyScreen(devices, serial, xml, png, signal),
+      assertHealthyScreen(devices, inst.id, serial, xml, png, signal),
     abnormal: (xml: LiteXmlNode | null, png?: Buffer) =>
       detectAbnormalScreenCompat(devices, serial, xml, png, signal),
+    abnormalDetail: (xml: LiteXmlNode | null, png?: Buffer) =>
+      detectAbnormalScreenDetailCompat(devices, serial, xml, png, signal),
     paste: (x: number, y: number, text: string) =>
       devices.pasteIntoFocused?.(serial, x, y, text, sw, sh, signal) ?? Promise.resolve(),
     tapLike: async (bounds: RectBounds, waitMs: number) => {

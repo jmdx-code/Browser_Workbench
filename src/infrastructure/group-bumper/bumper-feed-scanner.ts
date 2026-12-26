@@ -18,6 +18,7 @@ import {
 } from './bumper-core.js';
 import { closeBumperShareDialogIfOpen } from './bumper-post-comment-share.js';
 import {
+  checkBumperSessionRiskQuota,
   executeBumperPostActions,
   isForeignPagePost,
   navigateViaSearchEntry,
@@ -71,10 +72,11 @@ export async function runBumperFeedsForGroup(
         pageName: feed.name,
       });
       const pageQuota = await repo.eligibility(accountId, profileId, '', Date.now(), sourceMode);
-      if (pageQuota.today >= settings.dailyMaxLikesPerAccount) {
+      const pageRiskCap = await checkBumperSessionRiskQuota(stats, profileId);
+      if (!pageRiskCap.allowed) {
         stats.quotaReached = true;
         callbacks.status(
-          `今日已达上限 (${pageQuota.today}/${settings.dailyMaxLikesPerAccount})`,
+          pageRiskCap.reason ?? '今日已达浏览器安全日限额，自动跳过保护',
           pageQuota.today,
         );
         break;

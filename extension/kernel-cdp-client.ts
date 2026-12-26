@@ -69,10 +69,29 @@ export async function attachDebuggerTarget(ctx: KernelCdpContext, tabId: number)
     }
     ctx.attached.set(tabId, '');
   }
-  const info = KernelTargetInfo.parse(
-      KernelJsonObject.parse(await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo'))
-        .targetInfo,
-    ),
+  const rawTargetInfo = KernelJsonObject.parse(
+      await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo'),
+    ).targetInfo,
+    sanitizedInfo =
+      rawTargetInfo && typeof rawTargetInfo === 'object' && !Array.isArray(rawTargetInfo)
+        ? {
+            ...(rawTargetInfo as Record<string, unknown>),
+            ...(typeof (rawTargetInfo as Record<string, unknown>).title === 'string' &&
+            ((rawTargetInfo as Record<string, unknown>).title as string).length > 4096
+              ? {
+                  title: ((rawTargetInfo as Record<string, unknown>).title as string).slice(
+                    0,
+                    4096,
+                  ),
+                }
+              : {}),
+            ...(typeof (rawTargetInfo as Record<string, unknown>).url === 'string' &&
+            ((rawTargetInfo as Record<string, unknown>).url as string).length > 4096
+              ? { url: ((rawTargetInfo as Record<string, unknown>).url as string).slice(0, 4096) }
+              : {}),
+          }
+        : rawTargetInfo,
+    info = KernelTargetInfo.parse(sanitizedInfo),
     url = ctx.access === 'agent-browser' && info.url === '' ? 'about:blank' : info.url;
   if (
     !kernelAccessURL(url, ctx.access) ||

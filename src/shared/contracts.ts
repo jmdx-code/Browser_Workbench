@@ -216,20 +216,38 @@ export interface ProfileNameLike {
   browserName?: string | null | undefined;
   alias?: string | null | undefined;
   name?: string | null | undefined;
+  account?: { name?: string | null | undefined } | null | undefined;
+}
+const SYNTHETIC_PROFILE_ALIAS_RE = /^Chrome\s+[0-9a-f]{6,12}$/i;
+export function isSyntheticProfileAlias(raw: string | null | undefined): boolean {
+  const trimmed = raw?.trim();
+  return Boolean(trimmed && SYNTHETIC_PROFILE_ALIAS_RE.test(trimmed));
 }
 export function profileDisplayName(
   profile: ProfileNameLike | null | undefined,
   fallback?: string,
 ): string {
+  const alias = profile?.alias?.trim();
+  if (alias && !isSyntheticProfileAlias(alias)) return alias;
   const browserName = profile?.browserName?.trim();
   if (browserName) return browserName;
-  const alias = profile?.alias?.trim();
-  if (alias) return alias;
-  const name = profile?.name?.trim();
-  if (name) return name;
-  if (fallback !== undefined) return fallback;
+  const accountName = profile?.account?.name?.trim() || profile?.name?.trim();
+  if (accountName) return accountName;
+  if (fallback !== undefined) {
+    const cleanFallback = fallback.trim();
+    if (cleanFallback) return cleanFallback;
+    if (fallback === '') return '';
+  }
   const id = profile?.id?.trim();
-  return id ? id.slice(0, 8) : '浏览器';
+  return id ? `浏览器 · ${id.slice(0, 8)}` : '浏览器';
+}
+export function formatDeviceAccountLabel(deviceName: string, accountName?: string | null): string {
+  const dev = deviceName.trim();
+  const acc = accountName?.trim() ?? '';
+  if (!acc) return dev;
+  if (!dev) return acc;
+  if (dev.toLowerCase() === acc.toLowerCase()) return dev;
+  return `${dev} · ${acc}`;
 }
 export const WorkspaceSchema = strictObj({
   schemaVersion: z.literal(1),

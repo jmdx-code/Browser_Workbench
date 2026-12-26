@@ -9,7 +9,8 @@ import {
   type ActivitySummaryTotals,
   type RecordDailyActivityInput,
 } from '../shared/activity-stats.js';
-import { BluestacksRiskLimitSettings } from '../shared/bluestacks.js';
+import { BluestacksRiskLimitSettings, bluestacksDisplayTitle } from '../shared/bluestacks.js';
+import { profileDisplayName } from '../shared/contracts.js';
 import {
   DailyRiskLimitSettingsSchema,
   aggregateDailyUsageOverview,
@@ -162,6 +163,8 @@ function loadKnownTargetMeta(db: DatabaseSync) {
       if (id && !bsIds.has(id)) fn(r, touch('browser', id));
     }
   };
+  const browserNames = new Map<string, string>(),
+    aliases = new Map<string, string>();
   if (Q.sqliteTableExists(db, 'bluestacks_instances')) {
     for (const r of Q.allRows(
       db,
@@ -174,7 +177,11 @@ function loadKnownTargetMeta(db: DatabaseSync) {
         norm = normalizeRecordAccountId(
           Q.s(r.numeric_account_id).trim() || Q.s(r.account_id).trim(),
         );
-      cur.windowName = Q.s(r.alias).trim() || Q.s(r.display_name).trim() || Q.s(r.instance_key);
+      cur.windowName = bluestacksDisplayTitle({
+        alias: Q.s(r.alias),
+        displayName: Q.s(r.display_name),
+        instanceKey: Q.s(r.instance_key) || id,
+      });
       cur.accountId = norm.accountId;
       cur.accountName = Q.s(r.account_name).trim() || norm.extractedName;
     }
@@ -184,13 +191,22 @@ function loadKnownTargetMeta(db: DatabaseSync) {
     'SELECT profile_id, browser_name, window_name FROM profile_launch_bindings',
     (r, cur) => {
       const bName = Q.s(r.browser_name).trim() || Q.s(r.window_name).trim();
-      if (bName) cur.windowName = bName;
+      if (bName) browserNames.set(cur.profileId, bName);
     },
   );
   scanBrowser('profile_metadata', 'SELECT profile_id, alias FROM profile_metadata', (r, cur) => {
     const alias = Q.s(r.alias).trim();
-    if (alias) cur.windowName = alias;
+    if (alias) aliases.set(cur.profileId, alias);
   });
+  for (const row of map.values()) {
+    if (row.carrier === 'browser') {
+      row.windowName = profileDisplayName({
+        id: row.profileId,
+        alias: aliases.get(row.profileId),
+        browserName: browserNames.get(row.profileId),
+      });
+    }
+  }
   scanBrowser(
     'profile_account_cache',
     'SELECT profile_id, account_id, account_name FROM profile_account_cache',
@@ -208,11 +224,16 @@ function makeEmptyAccRow(
   meta?: ProfileMetaRow,
   profileId = '',
 ): AccountActivityRow {
+  const resolvedId = meta?.profileId ?? profileId;
   return {
     rowKey,
     carrier,
-    profileId: meta?.profileId ?? profileId,
-    windowName: meta?.windowName || meta?.profileId || profileId,
+    profileId: resolvedId,
+    windowName:
+      meta?.windowName ||
+      (carrier === 'bluestacks'
+        ? `蓝蝶 · ${resolvedId.slice(0, 8)}`
+        : profileDisplayName({ id: resolvedId })),
     accountId: meta?.accountId ?? '',
     accountName: meta?.accountName ?? '',
     accountAvatarUrl: '',

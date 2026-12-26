@@ -74,14 +74,21 @@ async function navigateSpaOrFallback(
   fallbackUrl: string,
   expectedUrlMatch?: RegExp,
 ) {
-  return navigateViaFacebookUI(lease.execOp, lease.page, lease.guard, lease.signal, destination, {
-    fallbackUrl,
-    ...(expectedUrlMatch ? { expectedUrlMatch } : {}),
-    capabilities: sessionCtx.capabilities ?? undefined,
-    profileId: lease.profileId,
-    planId: plan.id,
-    stepId,
-  });
+  return navigateViaFacebookUI(
+    lease.execOp,
+    () => lease.page,
+    lease.guard,
+    lease.signal,
+    destination,
+    {
+      fallbackUrl,
+      ...(expectedUrlMatch ? { expectedUrlMatch } : {}),
+      capabilities: sessionCtx.capabilities ?? undefined,
+      profileId: lease.profileId,
+      planId: plan.id,
+      stepId,
+    },
+  );
 }
 
 export async function executeBrowseStep(
@@ -195,7 +202,7 @@ export async function executeBrowseStep(
 
   const probeNavCapsSafely = async () => {
     try {
-      const probed = await probeFacebookNavCapabilities(lease.page);
+      const probed = await probeFacebookNavCapabilities(() => lease.page);
       sessionCtx.capabilities = probed;
       sessionCtx.isPageIdentity = probed.isPageIdentity;
     } catch (err) {
@@ -224,7 +231,7 @@ export async function executeBrowseStep(
       const beforeSearchUrl = typeof lease.page.url === 'function' ? lease.page.url() : '';
       const searched = await performNaturalSearch(
         lease.execOp,
-        lease.page,
+        () => lease.page,
         lease.guard,
         lease.signal,
         'marketplace',

@@ -3,7 +3,7 @@ import http from 'node:http';
 import { mkdir, access, readFile } from 'node:fs/promises';
 import { DatabaseSync, backup as backupDatabase } from 'node:sqlite';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { z } from 'zod';
 import { Core, type Peer } from './core.js';
@@ -69,6 +69,7 @@ const BODY_1M = new Set([
   '/api/workspace/group-inviter/groups/add',
 ]);
 function selectPostBodyLimit(pathname: string): number {
+  if (pathname.startsWith('/api/plugins/')) return 8 * 1024 * 1024;
   if (
     pathname === '/api/workspace/resource-tables/save' ||
     pathname === '/api/workspace/group-poster/materials/save'
@@ -176,8 +177,15 @@ export async function startBridgeServer(options: BridgeServerOptions) {
   if (options.boundServer) server.removeListener('request', options.boundServer.bootstrapHandler);
   const admin = randomBytes(32).toString('hex');
   const adminCookie = port === 18767 ? 'bridgeAdmin' : `bridgeAdmin_${port}`;
+  const expectedCookieBuf = Buffer.from(`${adminCookie}=${admin}`);
   const authenticated = (req: http.IncomingMessage) =>
-    (req.headers.cookie ?? '').split(';').some((c) => c.trim() === `${adminCookie}=${admin}`);
+    (req.headers.cookie ?? '').split(';').some((c) => {
+      const candidate = Buffer.from(c.trim());
+      return (
+        candidate.length === expectedCookieBuf.length &&
+        timingSafeEqual(candidate, expectedCookieBuf)
+      );
+    });
   const parseOp = (r: { result: string | null }) => ({
     ...r,
     result: r.result ? JSON.parse(r.result) : null,
@@ -260,6 +268,12 @@ export async function startBridgeServer(options: BridgeServerOptions) {
       if (req.headers.host !== HOST || !authenticated(req))
         return jsonResponse(res, 401, { error: 'ADMIN_REQUIRED' });
       if (req.method === 'GET') {
+        if (u.pathname.startsWith('/plugins/')) {
+          res.setHeader(
+            'Content-Security-Policy',
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob: https://*.fbcdn.net https://*.fbsbx.com https://i.gyazo.com https://*.gyazo.com https://*.googleusercontent.com https://drive.google.com https://*.cdninstagram.com https://*.ytimg.com https://*.tiktokcdn.com https://*.tiktokcdn-us.com; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'",
+          );
+        }
         if (u.pathname === '/api/bridge-connection-health')
           return jsonResponse(res, 200, {
             failures: [...connectionFailures.values()],

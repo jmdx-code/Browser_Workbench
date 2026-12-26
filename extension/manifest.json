@@ -1,10 +1,24 @@
 {
   "manifest_version": 3,
   "name": "浏览器工作台",
-  "version": "0.3.92",
+  "version": "0.3.93",
   "minimum_chrome_version": "125",
   "permissions": ["debugger", "storage", "alarms", "scripting", "tabGroups"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "https://www.facebook.com/*"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://www.facebook.com/*",
+    "https://notebooklm.google.com/*",
+    "https://notebook.google.com/*",
+    "https://aistudio.google.com/*",
+    "https://colab.research.google.com/*",
+    "https://translate.google.com/*",
+    "https://lens.google.com/*",
+    "https://www.google.com/*",
+    "https://www.instagram.com/*",
+    "https://www.tiktok.com/*",
+    "https://www.youtube.com/*"
+  ],
   "background": {
     "service_worker": "worker.js",
     "type": "module"

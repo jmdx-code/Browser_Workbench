@@ -60,7 +60,7 @@ export function createRelativePostAge() {
   const MD_CJK_RE =
     /(?:^|\D)(1[0-2]|0?[1-9])(?:月|[8b])([12]\d|3[01]|0?[1-9])(?:日|号|號|[80b])(?:\D|$)/iu;
   const RELATIVE_UNIT_RE =
-    /(?:^|\D)(\d{1,3}(?:\.\d+)?)\s*(s|sec(?:ond)?s?|秒|စက္ကန့်|giây|วินาที|m|min(?:ute)?s?|分钟|分鐘|分|မိနစ်|phút|นาที|h|hrs?|hours?|(?:[刂小]\s*[、丶]?\s*)?(?:小时|小時|时|時)|နာရီ|giờ|ชั่วโมง|ชม\.|d|days?|天|日|ရက်|ngày|วัน|w|wks?|weeks?|周|週|ပတ်|tuần|สัปดาห์)(?:\s*(?:前|ago|ที่แล้ว|trước|အကြာ))?(?![a-z])/iu;
+    /(?:^|\D)(\d{1,3}(?:\.\d+)?)\s*(s|sec(?:ond)?s?|秒|စက္ကန့်|giây|วินาที|m|min(?:ute)?s?|分钟|分鐘|分|မိနစ်|phút|นาที|h|hrs?|hours?|(?:[刂小]\s*[、丶]?\s*)?(?:小时|小時|时|時)|小\s*的|နာရီ|giờ|ชั่วโมง|ชม\.|d|days?|天|日|ရက်|ngày|วัน|w|wks?|weeks?|周|週|ပတ်|tuần|สัปดาห์)(?:\s*(?:前|ago|ที่แล้ว|trước|အကြာ))?(?![a-z])/iu;
   const DATE_PARSE_HINT_RE = /\d{4}|\d{1,2}[/:]|\b(?:mon|tue|wed|thu|fri|sat|sun)\b/i;
   const EN_MONTH_DAY_RE =
     /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})\b/i;

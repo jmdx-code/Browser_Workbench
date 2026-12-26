@@ -253,16 +253,16 @@ export class GroupPosterBrowserAdapter implements GroupPosterBrowserPort {
           };
           let conn = lease.connection;
           await registerConnection(conn);
-          let page = lease.page;
-          const getPage = () => page;
+          const getPage = () => lease.page;
           const getConn = () => conn;
           const backgroundAllowed =
             peer.capabilities?.includes('kernel-background-presentation-v1') === true ||
             conn.taskRendering === true;
           let avatarObservedOnce = false;
           const assertIdentity = async () => {
+            const curPage = getPage();
             await assertFacebookPageIdentityReady({
-              page,
+              page: curPage,
               peer,
               kernel,
               accountId,
@@ -278,7 +278,7 @@ export class GroupPosterBrowserAdapter implements GroupPosterBrowserPort {
             if (!avatarObservedOnce) {
               avatarObservedOnce = true;
               await kernel
-                .observeExternalPageAccount?.(profileId, page, lease.actor ?? null)
+                .observeExternalPageAccount?.(profileId, getPage(), lease.actor ?? null)
                 ?.catch(() => {});
             }
           };
@@ -293,7 +293,6 @@ export class GroupPosterBrowserAdapter implements GroupPosterBrowserPort {
               });
               conn = reconnected.connection;
               await registerConnection(conn);
-              page = reconnected.page;
             } finally {
               reconnecting = false;
             }
@@ -392,7 +391,7 @@ export class GroupPosterBrowserAdapter implements GroupPosterBrowserPort {
           };
           try {
             await assertIdentity();
-            const identityMeta = await readPosterIdentityMeta(page, accountId);
+            const identityMeta = await readPosterIdentityMeta(getPage(), accountId);
             let consecutiveGroupComposerFailures = 0;
             while (!callbacks.cancelled() && (await callbacks.canContinueAccount(profileId))) {
               const task = await callbacks.claimNextTask();

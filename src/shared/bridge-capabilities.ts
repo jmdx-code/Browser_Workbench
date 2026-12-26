@@ -45,9 +45,12 @@ export const bridgeCapabilities = [
   'browser-window-close-v1',
   'kernel-passive-page-reveal-v1',
   'kernel-tab-reset-v1',
+  'browser-tabs-list-v1',
+  'agent-browser-tab-adopt-v1',
+  'plugin-tab-workers-v1',
 ] as const;
 const challengeGated = new Set(
-  'task-window-passive-layout-v1 kernel-direct-operation-files-v1 kernel-control-release-v1 kernel-journal-collection-v1 browser-window-reveal-v1 agent-browser-kernel-v1 browser-window-close-v1 kernel-passive-page-reveal-v1 kernel-tab-reset-v1 task-presentation-recovery-v1 task-window-layout-v1 task-window-content-layout-v1 task-window-simple-recovery-v1 task-window-occlusion-recovery-v1'.split(
+  'task-window-passive-layout-v1 kernel-direct-operation-files-v1 kernel-control-release-v1 kernel-journal-collection-v1 browser-window-reveal-v1 agent-browser-kernel-v1 browser-window-close-v1 kernel-passive-page-reveal-v1 kernel-tab-reset-v1 browser-tabs-list-v1 agent-browser-tab-adopt-v1 plugin-tab-workers-v1 task-presentation-recovery-v1 task-window-layout-v1 task-window-content-layout-v1 task-window-simple-recovery-v1 task-window-occlusion-recovery-v1'.split(
     ' ',
   ),
 );

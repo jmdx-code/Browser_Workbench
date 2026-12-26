@@ -266,7 +266,19 @@ export async function handleChannelRequest(
       await backend.detach(request.tabId);
       return {};
     case 'create':
-      return await executor.create(request.url, request.ownershipId, request.foreground);
+      return await executor.create(
+        request.url,
+        request.ownershipId,
+        request.foreground,
+        request.keepTabOpen,
+      );
+    case 'adoptBrowserTab':
+      return await executor.adoptBrowserTab({
+        tabId: request.tabId,
+        urlMatch: request.urlMatch,
+        ownershipId: request.ownershipId,
+        foreground: request.foreground,
+      });
     case 'inventory':
       checkSummaryStopOrLease();
       return (await (backend.inventory?.() ?? host.journal.snapshot())) as KernelJsonObject;
@@ -438,6 +450,9 @@ export async function handleChannelRequest(
     }
     case 'remove':
       await executor.remove(request.tabId);
+      return {};
+    case 'releaseTab':
+      await executor.releaseTab(request.tabId);
       return {};
     case 'project':
       return asJson(await executor.project(request.tabId, request.projection));

@@ -13,7 +13,11 @@ import {
 } from '../../shared/bluestacks.js';
 import type { BluestacksSavedSettings, DiscoveredInstanceRecord } from '../bluestacks-store.js';
 import type { OcrRecognizer } from '../bluestacks-vision.js';
-import { queryHdPlayerProcessesViaWin32Helper, type RunProcessFn } from '../bluestacks-win32.js';
+import {
+  queryHdPlayerProcessesViaWin32Helper,
+  type BlueStacksRunningWindow,
+  type RunProcessFn,
+} from '../bluestacks-win32.js';
 import type { BluestacksEvidenceRecorder } from './bs-evidence-recorder.js';
 import {
   COMMON_CONF_PATHS,
@@ -25,7 +29,10 @@ export interface BluestacksDeviceRepo {
   savedSettings(): BluestacksSavedSettings;
   listInstances(onlineKeys?: ReadonlyArray<string>): BluestacksInstance[];
   getInstance(id: string): BluestacksInstance | null;
-  upsertDiscoveredInstances(items: ReadonlyArray<DiscoveredInstanceRecord>): BluestacksInstance[];
+  upsertDiscoveredInstances(
+    items: ReadonlyArray<DiscoveredInstanceRecord>,
+    options?: { prunePhantoms?: boolean; authoritativeNamedList?: boolean },
+  ): BluestacksInstance[];
   saveInspectionResult(input: {
     id: string;
     fbLiteInstalled: boolean;
@@ -44,6 +51,13 @@ export interface BluestacksDeviceRepo {
   saveObservedNumericAccountId?(id: string, numericAccountId: string): BluestacksInstance | null;
   saveLastStatus(id: string, status: string | null): void;
 }
+export interface RunningHdPlayerSnapshot {
+  queried: boolean;
+  keys: Set<string>;
+  pidByKey: Map<string, number[]>;
+  bareMasterRunning: boolean;
+  hasOpaqueProcess?: boolean;
+}
 export interface DeviceRuntimeContext {
   readonly repo: CompatibleRepository<BluestacksDeviceRepo>;
   readonly ocr: OcrRecognizer;
@@ -58,9 +72,23 @@ export interface DeviceRuntimeContext {
   readonly serialRecoveryPromises: Map<string, Promise<void>>;
   readonly consecutiveAdbTimeoutsBySerial: Map<string, number>;
   readonly lastIdentityVerifiedAt: Map<string, number>;
+  liveSerialByKey?: Map<string, string>;
+  liveSerialByPort?: Map<number, string>;
+  discoveryInFlight?: Promise<{
+    instances: BluestacksInstance[];
+    config: BluestacksRuntimeConfig;
+  }> | null;
+  recentOnlinePreservations?: Map<
+    string,
+    { instanceKey: string; displayName: string; port: number; serial: string; at: number }
+  >;
   readonly evidenceRecorder?: BluestacksEvidenceRecorder;
   readonly runProcOverride?: RunProcessFn;
   readonly adbPathOverride?: string;
+  readonly queryRunningWindowsOverride?: () => Promise<BlueStacksRunningWindow[]>;
+  readonly readRunningHdPlayerOverride?: () => Promise<RunningHdPlayerSnapshot>;
+  readonly isTcpPortOpenOverride?: (port: number, timeoutMs?: number) => Promise<boolean>;
+  lastDiscoverySignature?: string | null;
 }
 export function createDeviceRuntimeContext(
   repo: CompatibleRepository<BluestacksDeviceRepo>,
@@ -69,6 +97,9 @@ export function createDeviceRuntimeContext(
     runProc?: RunProcessFn;
     adbPath?: string;
     evidenceRecorder?: BluestacksEvidenceRecorder;
+    queryRunningWindows?: () => Promise<BlueStacksRunningWindow[]>;
+    readRunningHdPlayer?: () => Promise<RunningHdPlayerSnapshot>;
+    isTcpPortOpen?: (port: number, timeoutMs?: number) => Promise<boolean>;
   } = {},
 ): DeviceRuntimeContext {
   return {
@@ -85,9 +116,21 @@ export function createDeviceRuntimeContext(
     serialRecoveryPromises: new Map(),
     consecutiveAdbTimeoutsBySerial: new Map(),
     lastIdentityVerifiedAt: new Map(),
+    liveSerialByKey: new Map(),
+    liveSerialByPort: new Map(),
+    discoveryInFlight: null,
+    recentOnlinePreservations: new Map(),
+    lastDiscoverySignature: null,
     ...(overrides.evidenceRecorder ? { evidenceRecorder: overrides.evidenceRecorder } : {}),
     ...(overrides.runProc ? { runProcOverride: overrides.runProc } : {}),
     ...(overrides.adbPath ? { adbPathOverride: overrides.adbPath } : {}),
+    ...(overrides.queryRunningWindows
+      ? { queryRunningWindowsOverride: overrides.queryRunningWindows }
+      : {}),
+    ...(overrides.readRunningHdPlayer
+      ? { readRunningHdPlayerOverride: overrides.readRunningHdPlayer }
+      : {}),
+    ...(overrides.isTcpPortOpen ? { isTcpPortOpenOverride: overrides.isTcpPortOpen } : {}),
   };
 }
 export async function runSerializedPlayerSpawn(
@@ -118,6 +161,10 @@ export async function runSerializedPlayerSpawn(
         }
       };
       const launchViaShellExecute = () => {
+        if (!/^[A-Za-z0-9_.-]+$/.test(safeKey)) {
+          finish();
+          return;
+        }
         const escapedExe = playerPath.replace(/'/g, "''");
         void runProcess(
           'powershell.exe',
@@ -157,31 +204,146 @@ export async function runSerializedPlayerSpawn(
     release();
   }
 }
+const isExistingFile = (p: string | null | undefined): p is string => {
+  if (!p) return false;
+  try {
+    return existsSync(p) && statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+const isExistingDir = (p: string | null | undefined): p is string => {
+  if (!p) return false;
+  try {
+    return existsSync(p) && statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+};
+export function resolveConfFilePath(rawPath: string | null | undefined): string | null {
+  const clean = normalizeLocalPathInput(rawPath);
+  if (!clean) return null;
+  if (isExistingFile(clean)) {
+    return path.basename(clean).toLowerCase().endsWith('.conf') ? clean : null;
+  }
+  if (isExistingDir(clean)) {
+    const candidates = [
+      path.join(clean, 'bluestacks.conf'),
+      path.join(clean, 'BlueStacks_nxt', 'bluestacks.conf'),
+      path.join(clean, 'BlueStacks_nxt_cn', 'bluestacks.conf'),
+      path.join(clean, 'BlueStacks_msi5', 'bluestacks.conf'),
+    ];
+    if (path.basename(clean).toLowerCase() === 'engine') {
+      const parentDir = path.dirname(clean);
+      candidates.push(
+        path.join(parentDir, 'bluestacks.conf'),
+        path.join(parentDir, 'BlueStacks_nxt', 'bluestacks.conf'),
+        path.join(parentDir, 'BlueStacks_nxt_cn', 'bluestacks.conf'),
+        path.join(parentDir, 'BlueStacks_msi5', 'bluestacks.conf'),
+      );
+    }
+    for (const candidate of candidates) {
+      if (isExistingFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+const REGISTRY_BLUESTACKS_KEYS = [
+  'HKLM\\SOFTWARE\\BlueStacks_nxt',
+  'HKLM\\SOFTWARE\\BlueStacks_nxt_cn',
+  'HKLM\\SOFTWARE\\BlueStacks_msi5',
+  'HKLM\\SOFTWARE\\WOW6432Node\\BlueStacks_nxt',
+  'HKLM\\SOFTWARE\\WOW6432Node\\BlueStacks_nxt_cn',
+  'HKCU\\SOFTWARE\\BlueStacks_nxt',
+  'HKCU\\SOFTWARE\\BlueStacks_nxt_cn',
+  'HKLM\\SOFTWARE\\BlueStacks_bgp64',
+];
+const decodeRegOutput = (buf: Buffer): string => {
+  const utf8 = buf.toString('utf8');
+  if (!utf8.includes('\uFFFD')) return utf8;
+  try {
+    return new TextDecoder('gbk').decode(buf);
+  } catch {
+    return utf8;
+  }
+};
+const hasBluestacksExecutables = (dir: string | null | undefined): dir is string =>
+  isExistingDir(dir) && isExistingFile(path.join(dir, 'HD-Adb.exe'));
+const normalizeRegistryDir = (raw: string | undefined): string | null => {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  if (/^[a-zA-Z]:[\\/]+$/.test(trimmed)) return `${trimmed.slice(0, 2)}\\`;
+  return trimmed.replace(/[\\/]+$/, '') || null;
+};
 function detectRegistryPaths(
   ctx: DeviceRuntimeContext,
 ): Promise<{ installDir: string | null; confPath: string | null }> {
   if (ctx.registryDetectPromise) return ctx.registryDetectPromise;
-  ctx.registryDetectPromise = (async () => {
+  let pending: Promise<{ installDir: string | null; confPath: string | null }> | null = null;
+  pending = (async () => {
     if (process.platform !== 'win32') return { installDir: null, confPath: null };
-    try {
-      const out = await runProcess('reg.exe', ['query', 'HKLM\\SOFTWARE\\BlueStacks_nxt'], {
-        timeoutMs: 3000,
-      });
-      const text = out.toString('utf8');
-      const installMatch = /InstallDir\s+REG_SZ\s+(.+)/i.exec(text);
-      const userDirMatch = /UserDefinedDir\s+REG_SZ\s+(.+)/i.exec(text);
-      const rawInstall = installMatch?.[1]?.trim().replace(/[\\/]+$/, '') ?? null;
-      const rawUserDir = userDirMatch?.[1]?.trim().replace(/[\\/]+$/, '') ?? null;
-      const confCandidate = rawUserDir ? path.join(rawUserDir, 'bluestacks.conf') : null;
-      return {
-        installDir: rawInstall && existsSync(rawInstall) ? rawInstall : null,
-        confPath: confCandidate && existsSync(confCandidate) ? confCandidate : null,
-      };
-    } catch {
-      return { installDir: null, confPath: null };
+    let foundInstallDir: string | null = null;
+    let foundConfPath: string | null = null;
+    for (const regKey of REGISTRY_BLUESTACKS_KEYS) {
+      try {
+        const out = await runProcess('reg.exe', ['query', regKey], { timeoutMs: 3000 });
+        const text = decodeRegOutput(out);
+        const installMatch = /InstallDir\s+REG_SZ\s+(.+)/i.exec(text);
+        const userDirMatch = /UserDefinedDir\s+REG_SZ\s+(.+)/i.exec(text);
+        const dataDirMatch = /DataDir\s+REG_SZ\s+(.+)/i.exec(text);
+        const rawInstall = normalizeRegistryDir(installMatch?.[1]);
+        if (!foundInstallDir && hasBluestacksExecutables(rawInstall)) foundInstallDir = rawInstall;
+        for (const rawDir of [userDirMatch?.[1], dataDirMatch?.[1]]) {
+          if (foundConfPath) break;
+          const cleanedDir = normalizeRegistryDir(rawDir);
+          if (cleanedDir) {
+            const resolved = resolveConfFilePath(cleanedDir);
+            if (resolved) foundConfPath = resolved;
+          }
+        }
+        if (foundInstallDir && foundConfPath) break;
+      } catch {
+        /* try next registry hive */
+      }
     }
+    if ((!foundInstallDir || !foundConfPath) && !ctx.runProcOverride) {
+      const procs = await queryHdPlayerProcessesViaWin32Helper().catch(() => null);
+      for (const proc of procs ?? []) {
+        if (!proc.executablePath) continue;
+        const installCandidate = normalizeRegistryDir(path.dirname(proc.executablePath));
+        if (!foundInstallDir && hasBluestacksExecutables(installCandidate)) {
+          foundInstallDir = installCandidate;
+        }
+        if (!foundConfPath && installCandidate) {
+          const driveRoot = path.parse(installCandidate).root;
+          const confCandidates = [
+            installCandidate,
+            ...(driveRoot
+              ? [
+                  path.join(driveRoot, 'BlueStacks_nxt'),
+                  path.join(driveRoot, 'BlueStacks_nxt_cn'),
+                  path.join(driveRoot, 'BlueStacks_msi5'),
+                ]
+              : []),
+          ];
+          for (const dir of confCandidates) {
+            const resolved = resolveConfFilePath(dir);
+            if (resolved) {
+              foundConfPath = resolved;
+              break;
+            }
+          }
+        }
+        if (foundInstallDir && foundConfPath) break;
+      }
+    }
+    if ((!foundInstallDir || !foundConfPath) && ctx.registryDetectPromise === pending) {
+      ctx.registryDetectPromise = null;
+    }
+    return { installDir: foundInstallDir, confPath: foundConfPath };
   })();
-  return ctx.registryDetectPromise;
+  ctx.registryDetectPromise = pending;
+  return pending;
 }
 function detectLocalFbLiteApk(): string | null {
   const searchDirs = [
@@ -225,17 +387,23 @@ export async function resolveRuntimeConfig(ctx: DeviceRuntimeContext): Promise<{
   const saved = await ctx.repo.savedSettings();
   const reg = await detectRegistryPaths(ctx);
   const detectedInstallDir =
-    reg.installDir ??
-    COMMON_INSTALL_DIRS.find((dir) => existsSync(path.join(dir, 'HD-Adb.exe'))) ??
+    (hasBluestacksExecutables(reg.installDir) ? reg.installDir : null) ??
+    COMMON_INSTALL_DIRS.find((dir) => isExistingFile(path.join(dir, 'HD-Adb.exe'))) ??
     null;
   const detectedConfPath =
-    reg.confPath ?? COMMON_CONF_PATHS.find((file) => existsSync(file)) ?? null;
+    resolveConfFilePath(reg.confPath) ??
+    COMMON_CONF_PATHS.map((file) => resolveConfFilePath(file)).find((p): p is string =>
+      Boolean(p),
+    ) ??
+    null;
   const detectedApkPath = detectLocalFbLiteApk();
   const cleanSavedInstall = normalizeLocalPathInput(saved.installDir);
   const cleanSavedConf = normalizeLocalPathInput(saved.confPath);
   const cleanSavedApk = normalizeLocalPathInput(saved.apkPath);
-  const effectiveInstall = cleanSavedInstall || detectedInstallDir;
-  const effectiveConf = cleanSavedConf || detectedConfPath;
+  const savedInstallValid = cleanSavedInstall ? hasBluestacksExecutables(cleanSavedInstall) : false;
+  const savedConfResolved = cleanSavedConf ? resolveConfFilePath(cleanSavedConf) : null;
+  const effectiveInstall = savedInstallValid ? cleanSavedInstall : detectedInstallDir;
+  const effectiveConf = savedConfResolved ?? detectedConfPath;
   const effectiveApk = cleanSavedApk
     ? isValidApkFile(cleanSavedApk)
       ? cleanSavedApk
@@ -245,10 +413,13 @@ export async function resolveRuntimeConfig(ctx: DeviceRuntimeContext): Promise<{
       : null;
   const apkReady = Boolean(effectiveApk);
   const apkPathInvalid = Boolean(cleanSavedApk && !isValidApkFile(cleanSavedApk));
+  const confReady = Boolean(effectiveConf);
+  const confPathInvalid = Boolean(cleanSavedConf && !savedConfResolved);
+  const installDirInvalid = Boolean(cleanSavedInstall && !savedInstallValid);
   const adbCandidate = effectiveInstall ? path.join(effectiveInstall, 'HD-Adb.exe') : null;
   const playerCandidate = effectiveInstall ? path.join(effectiveInstall, 'HD-Player.exe') : null;
-  const adbReady = Boolean(adbCandidate && existsSync(adbCandidate));
-  const playerReady = Boolean(playerCandidate && existsSync(playerCandidate));
+  const adbReady = isExistingFile(adbCandidate);
+  const playerReady = isExistingFile(playerCandidate);
   return {
     config: {
       installDir: cleanSavedInstall,
@@ -257,6 +428,9 @@ export async function resolveRuntimeConfig(ctx: DeviceRuntimeContext): Promise<{
       detectedConfPath,
       adbReady,
       playerReady,
+      confReady,
+      confPathInvalid,
+      installDirInvalid,
       apkPath: cleanSavedApk,
       detectedApkPath,
       effectiveApkPath: effectiveApk,
@@ -265,7 +439,7 @@ export async function resolveRuntimeConfig(ctx: DeviceRuntimeContext): Promise<{
     },
     adbPath: adbReady ? adbCandidate : null,
     playerPath: playerReady ? playerCandidate : null,
-    effectiveConfPath: effectiveConf && existsSync(effectiveConf) ? effectiveConf : null,
+    effectiveConfPath: effectiveConf,
     effectiveApkPath: effectiveApk,
   };
 }
@@ -325,6 +499,37 @@ async function ensureAdbServerStarted(
   }
   await awaitWithAbortSignal(starter, signal);
 }
+export function getLiveSerialMaps(ctx: DeviceRuntimeContext): {
+  byKey: Map<string, string>;
+  byPort: Map<number, string>;
+} {
+  ctx.liveSerialByKey ??= new Map();
+  ctx.liveSerialByPort ??= new Map();
+  return { byKey: ctx.liveSerialByKey, byPort: ctx.liveSerialByPort };
+}
+export function parseSerialAdbPort(serial: string): number {
+  const tcp = /:(\d+)$/.exec(serial);
+  if (tcp?.[1]) {
+    const port = Number(tcp[1]);
+    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
+  }
+  const emu = /^emulator-(\d+)$/i.exec(serial);
+  if (emu?.[1]) {
+    const consolePort = Number(emu[1]);
+    const adbPort = consolePort % 2 === 0 ? consolePort + 1 : consolePort;
+    return Number.isInteger(adbPort) && adbPort > 0 && adbPort <= 65535 ? adbPort : 0;
+  }
+  return 0;
+}
+export function resolveEffectiveSerial(ctx: DeviceRuntimeContext, serial: string): string {
+  const m = /^(?:127\.0\.0\.1|localhost):(\d+)$/i.exec(serial);
+  if (m?.[1]) {
+    const port = Number(m[1]);
+    const live = Number.isInteger(port) ? ctx.liveSerialByPort?.get(port) : undefined;
+    if (live) return live;
+  }
+  return serial;
+}
 export async function recoverAdbSerial(
   ctx: DeviceRuntimeContext,
   adbExe: string,
@@ -332,28 +537,46 @@ export async function recoverAdbSerial(
   signal?: AbortSignal,
 ): Promise<void> {
   if (signal?.aborted) throw new Error('TASK_STOPPED');
-  let recovery = ctx.serialRecoveryPromises.get(serial);
+  const resolvedSerial = resolveEffectiveSerial(ctx, serial);
+  let recovery = ctx.serialRecoveryPromises.get(resolvedSerial);
   if (!recovery) {
     const execProc = ctx.runProcOverride ?? runProcess;
+    const isLoopbackSerial = /^(?:127\.0\.0\.1|localhost):\d+$/i.test(resolvedSerial);
     recovery = (async () => {
-      await execProc(adbExe, ['disconnect', serial], { timeoutMs: 4000 }).catch(() => null);
-      await abortableWait(200).catch(() => null);
-      await execProc(adbExe, ['connect', serial], { timeoutMs: 6000 }).catch(() => null);
+      if (isLoopbackSerial) {
+        await execProc(adbExe, ['disconnect', resolvedSerial], { timeoutMs: 4000 }).catch(
+          () => null,
+        );
+        await abortableWait(200).catch(() => null);
+        await execProc(adbExe, ['connect', resolvedSerial], { timeoutMs: 6000 }).catch(() => null);
+      } else {
+        await execProc(adbExe, ['reconnect', 'offline'], { timeoutMs: 4000 }).catch(() => null);
+      }
       for (const delayMs of [250, 500, 1000]) {
-        const stateOut = await execProc(adbExe, ['-s', serial, 'get-state'], { timeoutMs: 2500 })
+        const stateOut = await execProc(adbExe, ['-s', resolvedSerial, 'get-state'], {
+          timeoutMs: 2500,
+        })
           .then((b) => b.toString('utf8').trim())
           .catch(() => '');
         if (stateOut === 'device') return;
         await abortableWait(delayMs).catch(() => null);
-        await execProc(adbExe, ['connect', serial], { timeoutMs: 5000 }).catch(() => null);
+        if (isLoopbackSerial) {
+          await execProc(adbExe, ['connect', resolvedSerial], { timeoutMs: 5000 }).catch(
+            () => null,
+          );
+        } else {
+          await execProc(adbExe, ['reconnect', 'offline'], { timeoutMs: 4000 }).catch(() => null);
+        }
       }
-      await execProc(adbExe, ['-s', serial, 'get-state'], { timeoutMs: 2500 }).catch(() => null);
+      await execProc(adbExe, ['-s', resolvedSerial, 'get-state'], { timeoutMs: 2500 }).catch(
+        () => null,
+      );
     })().finally(() => {
-      if (ctx.serialRecoveryPromises.get(serial) === recovery) {
-        ctx.serialRecoveryPromises.delete(serial);
+      if (ctx.serialRecoveryPromises.get(resolvedSerial) === recovery) {
+        ctx.serialRecoveryPromises.delete(resolvedSerial);
       }
     });
-    ctx.serialRecoveryPromises.set(serial, recovery);
+    ctx.serialRecoveryPromises.set(resolvedSerial, recovery);
   }
   await awaitWithAbortSignal(recovery, signal);
 }
@@ -366,9 +589,10 @@ export async function adb(
 ): Promise<Buffer> {
   const adbExe = await requireAdbPath(ctx);
   const execProc = ctx.runProcOverride ?? runProcess;
+  const resolvedSerial = resolveEffectiveSerial(ctx, serial);
   try {
-    const out = await execProc(adbExe, ['-s', serial, ...args], { timeoutMs, signal });
-    ctx.consecutiveAdbTimeoutsBySerial.delete(serial);
+    const out = await execProc(adbExe, ['-s', resolvedSerial, ...args], { timeoutMs, signal });
+    ctx.consecutiveAdbTimeoutsBySerial.delete(resolvedSerial);
     return out;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -380,30 +604,25 @@ export async function adb(
     const isTimeout = msg === 'TIMEOUT';
     if (isTimeout) {
       ctx.consecutiveAdbTimeoutsBySerial.set(
-        serial,
-        (ctx.consecutiveAdbTimeoutsBySerial.get(serial) ?? 0) + 1,
+        resolvedSerial,
+        (ctx.consecutiveAdbTimeoutsBySerial.get(resolvedSerial) ?? 0) + 1,
       );
     }
     if (isDaemonError) {
-      ctx.consecutiveAdbTimeoutsBySerial.delete(serial);
+      ctx.consecutiveAdbTimeoutsBySerial.delete(resolvedSerial);
       await ensureAdbServerStarted(ctx, adbExe, signal);
-      await recoverAdbSerial(ctx, adbExe, serial, signal);
-      return await execProc(adbExe, ['-s', serial, ...args], { timeoutMs, signal });
+      await recoverAdbSerial(ctx, adbExe, resolvedSerial, signal);
+      return await execProc(adbExe, ['-s', resolvedSerial, ...args], { timeoutMs, signal });
     }
     if (isTimeout || /not found|offline|closed/i.test(msg)) {
-      ctx.consecutiveAdbTimeoutsBySerial.delete(serial);
-      await recoverAdbSerial(ctx, adbExe, serial, signal);
-      return await execProc(adbExe, ['-s', serial, ...args], { timeoutMs, signal });
+      ctx.consecutiveAdbTimeoutsBySerial.delete(resolvedSerial);
+      await recoverAdbSerial(ctx, adbExe, resolvedSerial, signal);
+      return await execProc(adbExe, ['-s', resolvedSerial, ...args], { timeoutMs, signal });
     }
     throw err;
   }
 }
-export async function readRunningHdPlayerInstances(): Promise<{
-  queried: boolean;
-  keys: Set<string>;
-  pidByKey: Map<string, number[]>;
-  bareMasterRunning: boolean;
-}> {
+export async function readRunningHdPlayerInstances(): Promise<RunningHdPlayerSnapshot> {
   const keys = new Set<string>();
   const pidByKey = new Map<string, number[]>();
   if (process.platform !== 'win32')
@@ -429,11 +648,16 @@ export async function readRunningHdPlayerInstances(): Promise<{
           .flatMap((raw) => {
             const sep = raw.indexOf('|');
             if (sep < 0) return [];
-            return [{ pid: Number(raw.slice(0, sep).trim()), cmd: raw.slice(sep + 1).trim() }];
+            const pid = Number(raw.slice(0, sep).trim());
+            return Number.isFinite(pid) && pid > 0 ? [{ pid, cmd: raw.slice(sep + 1).trim() }] : [];
           });
     let bareMasterRunning = false;
+    let opaqueCount = 0;
     for (const { pid, cmd } of entries) {
-      if (!cmd) continue;
+      if (!cmd) {
+        opaqueCount++;
+        continue;
+      }
       const m = /(?:^|\s)--instance\s+"?([A-Za-z0-9_.-]+)"?(?:\s|$)/i.exec(cmd);
       if (m?.[1]) {
         keys.add(m[1]);
@@ -444,7 +668,16 @@ export async function readRunningHdPlayerInstances(): Promise<{
         }
       } else bareMasterRunning = true;
     }
-    return { queried: true, keys, pidByKey, bareMasterRunning };
+    if (entries.length > 0 && opaqueCount === entries.length) {
+      return { queried: false, keys, pidByKey, bareMasterRunning: false, hasOpaqueProcess: true };
+    }
+    return {
+      queried: true,
+      keys,
+      pidByKey,
+      bareMasterRunning,
+      ...(opaqueCount > 0 ? { hasOpaqueProcess: true } : {}),
+    };
   } catch {
     return { queried: false, keys, pidByKey, bareMasterRunning: false };
   }

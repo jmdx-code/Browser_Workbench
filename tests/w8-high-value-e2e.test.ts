@@ -112,7 +112,7 @@ const stubOcr = (fn: (bounds: RectBounds, png: Buffer) => string): OcrRecognizer
   close: async () => {},
 });
 
-test('W8-A: EvidenceRecorder enforces rolling 20 cap, JPEG <=450x800, text sanitization, privacy lock, Zip bundling & path guard', async () => {
+test('W8-A: EvidenceRecorder enforces rolling 48 cap, JPEG <=450x800, text sanitization, privacy lock, Zip bundling & path guard', async () => {
   const tmpDir = await mkdtemp(path.join(tmpdir(), 'wb-w8a-'));
   try {
     assert.equal(
@@ -122,7 +122,8 @@ test('W8-A: EvidenceRecorder enforces rolling 20 cap, JPEG <=450x800, text sanit
       'user=[redacted-email] c_user=[redacted] xs=[redacted] password=[redacted] totp=[redacted] Bearer [redacted-token] otp [redacted-otp] [redacted-phone]',
     );
 
-    const recorder = new BluestacksEvidenceRecorder(tmpDir);
+    let nowMs = 1_700_000_000_000;
+    const recorder = new BluestacksEvidenceRecorder(tmpDir, undefined, () => ++nowMs);
     const png = makePng(900, 1600);
     const homeXml = xmlDoc(
       `<node index="0" text="btn" clickable="true" class="X.0hp" bounds="[10,10][80,80]"/>`,
@@ -154,25 +155,24 @@ test('W8-A: EvidenceRecorder enforces rolling 20 cap, JPEG <=450x800, text sanit
     );
     assert.deepEqual(await readdir(recorder.dir).catch(() => []), []);
 
-    // Rolling 20 cap + JPEG scaling <= 450x800
-    for (let i = 0; i < 22; i++) {
+    // Rolling 48 cap + JPEG scaling <= 450x800 (spread across instances/stages to respect 10m cooldown)
+    for (let i = 0; i < 50; i++) {
       const captured = await recorder.capture({
-        instanceId: '6f625a7b-4dc1-4c40-bb6f',
+        instanceId: `6f625a7b-4dc1-4c40-bb6f-${i % 8}`,
         instanceName: `Pie_${i}`,
         fbLiteVersion: '488.0.0.10.107',
-        stage: 'poster-unconfirmed',
+        stage: `poster-unconfirmed-${Math.floor(i / 8)}`,
         reason: `failure #${i} email alice@example.com 654321`,
         png,
         xml: homeXml,
         ocrSummary: 'token=EAA12345678901234567890',
       });
       assert.ok(captured);
-      await new Promise((r) => setTimeout(r, 2));
     }
 
     const list = await recorder.list();
-    assert.equal(list.total, 20);
-    assert.equal(list.items.length, 20);
+    assert.equal(list.total, 48);
+    assert.equal(list.items.length, 48);
     const first = list.items[0];
     assert.ok(first);
     assert.doesNotMatch(first.reason, /alice@example\.com|654321/);

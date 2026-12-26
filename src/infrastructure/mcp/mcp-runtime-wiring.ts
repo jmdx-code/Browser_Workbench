@@ -11,6 +11,7 @@ import type { GoogleSheetsService } from '../../application/google-sheets-servic
 import type { GroupBumperService } from '../../application/group-bumper-service.js';
 import type { GroupInviterService } from '../../application/group-inviter-service.js';
 import type { GroupPosterService } from '../../application/group-poster-service.js';
+import type { PluginHostService } from '../../application/plugin-host-service.js';
 import type { ProfileInspectionService } from '../../application/profile-inspection.js';
 import type { TaskService } from '../../application/task-service.js';
 import type { WorkspaceService } from '../../application/workspace-service.js';
@@ -69,6 +70,7 @@ export interface McpRuntimeWiringInput {
   bluestacksService: BluestacksService;
   getAutoSchedulerService?: (() => AutoSchedulerService | undefined) | undefined;
   getGoogleSheetsService?: (() => GoogleSheetsService | undefined) | undefined;
+  getPluginHost?: (() => PluginHostService | undefined) | undefined;
   browserWindow?: BrowserWindowPort | undefined;
   windowLayout?: WindowLayoutPort | undefined;
   captureDiagnostics: WorkbenchMcpDependencies['captureDiagnostics'];

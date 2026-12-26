@@ -1,0 +1,39 @@
+{
+  "id": "post-exporter",
+  "name": "全平台贴文库",
+  "version": "1.3.0",
+  "sdkVersion": "1",
+  "description": "多平台（Facebook / Instagram / YouTube / TikTok）贴文结构化采集，支持专页/小组目录表全自动调度、贴文列表精准回填、自定义列排序预设与 Google Sheets 同步",
+  "icon": "download",
+  "entry": "server.mjs",
+  "uiEntry": "ui/index.html",
+  "permissions": [
+    "browser:agent-session",
+    "browser:tab-worker",
+    "workboard:pool",
+    "google-sheets:read",
+    "google-sheets:write",
+    "image-host:upload",
+    "capabilities:invoke",
+    "profiles:read",
+    "storage:sqlite"
+  ],
+  "capabilities": [
+    {
+      "id": "post-exporter:export",
+      "summary": "启动多平台贴文采集导出任务并按需写入图床/OCR/翻译/Google Sheets"
+    },
+    {
+      "id": "post-exporter:export-query",
+      "summary": "查询已采集贴文并按预设模板导出为 TSV/CSV/JSON"
+    },
+    {
+      "id": "post-exporter:directory-batch",
+      "summary": "读取专页/小组目录表并按日期/数量/最低点赞创建队列批量写入子表并回写母表"
+    },
+    {
+      "id": "post-exporter:backfill",
+      "summary": "读取贴文链接/ID列表表按绑定字段按需抓取值并精准回填单元格"
+    }
+  ]
+}

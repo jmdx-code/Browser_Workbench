@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import type { CompatibleRepository } from '../domain/persistence.js';
 import { ProductError } from '../domain/workspace.js';
@@ -22,20 +22,43 @@ interface PendingAuthSession {
   server: http.Server;
   timeout: ReturnType<typeof setTimeout>;
 }
+const escapeHtml = (s: string) =>
+  s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 const CALLBACK_PAGE = (ok: boolean, title: string, msg: string) =>
-  `<!doctype html><html lang="zh"><meta charset="utf-8"><title>${title} - 浏览器工作台</title>` +
+  `<!doctype html><html lang="zh"><meta charset="utf-8"><title>${escapeHtml(title)} - 浏览器工作台</title>` +
   `<style>body{font:15px/1.6 system-ui,-apple-system,sans-serif;background:#181a1f;color:#e7eaf0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}` +
   `.card{background:#232730;border:1px solid ${ok ? '#353b48' : '#59353c'};border-radius:12px;padding:28px 34px;max-width:460px;text-align:center}` +
   `h2{margin:0 0 10px;color:${ok ? '#6ee7b7' : '#fca5a5'}}p{margin:0;color:${ok ? '#b8c0cc' : '#d1d5db'};word-break:break-word}</style>` +
-  `<div class="card"><h2>${title}</h2><p>${msg.replace(/[<>&"]/g, '')}</p></div></html>`;
+  `<div class="card"><h2>${escapeHtml(title)}</h2><p>${escapeHtml(msg)}</p></div></html>`;
 const CALLBACK_SUCCESS_HTML = CALLBACK_PAGE(
   true,
   'Google 表格授权成功',
   '已自动回传至「浏览器工作台」，现在可以关闭此浏览器标签页返回软件。',
 );
 function sendHtml(res: http.ServerResponse, status: number, html: string): void {
-  res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', connection: 'close' });
+  res.writeHead(status, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'",
+    connection: 'close',
+  });
   res.end(html);
+}
+const GOOGLE_OAUTH_HOSTS = new Set([
+  'accounts.google.com',
+  'oauth2.googleapis.com',
+  'www.googleapis.com',
+]);
+function timingSafeMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
 }
 function maskClientId(clientId: string): string | null {
   const trimmed = clientId.trim();
@@ -70,13 +93,22 @@ export function parseGoogleCredentialsJson(raw: string): {
       'GOOGLE_CREDENTIALS_INVALID',
       '授权文件缺少 client_id 或 client_secret（请使用 Google Cloud「桌面应用」OAuth 2.0 客户端 JSON）',
     );
-  const httpsOr = (v: unknown, fb: string) =>
-    typeof v === 'string' && v.startsWith('https://') ? v : fb;
+  const httpsGoogleOr = (v: unknown, fb: string) => {
+    if (typeof v !== 'string') return fb;
+    try {
+      const u = new URL(v.trim());
+      return u.protocol === 'https:' && GOOGLE_OAUTH_HOSTS.has(u.hostname.toLowerCase())
+        ? u.href
+        : fb;
+    } catch {
+      return fb;
+    }
+  };
   return {
     clientId,
     clientSecret,
-    authUri: httpsOr(candidate?.auth_uri, 'https://accounts.google.com/o/oauth2/auth'),
-    tokenUri: httpsOr(candidate?.token_uri, 'https://oauth2.googleapis.com/token'),
+    authUri: httpsGoogleOr(candidate?.auth_uri, 'https://accounts.google.com/o/oauth2/auth'),
+    tokenUri: httpsGoogleOr(candidate?.token_uri, 'https://oauth2.googleapis.com/token'),
   };
 }
 const CLEARED_TOKENS = {
@@ -185,6 +217,13 @@ export class GoogleOAuthManager implements GoogleOAuthPort {
         CALLBACK_PAGE(false, '授权未完成', '授权会话已过期，请返回工作台重新生成授权链接'),
       );
     try {
+      const expectedHost = new URL(session.redirectUri).host.toLowerCase();
+      const incomingHost = (req.headers.host ?? '').trim().toLowerCase();
+      if (incomingHost && incomingHost !== expectedHost) {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
+        res.end('Forbidden');
+        return;
+      }
       const reqUrl = new URL(req.url ?? '/', session.redirectUri);
       if (reqUrl.pathname !== '/oauth2/callback') {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
@@ -195,7 +234,8 @@ export class GoogleOAuthManager implements GoogleOAuthPort {
       if (errParam)
         return await this.failCallback(res, 400, `Google 返回授权取消或错误：${errParam}`, true);
       const code = reqUrl.searchParams.get('code') ?? '';
-      if (!code || (reqUrl.searchParams.get('state') ?? '') !== session.state)
+      const returnedState = reqUrl.searchParams.get('state') ?? '';
+      if (!code || !timingSafeMatch(returnedState, session.state))
         return await this.failCallback(res, 400, '回调参数校验失败（state 不匹配或缺少授权码）');
       await this.exchangeCodeForTokens(code, session.redirectUri);
       sendHtml(res, 200, CALLBACK_SUCCESS_HTML);
@@ -400,10 +440,12 @@ export class GoogleOAuthManager implements GoogleOAuthPort {
     const auth = await this.repo.getAuthConfig();
     const token = auth.refreshToken ?? auth.accessToken;
     if (token) {
-      await this.fetchImpl(
-        `https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(token)}`,
-        { method: 'POST', signal: AbortSignal.timeout(15_000) },
-      ).catch(() => {});
+      await this.fetchImpl('https://oauth2.googleapis.com/revoke', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token }).toString(),
+        signal: AbortSignal.timeout(15_000),
+      }).catch(() => {});
     }
     const saved = await this.repo.saveAuthConfig({ ...CLEARED_TOKENS, lastError: null });
     await this.repo.appendLog({

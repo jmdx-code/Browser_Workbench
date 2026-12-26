@@ -32,6 +32,55 @@ type InspectWindowResult = WinBase & {
 };
 const DEFAULT_INSETS: Insets = { left: 16, top: 104, right: 16, bottom: 16 };
 export type Phase = 'PAUSED' | 'RUNNING' | 'OFFLINE';
+export type BrowserTabInfo = {
+  tabId: number;
+  windowId: number;
+  groupId?: number | undefined;
+  groupTitle?: string | undefined;
+  url: string;
+  title: string;
+  active: boolean;
+};
+export type TabWorkerEnsureReq = {
+  workerKey: string;
+  tabId?: number;
+  url?: string;
+  navigateUrl?: string;
+  matchUrlPrefix?: string;
+  matchUrlPrefixes?: readonly string[];
+  reuseExisting?: boolean;
+  openIfMissing?: boolean;
+  active?: boolean;
+  groupTitle?: string;
+  loadTimeoutMs?: number;
+  preventDiscard?: boolean;
+  injectEarly?: boolean;
+};
+export type TabWorkerEnsureRes = {
+  tabId: number;
+  windowId: number;
+  url: string;
+  title: string;
+  workerKey: string;
+  workerVersion: string;
+  reused: boolean;
+  created: boolean;
+};
+export type TabWorkerCallReq = {
+  tabId: number;
+  workerKey: string;
+  method: string;
+  params?: unknown;
+  timeoutMs?: number;
+};
+export type TabWorkerCallRes<T = unknown> = {
+  ok: boolean;
+  result?: T;
+  error?: string;
+  code?: string;
+  tabUrl?: string;
+  reinjected?: boolean;
+};
 export type Peer = {
   profileId: string;
   epoch: string;
@@ -189,6 +238,135 @@ export class Core {
       r,
       (peer, res) => res.tabId && this.markFocused(peer, res.focused),
     );
+  listBrowserTabs = (profileId: string): Promise<BrowserTabInfo[]> =>
+    this.winRpc(
+      profileId,
+      'listTabs',
+      'LIST_BROWSER_TABS',
+      4000,
+      'BROWSER_TABS_LIST_TIMEOUT',
+      {},
+      (r: WinBase & { tabs?: BrowserTabInfo[] }) => {
+        if (r.error) throw Error(r.error);
+        return r.tabs ?? [];
+      },
+      {
+        requiredCap: 'browser-tabs-list-v1',
+        capError: 'BROWSER_TABS_CAPABILITY_MISSING',
+      },
+    );
+  browserTabsListed = (p: Peer, id: string, r: WinBase & { tabs?: BrowserTabInfo[] }) =>
+    this.winDone('listTabs', p, id, true, r);
+  closeBrowserTab = (profileId: string, tabId: number): Promise<boolean> =>
+    this.winRpc(
+      profileId,
+      'closeTab',
+      'CLOSE_BROWSER_TAB',
+      5000,
+      'BROWSER_TAB_CLOSE_TIMEOUT',
+      { tabId },
+      (r: WinBase & { closed?: boolean }) => {
+        if (r.error) throw Error(r.error);
+        return Boolean(r.closed);
+      },
+      {
+        requiredCap: 'agent-browser-tab-adopt-v1',
+        capError: 'AGENT_BROWSER_TAB_ADOPT_CAPABILITY_MISSING',
+      },
+    );
+  browserTabClosed = (p: Peer, id: string, r: WinBase & { closed?: boolean }) =>
+    this.winDone('closeTab', p, id, true, r);
+  ensureTabWorker = (profileId: string, req: TabWorkerEnsureReq): Promise<TabWorkerEnsureRes> =>
+    this.winRpc(
+      profileId,
+      'tabWorkerEnsure',
+      'TAB_WORKER_ENSURE',
+      Math.max(
+        10_000,
+        (typeof req.loadTimeoutMs === 'number' &&
+        Number.isFinite(req.loadTimeoutMs) &&
+        req.loadTimeoutMs > 0
+          ? req.loadTimeoutMs
+          : 15_000) + 5_000,
+      ),
+      'TAB_WORKER_ENSURE_TIMEOUT',
+      {
+        workerKey: req.workerKey,
+        ...(req.tabId !== undefined ? { tabId: req.tabId } : {}),
+        ...(req.url !== undefined ? { url: req.url } : {}),
+        ...(req.navigateUrl !== undefined ? { navigateUrl: req.navigateUrl } : {}),
+        ...(req.matchUrlPrefix !== undefined ? { matchUrlPrefix: req.matchUrlPrefix } : {}),
+        ...(req.matchUrlPrefixes?.length ? { matchUrlPrefixes: [...req.matchUrlPrefixes] } : {}),
+        ...(req.reuseExisting !== undefined ? { reuseExisting: req.reuseExisting } : {}),
+        ...(req.openIfMissing !== undefined ? { openIfMissing: req.openIfMissing } : {}),
+        ...(req.active !== undefined ? { active: req.active } : {}),
+        ...(req.groupTitle !== undefined ? { groupTitle: req.groupTitle } : {}),
+        ...(req.loadTimeoutMs !== undefined ? { loadTimeoutMs: req.loadTimeoutMs } : {}),
+        ...(req.preventDiscard !== undefined ? { preventDiscard: req.preventDiscard } : {}),
+        ...(req.injectEarly !== undefined ? { injectEarly: req.injectEarly } : {}),
+      },
+      (r: WinBase & Partial<TabWorkerEnsureRes>) => {
+        if (r.error || typeof r.tabId !== 'number') {
+          throw Error(r.error ?? 'TAB_WORKER_ENSURE_FAILED');
+        }
+        return {
+          tabId: r.tabId,
+          windowId: r.windowId ?? 0,
+          url: r.url ?? '',
+          title: r.title ?? '',
+          workerKey: r.workerKey ?? req.workerKey,
+          workerVersion: r.workerVersion ?? '',
+          reused: Boolean(r.reused),
+          created: Boolean(r.created),
+        };
+      },
+      {
+        requiredCap: 'plugin-tab-workers-v1',
+        capError: 'PLUGIN_TAB_WORKERS_CAPABILITY_MISSING',
+      },
+    );
+  tabWorkerEnsured = (p: Peer, id: string, r: WinBase & Partial<TabWorkerEnsureRes>) =>
+    this.winDone('tabWorkerEnsure', p, id, true, r);
+  callTabWorker = <T = unknown>(
+    profileId: string,
+    req: TabWorkerCallReq,
+  ): Promise<TabWorkerCallRes<T>> =>
+    this.winRpc(
+      profileId,
+      'tabWorkerCall',
+      'TAB_WORKER_CALL',
+      Math.max(
+        10_000,
+        (typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0
+          ? req.timeoutMs
+          : 30_000) + 5_000,
+      ),
+      'TAB_WORKER_CALL_TIMEOUT',
+      {
+        tabId: req.tabId,
+        workerKey: req.workerKey,
+        method: req.method,
+        ...(req.params !== undefined ? { params: req.params } : {}),
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+      },
+      (r: WinBase & Partial<TabWorkerCallRes>) => {
+        if (r.ok === undefined) throw Error(r.error ?? 'TAB_WORKER_CALL_FAILED');
+        return {
+          ok: Boolean(r.ok),
+          ...(r.result !== undefined ? { result: r.result as T } : {}),
+          ...(r.error !== undefined ? { error: r.error } : {}),
+          ...(r.code !== undefined ? { code: r.code } : {}),
+          ...(r.tabUrl !== undefined ? { tabUrl: r.tabUrl } : {}),
+          ...(r.reinjected !== undefined ? { reinjected: r.reinjected } : {}),
+        };
+      },
+      {
+        requiredCap: 'plugin-tab-workers-v1',
+        capError: 'PLUGIN_TAB_WORKERS_CAPABILITY_MISSING',
+      },
+    );
+  tabWorkerResult = (p: Peer, id: string, r: WinBase & Partial<TabWorkerCallRes>) =>
+    this.winDone('tabWorkerCall', p, id, true, r);
   cleanupExtraTabs = (profileId: string, preferActiveTab = true) =>
     this.winRpc(
       profileId,

@@ -4,8 +4,16 @@ export const extractFacebookTargetId = (raw: string, kind: 'group' | 'page'): st
   return !t ? '' : kind === 'group' ? extractFacebookGroupId(t) : extractFacebookPageId(t);
 };
 type SheetPollingMode = 'idle' | 'active' | 'semi_active';
-export const sanitizeSheetCellValue = (value: string): string =>
-  /^\d{11,}$/.test(value.trim()) ? `'${value.trim()}` : value;
+export const GOOGLE_SHEETS_MAX_CELL_CHARS = 50_000;
+const SHEET_CELL_TRUNCATION_SUFFIX = '\n…[超出 Google Sheets 单格 50,000 字符上限，已自动截断]';
+
+export const sanitizeSheetCellValue = (value: string): string => {
+  const trimmed = value.trim();
+  if (/^\d{11,}$/.test(trimmed)) return `'${trimmed}`;
+  if (value.length <= GOOGLE_SHEETS_MAX_CELL_CHARS) return value;
+  const budget = Math.max(1, GOOGLE_SHEETS_MAX_CELL_CHARS - SHEET_CELL_TRUNCATION_SUFFIX.length);
+  return `${value.slice(0, budget).trimEnd()}${SHEET_CELL_TRUNCATION_SUFFIX}`;
+};
 export const isScientificNotationCell = (raw: string): boolean =>
   /^\s*\d+(?:\.\d+)?e[+-]\d+\s*$/i.test(raw);
 type LibrarySyncRowInput = {
@@ -165,8 +173,9 @@ export function nextTieredPollingState(input: {
 }
 export function extractFacebookPostIdFromUrl(rawUrl: string): string | null {
   try {
-    const u = new URL(rawUrl.trim()),
-      m =
+    const u = new URL(rawUrl.trim());
+    if (/\/pending_posts(?:\/|$)/i.test(u.pathname)) return null;
+    const m =
         /\/(?:posts|permalink|videos|reel|reels|watch)\/(\d{1,30})/i.exec(u.pathname) ??
         /\/(?:posts|permalink)\/(pfbid[A-Za-z0-9]+)/i.exec(u.pathname),
       queryId =
@@ -178,6 +187,22 @@ export function extractFacebookPostIdFromUrl(rawUrl: string): string | null {
   } catch {
     return null;
   }
+}
+export function extractPendingPostIdFromUrl(rawUrl: string | null | undefined): string | null {
+  const t = rawUrl?.trim() ?? '';
+  if (!/^https?:\/\//i.test(t)) return null;
+  try {
+    const u = new URL(t),
+      host = u.hostname.toLowerCase();
+    if (!/(?:^|\.)(?:facebook\.com|fb\.com)$/.test(host)) return null;
+    const m = /^\/groups\/[^/]+\/pending_posts\/(\d{1,30})\/?$/i.exec(u.pathname);
+    return m?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+export function isPendingApprovalFacebookPostUrl(rawUrl: string | null | undefined): boolean {
+  return extractPendingPostIdFromUrl(rawUrl) !== null;
 }
 export function isDirectFacebookPostUrl(rawUrl: string | null | undefined): boolean {
   const t = rawUrl?.trim() ?? '';

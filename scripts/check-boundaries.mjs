@@ -70,6 +70,26 @@ function resolveLocalCodeImport(fromFile, spec) {
 await collectFiles('src');
 await collectFiles('extension');
 
+const pluginFiles = new Set();
+async function collectOptionalFiles(dir, outSet) {
+  try {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await collectOptionalFiles(file, outSet);
+        continue;
+      }
+      if (file.endsWith('.d.ts')) continue;
+      if (/\.(ts|tsx|cts)$/.test(file)) {
+        outSet.add(path.resolve(file));
+      }
+    }
+  } catch {
+    // plugins/ may be empty or absent in minimal environments
+  }
+}
+await collectOptionalFiles('plugins', pluginFiles);
+
 // Gates 1 & 2 + dependency graph collection for Gate 4 + non-blocking line metrics
 const adjacency = new Map();
 let totalLines = 0;
@@ -185,11 +205,57 @@ if (problems.length) {
   console.error(problems.join('\n'));
   process.exit(1);
 }
+
+// Gate 5: Strict physical isolation for plugins/ (zero any/!/suppress; only src/shared/plugin-sdk allowed from src/)
+const pluginProblems = [];
+const allowedSdkAbs = path.resolve('src', 'shared', 'plugin-sdk');
+let pluginTotalLines = 0;
+for (const absFile of pluginFiles) {
+  const relFile = path.relative(process.cwd(), absFile).replace(/\\/g, '/');
+  const rawText = await readFile(absFile, 'utf8');
+  pluginTotalLines += rawText.split(/\r?\n/).length;
+  const source = ts.createSourceFile(absFile, rawText, ts.ScriptTarget.Latest, true);
+  function walkPlugin(node) {
+    if (node.kind === ts.SyntaxKind.AnyKeyword || ts.isNonNullExpression(node)) {
+      pluginProblems.push(`${relFile}: any/non-null assertion forbidden in plugins/`);
+    }
+    let spec = null;
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      spec = node.moduleSpecifier.text;
+    } else if (
+      ts.isExportDeclaration(node) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      spec = node.moduleSpecifier.text;
+    }
+    if (spec !== null && spec.startsWith('.')) {
+      const resolvedNoExt = path
+        .resolve(path.dirname(absFile), spec)
+        .replace(/\.(?:js|ts|tsx|mjs|cjs)$/, '');
+      const srcRoot = path.resolve('src') + path.sep;
+      if (resolvedNoExt.startsWith(srcRoot) && resolvedNoExt !== allowedSdkAbs) {
+        pluginProblems.push(
+          `${relFile}: forbidden direct import into src/ (${spec}); plugins may only import src/shared/plugin-sdk`,
+        );
+      }
+    }
+    ts.forEachChild(node, walkPlugin);
+  }
+  walkPlugin(source);
+  if (/[@]ts-(ignore|nocheck)/.test(source.text)) {
+    pluginProblems.push(`${relFile}: type suppression forbidden in plugins/`);
+  }
+}
+if (pluginProblems.length) {
+  console.error(pluginProblems.join('\n'));
+  process.exit(1);
+}
 if (oversizedFiles.length) {
   console.warn(
     `[advisory] Files exceeding ${WARN_FILE_LINES} lines (non-blocking): ${oversizedFiles.join(', ')}`,
   );
 }
 console.log(
-  `Architecture boundaries, zero-exemption AST rules, and 100% entrypoint reachability passed (${codeFiles.size} code files, ${totalLines} lines)`,
+  `Architecture boundaries, zero-exemption AST rules, and 100% entrypoint reachability passed (${codeFiles.size} code files, ${totalLines} lines; plugins: ${pluginFiles.size} files, ${pluginTotalLines} lines)`,
 );

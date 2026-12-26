@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { normalizeRecordAccountId } from '../shared/activity-stats.js';
+import { bluestacksDisplayTitle } from '../shared/bluestacks.js';
+import { isSyntheticProfileAlias, profileDisplayName } from '../shared/contracts.js';
 import * as PB from '../shared/post-bump-records.js';
 import type { BumperLog } from '../shared/group-bumper.js';
 import type { PosterLog } from '../shared/group-poster.js';
-import { stripAnsi } from '../shared/relative-post-age.js';
+import { formatReadableErrorReason } from '../shared/automation-errors.js';
 import * as Q from './persistence/sqlite-query-helpers.js';
 import { transaction } from './sqlite-transaction.js';
 import { loadKnownAvatarSets, recordAvatarURL } from './record-avatar-store.js';
@@ -44,7 +46,7 @@ function resolveCachedAccountIdentity(
   }
   if ((!accountId || !accountName) && Q.sqliteTableExists(db, 'bluestacks_instances')) {
     const sql =
-      'SELECT numeric_account_id, account_id, account_name, alias, display_name FROM bluestacks_instances WHERE id=? LIMIT 1';
+      'SELECT instance_key, numeric_account_id, account_id, account_name, alias, display_name FROM bluestacks_instances WHERE id=? LIMIT 1';
     const bs = Q.getRow(db, sql, profileId);
     const normBs = normalizeRecordAccountId(
       Q.nonEmptyTrimmed(bs?.numeric_account_id) || Q.nonEmptyTrimmed(bs?.account_id) || '',
@@ -53,13 +55,19 @@ function resolveCachedAccountIdentity(
     accountName ||=
       Q.nonEmptyTrimmed(bs?.account_name) ||
       normBs.extractedName ||
-      Q.nonEmptyTrimmed(bs?.alias) ||
-      Q.nonEmptyTrimmed(bs?.display_name) ||
+      (bs
+        ? bluestacksDisplayTitle({
+            alias: Q.s(bs.alias),
+            displayName: Q.s(bs.display_name),
+            instanceKey: Q.s(bs.instance_key) || profileId,
+          })
+        : '') ||
       '';
   }
   if (!accountName && Q.sqliteTableExists(db, 'profile_metadata')) {
     const sql = 'SELECT alias FROM profile_metadata WHERE profile_id=? LIMIT 1';
-    accountName = Q.nonEmptyTrimmed(Q.getRow(db, sql, profileId)?.alias) ?? '';
+    const alias = Q.nonEmptyTrimmed(Q.getRow(db, sql, profileId)?.alias);
+    if (alias && !isSyntheticProfileAlias(alias)) accountName = alias;
   }
   if (!accountName && Q.sqliteTableExists(db, 'profile_launch_bindings')) {
     const sql = 'SELECT browser_name FROM profile_launch_bindings WHERE profile_id=? LIMIT 1';
@@ -75,6 +83,25 @@ export const detectRecordCarrier = (
   db.prepare('SELECT 1 FROM bluestacks_instances WHERE id=? LIMIT 1').get(profileId)
     ? 'bluestacks'
     : 'browser';
+const postIdRankSql = (col: string): string =>
+  `CASE WHEN TRIM(${col})='' THEN 0 WHEN ${col}='pending_approval' THEN 1 WHEN ${col} LIKE 'pending-%' THEN 2 WHEN (${col} NOT GLOB '*[^0-9]*' OR LOWER(${col}) LIKE 'pfbid%') THEN 4 ELSE 3 END`;
+const postUrlRankSql = (col: string): string =>
+  `CASE WHEN TRIM(${col})='' THEN 0 WHEN LOWER(${col}) LIKE '%/share/1%' OR (LOWER(${col}) LIKE '%/groups/%' AND LOWER(${col}) NOT LIKE '%/posts/%' AND LOWER(${col}) NOT LIKE '%/permalink%' AND LOWER(${col}) NOT LIKE '%/pending_posts/%' AND LOWER(${col}) NOT LIKE '%/videos/%' AND LOWER(${col}) NOT LIKE '%/reel/%' AND LOWER(${col}) NOT LIKE '%/reels/%' AND LOWER(${col}) NOT LIKE '%story_fbid=%' AND LOWER(${col}) NOT LIKE '%fbid=%') THEN 1 WHEN LOWER(${col}) LIKE '%/pending_posts/%' THEN 2 ELSE 3 END`;
+const mergeNonEmptySql = (col: string): string =>
+  `${col}=CASE WHEN excluded.${col}<>'' THEN excluded.${col} ELSE post_bump_records.${col} END`;
+const conflictMergeSetSql = [
+  ...[
+    'account_id',
+    'account_name',
+    'group_id',
+    'group_name',
+    'page_id',
+    'page_name',
+    'caption_preview',
+  ].map(mergeNonEmptySql),
+  `post_id=CASE WHEN (${postIdRankSql('excluded.post_id')}) > (${postIdRankSql('post_bump_records.post_id')}) THEN excluded.post_id WHEN (${postIdRankSql('excluded.post_id')}) = (${postIdRankSql('post_bump_records.post_id')}) AND TRIM(excluded.post_id)<>'' THEN excluded.post_id ELSE post_bump_records.post_id END`,
+  `post_url=CASE WHEN (${postUrlRankSql('excluded.post_url')}) > (${postUrlRankSql('post_bump_records.post_url')}) THEN excluded.post_url WHEN (${postUrlRankSql('excluded.post_url')}) = (${postUrlRankSql('post_bump_records.post_url')}) AND TRIM(excluded.post_url)<>'' THEN excluded.post_url ELSE post_bump_records.post_url END`,
+].join(', ');
 export function syncPosterLogToPostBumpRecords(db: DatabaseSync, i: PosterLog) {
   if (!Q.sqliteTableExists(db, 'post_bump_records')) return;
   const { accountId, accountName } = resolveCachedAccountIdentity(
@@ -85,9 +112,7 @@ export function syncPosterLogToPostBumpRecords(db: DatabaseSync, i: PosterLog) {
     ),
     isPage = i.identityType === 'page';
   const sql = `INSERT INTO post_bump_records(id, record_type, carrier, status, profile_id, account_id, account_name, group_id, group_name, page_id, page_name, post_id, post_url, liked, comment_text, story_shared, caption_preview, error_reason, source_log_id, created_at)
-     VALUES(?, 'post', ?, 'success', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, '', ?, ?) ON CONFLICT(record_type, source_log_id) WHERE source_log_id IS NOT NULL DO UPDATE SET
-     account_name=CASE WHEN excluded.account_name<>'' THEN excluded.account_name ELSE post_bump_records.account_name END, group_name=CASE WHEN excluded.group_name<>'' THEN excluded.group_name ELSE post_bump_records.group_name END,
-     post_id=CASE WHEN excluded.post_id<>'' THEN excluded.post_id ELSE post_bump_records.post_id END, post_url=CASE WHEN excluded.post_url<>'' THEN excluded.post_url ELSE post_bump_records.post_url END`;
+     VALUES(?, 'post', ?, 'success', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, '', ?, ?) ON CONFLICT(record_type, source_log_id) WHERE source_log_id IS NOT NULL DO UPDATE SET ${conflictMergeSetSql}`;
   Q.run(
     db,
     sql,
@@ -100,8 +125,8 @@ export function syncPosterLogToPostBumpRecords(db: DatabaseSync, i: PosterLog) {
     clean(i.groupName),
     isPage ? accountId : '',
     isPage ? accountName : '',
-    i.postId,
-    i.postUrl,
+    i.postId.trim(),
+    i.postUrl.trim(),
     i.captionPreview,
     i.id,
     i.postedAt,
@@ -184,6 +209,7 @@ const mapRow = (
   const base = Q.camel(r, 'liked,story_shared');
   const normAcc = normalizeRecordAccountId(Q.s(r.account_id));
   const pid = Q.s(r.profile_id),
+    carrier = Q.s(r.carrier),
     accId = normAcc.accountId,
     accName = Q.s(r.account_name).trim() || normAcc.extractedName,
     pageId = Q.s(r.page_id).trim(),
@@ -201,8 +227,10 @@ const mapRow = (
     ...base,
     accountId: accId,
     accountName: accName,
-    errorReason: stripAnsi(Q.s(r.error_reason)),
-    windowName: winNames.get(pid) ?? pid,
+    errorReason: formatReadableErrorReason(Q.s(r.error_reason), 120),
+    windowName:
+      winNames.get(pid) ||
+      (carrier === 'bluestacks' ? `蓝蝶 · ${pid.slice(0, 8)}` : profileDisplayName({ id: pid })),
     accountAvatarUrl,
     pageAvatarUrl,
     groupAvatarUrl,
@@ -210,32 +238,47 @@ const mapRow = (
 };
 function loadWindowNamesMap(db: DatabaseSync): Map<string, string> {
   const map = new Map<string, string>();
-  const sources: ReadonlyArray<[string, string, (r: Record<string, unknown>) => [string, string]]> =
-    [
-      [
-        'profile_launch_bindings',
-        'SELECT profile_id, browser_name, window_name FROM profile_launch_bindings',
-        (r) => [Q.s(r.profile_id), Q.s(r.browser_name).trim() || Q.s(r.window_name).trim()],
-      ],
-      [
-        'profile_metadata',
-        'SELECT profile_id, alias FROM profile_metadata',
-        (r) => [Q.s(r.profile_id), Q.s(r.alias).trim()],
-      ],
-      [
-        'bluestacks_instances',
-        'SELECT id, instance_key, display_name, alias FROM bluestacks_instances',
-        (r) => [
-          Q.s(r.id),
-          Q.s(r.alias).trim() || Q.s(r.display_name).trim() || Q.s(r.instance_key),
-        ],
-      ],
-    ];
-  for (const [tbl, sql, pick] of sources) {
-    if (!Q.sqliteTableExists(db, tbl)) continue;
-    for (const r of Q.allRows(db, sql)) {
-      const [id, name] = pick(r);
-      if (id && name) map.set(id, name);
+  const browserNames = new Map<string, string>(),
+    aliases = new Map<string, string>();
+  if (Q.sqliteTableExists(db, 'profile_launch_bindings')) {
+    for (const r of Q.allRows(
+      db,
+      'SELECT profile_id, browser_name, window_name FROM profile_launch_bindings',
+    )) {
+      const id = Q.s(r.profile_id),
+        name = Q.s(r.browser_name).trim() || Q.s(r.window_name).trim();
+      if (id && name) browserNames.set(id, name);
+    }
+  }
+  if (Q.sqliteTableExists(db, 'profile_metadata')) {
+    for (const r of Q.allRows(db, 'SELECT profile_id, alias FROM profile_metadata')) {
+      const id = Q.s(r.profile_id),
+        alias = Q.s(r.alias).trim();
+      if (id && alias) aliases.set(id, alias);
+    }
+  }
+  for (const id of new Set([...browserNames.keys(), ...aliases.keys()])) {
+    map.set(
+      id,
+      profileDisplayName({ id, alias: aliases.get(id), browserName: browserNames.get(id) }),
+    );
+  }
+  if (Q.sqliteTableExists(db, 'bluestacks_instances')) {
+    for (const r of Q.allRows(
+      db,
+      'SELECT id, instance_key, display_name, alias FROM bluestacks_instances',
+    )) {
+      const id = Q.s(r.id);
+      if (id) {
+        map.set(
+          id,
+          bluestacksDisplayTitle({
+            alias: Q.s(r.alias),
+            displayName: Q.s(r.display_name),
+            instanceKey: Q.s(r.instance_key) || id,
+          }),
+        );
+      }
     }
   }
   return map;
@@ -253,7 +296,9 @@ export class SqlitePostBumpRecordsRepository {
         p.accountName,
       ),
       sourceLogId = p.sourceLogId?.trim() || null,
-      errorReason = stripAnsi(p.errorReason).trim();
+      groupId = clean(p.groupId),
+      effectiveCreatedAt = p.createdAt ?? Date.now(),
+      errorReason = formatReadableErrorReason(p.errorReason, 120);
     if (p.status === 'failed') {
       const existing =
         (sourceLogId
@@ -266,6 +311,17 @@ export class SqlitePostBumpRecordsRepository {
           : undefined) ??
         (p.id
           ? Q.getRow(this.db, 'SELECT * FROM post_bump_records WHERE id=? LIMIT 1', p.id)
+          : undefined) ??
+        (!sourceLogId
+          ? Q.getRow(
+              this.db,
+              "SELECT * FROM post_bump_records WHERE status='failed' AND record_type=? AND carrier=? AND profile_id=? AND group_id=? AND ABS(created_at - ?) <= 2000 ORDER BY created_at DESC, id DESC LIMIT 1",
+              p.recordType,
+              p.carrier,
+              p.profileId,
+              groupId,
+              effectiveCreatedAt,
+            )
           : undefined);
       if (existing)
         return mapRow(existing, loadWindowNamesMap(this.db), loadKnownAvatarSets(this.db));
@@ -275,24 +331,44 @@ export class SqlitePostBumpRecordsRepository {
       id: p.id ?? randomUUID(),
       accountId,
       accountName,
-      groupId: clean(p.groupId),
+      groupId,
       groupName: clean(p.groupName),
       pageId: clean(p.pageId),
       pageName: clean(p.pageName),
+      postId: p.postId.trim(),
+      postUrl: p.postUrl.trim(),
       errorReason,
       sourceLogId,
-      createdAt: p.createdAt ?? Date.now(),
+      createdAt: effectiveCreatedAt,
     };
     const cols =
       'id,record_type,carrier,status,profile_id,account_id,account_name,group_id,group_name,page_id,page_name,post_id,post_url,liked,comment_text,story_shared,caption_preview,error_reason,source_log_id,created_at';
-    Q.insertFrom(
-      this.db,
-      'post_bump_records',
-      cols,
-      rawInsert,
-      undefined,
-      p.status === 'failed' ? 'INSERT OR IGNORE INTO' : 'INSERT OR REPLACE INTO',
-    );
+    if (p.status === 'success' && sourceLogId) {
+      const placeholders = cols
+        .split(',')
+        .map(() => '?')
+        .join(',');
+      const upsertSql = `INSERT INTO post_bump_records(${cols}) VALUES(${placeholders}) ON CONFLICT(record_type, source_log_id) WHERE source_log_id IS NOT NULL DO UPDATE SET status='success', error_reason='', ${conflictMergeSetSql}, liked=MAX(post_bump_records.liked, excluded.liked), comment_text=COALESCE(NULLIF(post_bump_records.comment_text,''), excluded.comment_text), story_shared=MAX(post_bump_records.story_shared, excluded.story_shared)`;
+      Q.run(this.db, upsertSql, ...Q.pickVals(cols, rawInsert));
+      const merged = Q.getRow(
+        this.db,
+        'SELECT * FROM post_bump_records WHERE record_type=? AND source_log_id=? LIMIT 1',
+        p.recordType,
+        sourceLogId,
+      );
+      if (merged) {
+        return mapRow(merged, loadWindowNamesMap(this.db), loadKnownAvatarSets(this.db));
+      }
+    } else {
+      Q.insertFrom(
+        this.db,
+        'post_bump_records',
+        cols,
+        rawInsert,
+        undefined,
+        p.status === 'failed' ? 'INSERT OR IGNORE INTO' : 'INSERT OR REPLACE INTO',
+      );
+    }
     return {
       ...rawInsert,
       windowName: '',

@@ -55,6 +55,10 @@ export function extractBumperPostControls(rt: BumperDomRuntime, ctx: PostControl
     hasRole = (el: Element, role: string) =>
       el.getAttribute('data-ad-rendering-role') === role ||
       !!el.querySelector(`[data-ad-rendering-role="${role}"]`),
+    isControlVisible = (el: Element) =>
+      visible(el) &&
+      el.getAttribute('aria-hidden') !== 'true' &&
+      !el.closest?.('[aria-hidden="true"]'),
     editorSel =
       '[role="textbox"][contenteditable="true"],[role="textbox"][contenteditable="plaintext-only"],div[contenteditable="true"][data-lexical-editor="true"],div[contenteditable="plaintext-only"][data-lexical-editor="true"]',
     findCommentBox = (root: Element) =>
@@ -63,13 +67,14 @@ export function extractBumperPostControls(rt: BumperDomRuntime, ctx: PostControl
           belongsToStory(el) && !el.closest('[role="banner"]') && !commentRow(el) && visible(el),
       ),
     findRoleBtn = (root: Element, role: string) =>
-      root.querySelector<HTMLElement>(
-        `[role="button"][data-ad-rendering-role="${role}"],button[data-ad-rendering-role="${role}"]`,
-      ) ??
-      root
-        .querySelector<HTMLElement>(`[data-ad-rendering-role="${role}"]`)
-        ?.closest<HTMLElement>('[role="button"],button') ??
-      undefined;
+      Array.from(
+        root.querySelectorAll<HTMLElement>(
+          `[role="button"][data-ad-rendering-role="${role}"],button[data-ad-rendering-role="${role}"]`,
+        ),
+      ).find(isControlVisible) ??
+      Array.from(root.querySelectorAll<HTMLElement>(`[data-ad-rendering-role="${role}"]`))
+        .map((n) => n.closest<HTMLElement>('[role="button"],button'))
+        .find((btn): btn is HTMLElement => btn !== null && isControlVisible(btn));
   for (const el of controls.filter(belongsToStory))
     for (const f of chain(el)) {
       const actionFeedbackId = feedbackIdOf(f);
@@ -79,7 +84,11 @@ export function extractBumperPostControls(rt: BumperDomRuntime, ctx: PostControl
         el.matches('[role="button"],button') &&
         !chain(el).some((n) => /CometUFIComment/.test(n.name))
       ) {
-        if (el.getAttribute('data-ad-rendering-role') === 'like_button' || !like) like = el;
+        if (
+          isControlVisible(el) &&
+          (el.getAttribute('data-ad-rendering-role') === 'like_button' || !like)
+        )
+          like = el;
         const fb = obj(f.props.feedback);
         const native = feedbackId ? relayRecord(el, feedbackId) : {};
         const nativeKey = [
@@ -98,14 +107,19 @@ export function extractBumperPostControls(rt: BumperDomRuntime, ctx: PostControl
           reactionState = 'active';
         liked = reactionState === 'active';
       }
-      if (/CometUFICommentAction/.test(f.name) && el.matches('[role="button"],button'))
+      if (
+        /CometUFICommentAction/.test(f.name) &&
+        el.matches('[role="button"],button') &&
+        isControlVisible(el)
+      )
         openComment = el;
       if (
         /CometUFIShare|UFI2ShareAction|CometFeedStoryShare|UFIShareAction|ShareActionButton/i.test(
           f.name,
         ) &&
         el.matches('[role="button"],button') &&
-        !commentRow(el)
+        !commentRow(el) &&
+        isControlVisible(el)
       ) {
         if (el.getAttribute('data-ad-rendering-role') === 'share_button' || !share) share = el;
       }
@@ -136,7 +150,7 @@ export function extractBumperPostControls(rt: BumperDomRuntime, ctx: PostControl
       visible(el)
     )
       comment = el;
-    if (!el.matches('[role="button"],button') || commentRow(el)) continue;
+    if (!el.matches('[role="button"],button') || commentRow(el) || !isControlVisible(el)) continue;
     const hasConflictingFeedback =
       !!feedbackId &&
       chain(el).some((f) => {
@@ -150,8 +164,7 @@ export function extractBumperPostControls(rt: BumperDomRuntime, ctx: PostControl
       !share &&
       !el.closest('[role="banner"]') &&
       (hasRole(el, 'share_button') ||
-        (visible(el) &&
-          el.getAttribute('aria-disabled') !== 'true' &&
+        (el.getAttribute('aria-disabled') !== 'true' &&
           !el.hasAttribute('disabled') &&
           matchesShareLabel(el)))
     )
@@ -169,7 +182,7 @@ export function extractBumperPostControls(rt: BumperDomRuntime, ctx: PostControl
         (el) =>
           el !== like &&
           !commentRow(el) &&
-          visible(el) &&
+          isControlVisible(el) &&
           el.getAttribute('aria-disabled') !== 'true' &&
           !el.hasAttribute('disabled') &&
           (hasRole(el, 'share_button') || matchesShareLabel(el)),

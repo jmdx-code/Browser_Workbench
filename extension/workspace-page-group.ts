@@ -293,6 +293,51 @@ export class WorkspacePageGroup {
     this.tail = run;
     return run;
   }
+  async joinGroup(
+    tabId: number,
+    check: () => void,
+  ): Promise<{ groupId: number; windowId: number }> {
+    const run = this.tail
+      .catch(() => {})
+      .then(async () => {
+        check();
+        const tab = await chrome.tabs.get(tabId);
+        check();
+        if (typeof chrome.tabGroups?.query !== 'function') {
+          return { groupId: -1, windowId: tab.windowId };
+        }
+        const main =
+          typeof chrome.storage?.local?.get === 'function'
+            ? await this.read(check).catch(() => null)
+            : null;
+        const preferredGroupId = main && main.windowId === tab.windowId ? main.groupId : undefined;
+        const sameWindow = (await chrome.tabGroups.query({})).filter(
+          (g) => g.windowId === tab.windowId && isWorkbenchTabGroupTitle(g.title),
+        );
+        check();
+        const has = (id?: number) => id !== undefined && sameWindow.some((g) => g.id === id);
+        const existing = pickCanonicalGroup(
+          sameWindow,
+          has(preferredGroupId) ? preferredGroupId : has(tab.groupId) ? tab.groupId : undefined,
+        );
+        let groupId: number;
+        if (existing) {
+          if (tab.groupId !== existing.id) {
+            await chrome.tabs.group({ tabIds: [tabId], groupId: existing.id });
+            check();
+          }
+          await normalizeGroupPresentation(existing, check);
+          groupId = existing.id;
+        } else {
+          groupId = await chrome.tabs.group({ tabIds: [tabId] });
+          check();
+          await normalizeGroupPresentation({ id: groupId }, check);
+        }
+        return { groupId, windowId: tab.windowId };
+      });
+    this.tail = run;
+    return run;
+  }
   ensure = (proof: TabProof, check: () => void) => this.bindMainGroup(proof, check, true);
   forceBindMain = (proof: TabProof, check: () => void) => this.bindMainGroup(proof, check, false);
 }

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { CompatibleRepository } from '../domain/persistence.js';
 import { ProductError, failError } from '../domain/workspace.js';
 import { maskGyazoToken, resolveEffectiveGyazoTokens } from '../shared/google-sheets.js';
+import { isPrivateNetworkHost } from '../shared/url-safety.js';
 import type {
   GoogleOAuthPort,
   GoogleSheetsRepositoryPort,
@@ -41,13 +42,7 @@ function detectImageMagic(buf: Buffer): { mimeType: string; ext: string } | null
     return { mimeType: 'image/webp', ext: 'webp' };
   return null;
 }
-const isPrivateHost = (h: string): boolean =>
-  h === 'localhost' ||
-  h === '127.0.0.1' ||
-  h === '::1' ||
-  h === '0.0.0.0' ||
-  h.endsWith('.local') ||
-  /^10\.|^192\.168\.|^169\.254\.|^172\.(?:1[6-9]|2\d|3[01])\./.test(h);
+const isPrivateHost = (h: string): boolean => isPrivateNetworkHost(h);
 export class SheetImageHostClient implements SheetImageHostPort {
   private driveFolderPromise: Promise<string> | null = null;
   private gyazoCursor = 0;
@@ -56,13 +51,33 @@ export class SheetImageHostClient implements SheetImageHostPort {
     private readonly oauth: GoogleOAuthPort,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
+  async getStatus(): Promise<{
+    preferredHost: 'auto' | 'gyazo' | 'drive';
+    hasGyazoToken: boolean;
+    gyazoTokenCount: number;
+  }> {
+    const config = await this.repo.getImageHostConfig();
+    const gyazoTokens = resolveEffectiveGyazoTokens(config);
+    return {
+      preferredHost: config.preferredHost,
+      hasGyazoToken: gyazoTokens.length > 0,
+      gyazoTokenCount: gyazoTokens.length,
+    };
+  }
   async uploadDataUrlOrUrl(input: {
     source: string;
     filenameHint: string;
+    requiredHost?: 'gyazo' | 'drive';
   }): Promise<{ remoteUrl: string; host: 'gyazo' | 'drive'; cached: boolean } | null> {
     const trimmed = input.source.trim();
     if (!trimmed) return null;
-    if (/^https:\/\/(?:i\.gyazo\.com|lh3\.googleusercontent\.com)\//i.test(trimmed)) {
+    if (
+      input.requiredHost === 'gyazo'
+        ? /^https:\/\/i\.gyazo\.com\//i.test(trimmed)
+        : input.requiredHost === 'drive'
+          ? /^https:\/\/lh3\.googleusercontent\.com\//i.test(trimmed)
+          : /^https:\/\/(?:i\.gyazo\.com|lh3\.googleusercontent\.com)\//i.test(trimmed)
+    ) {
       return {
         remoteUrl: trimmed,
         host: /gyazo\.com/i.test(trimmed) ? 'gyazo' : 'drive',
@@ -79,7 +94,27 @@ export class SheetImageHostClient implements SheetImageHostPort {
         return null;
       }
       if (isPrivateHost(host)) return null;
-      const resp = await this.fetchImpl(trimmed, { signal: AbortSignal.timeout(25_000) });
+      const resp = await this.fetchImpl(trimmed, {
+        signal: AbortSignal.timeout(25_000),
+        headers: {
+          accept: 'image/jpeg,image/png,image/webp,image/gif,*/*;q=0.5',
+        },
+      });
+      if (resp.url) {
+        try {
+          const finalUrl = new URL(resp.url);
+          if (
+            (finalUrl.protocol !== 'https:' && finalUrl.protocol !== 'http:') ||
+            isPrivateHost(finalUrl.hostname)
+          ) {
+            await resp.body?.cancel().catch(() => {});
+            return null;
+          }
+        } catch {
+          await resp.body?.cancel().catch(() => {});
+          return null;
+        }
+      }
       const ct = resp.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '';
       if (
         !resp.ok ||
@@ -118,7 +153,13 @@ export class SheetImageHostClient implements SheetImageHostPort {
     const magic = detectImageMagic(bytes);
     if (!magic) return null;
     const ext = MIME_TO_EXT[magic.mimeType] ?? magic.ext;
-    const uploaded = await this.uploadBytes(bytes, magic.mimeType, `${input.filenameHint}.${ext}`);
+    const uploaded = await this.uploadBytes(
+      bytes,
+      magic.mimeType,
+      `${input.filenameHint}.${ext}`,
+      false,
+      input.requiredHost,
+    );
     return { remoteUrl: uploaded.remoteUrl, host: uploaded.host, cached: uploaded.cached };
   }
   async testUpload(): Promise<SheetImageHostTestResult> {
@@ -200,6 +241,7 @@ export class SheetImageHostClient implements SheetImageHostPort {
     mimeType: string,
     filename: string,
     bypassCache = false,
+    requiredHost?: 'gyazo' | 'drive',
   ): Promise<{
     remoteUrl: string;
     host: 'gyazo' | 'drive';
@@ -208,22 +250,29 @@ export class SheetImageHostClient implements SheetImageHostPort {
     tokenCount?: number;
     fallbackFromGyazo?: boolean;
   }> {
+    if (requiredHost === 'drive') {
+      return this.saveAndReturnDrive(bytes, mimeType, filename, bypassCache);
+    }
     const config = await this.repo.getImageHostConfig(),
       gyazoTokens = resolveEffectiveGyazoTokens(config);
-    if (!(
+    const useGyazo =
+      requiredHost === 'gyazo' ||
       config.preferredHost === 'gyazo' ||
-      (config.preferredHost === 'auto' && gyazoTokens.length > 0)
-    ))
-      return this.saveAndReturnDrive(bytes, mimeType, filename, bypassCache);
-    const contentHash = this.hashFor('gyazo', bytes),
-      hit = await this.cacheHit(contentHash, bypassCache);
-    if (hit) return { remoteUrl: hit.remoteUrl, host: hit.host, cached: true };
+      (config.preferredHost === 'auto' && gyazoTokens.length > 0);
+    if (!useGyazo) return this.saveAndReturnDrive(bytes, mimeType, filename, bypassCache);
     if (gyazoTokens.length === 0)
       failError(
         'GYAZO_TOKEN_MISSING',
-        '当前选择了 Gyazo 图床，但尚未填写 Gyazo Access Token（可改回「自动」以使用免配置的 Google 网盘兜底）',
+        requiredHost === 'gyazo'
+          ? '已严格锁定 Gyazo 图床，但尚未配置 Gyazo Access Token（禁止自动回退 Google 网盘）'
+          : '当前选择了 Gyazo 图床，但尚未填写 Gyazo Access Token（可改回「自动」以使用免配置的 Google 网盘兜底）',
         400,
       );
+    const contentHash = this.hashFor('gyazo', bytes),
+      hit = await this.cacheHit(contentHash, bypassCache);
+    if (hit && (requiredHost !== 'gyazo' || hit.host === 'gyazo')) {
+      return { remoteUrl: hit.remoteUrl, host: hit.host, cached: true };
+    }
     const startIdx = this.gyazoCursor % gyazoTokens.length;
     const errors: string[] = [];
     for (let offset = 0; offset < gyazoTokens.length; offset++) {
@@ -256,7 +305,11 @@ export class SheetImageHostClient implements SheetImageHostPort {
       }
     }
     this.gyazoCursor = (startIdx + 1) % gyazoTokens.length;
-    if (config.preferredHost === 'auto' && (await this.canFallbackToDrive())) {
+    if (
+      requiredHost !== 'gyazo' &&
+      config.preferredHost === 'auto' &&
+      (await this.canFallbackToDrive())
+    ) {
       try {
         return await this.saveAndReturnDrive(bytes, mimeType, filename, bypassCache, true);
       } catch (driveErr) {

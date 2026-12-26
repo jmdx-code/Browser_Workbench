@@ -123,9 +123,7 @@ export async function startBumperRun(
   );
   const queuedIds = new Set<string>();
   try {
-    const settings = isPage
-      ? (saved.pageBumperSettings ?? saved.bumperSettings)
-      : saved.bumperSettings;
+    const settings = saved.bumperSettings;
     const instById = new Map(instances.map((i) => [i.id, i]));
     const orderedReady = await sortTargetsOnlineFirst(onlineReady, (id) =>
       Boolean(instById.get(id)?.online),
@@ -501,7 +499,7 @@ export async function runScheduledInstanceStep(
   const blockedMsg = await guardInstanceRiskQuota(ctx, instanceId, 'bump');
   if (blockedMsg) return bumperSkip(blockedMsg, false);
   const merged = BumperSettings.parse({
-    ...(isPage ? (saved.pageBumperSettings ?? saved.bumperSettings) : saved.bumperSettings),
+    ...saved.bumperSettings,
     ...(input.settingsOverride ?? {}),
   });
   const effectiveSound = input.settingsOverride?.enableSound ?? input.enableSound;

@@ -334,16 +334,9 @@ export class SqliteGroupBumperRepository {
     Q.run(this.db, 'UPDATE group_bumper_settings SET body=? WHERE id=1', JSON.stringify(s));
     return s;
   }
-  pageSettings = (): GB.BumperSettings =>
-    Q.readSingletonJson(
-      this.db,
-      'page_bumper_settings',
-      'value',
-      (o) => GB.BumperSettings.parse(o),
-      () => GB.BumperSettings.parse({}),
-    );
+  pageSettings = (): GB.BumperSettings => this.settings();
   savePageSettings(input: unknown): GB.BumperSettings {
-    const s = GB.BumperSettings.parse(input);
+    const s = this.saveSettings(input);
     Q.run(
       this.db,
       'UPDATE page_bumper_settings SET value=?, updated_at=? WHERE id=1',
@@ -384,11 +377,11 @@ export class SqliteGroupBumperRepository {
     const trimmed = typeof avatarUrl === 'string' ? avatarUrl.trim() : '';
     if (trimmed) this.targetLibrary.applyResolvedTargetMetadata(kind, id, { avatarUrl: trimmed });
   }
-  comments = (scope: GB.BumperScope = 'group'): GB.BumperComment[] =>
-    listBumperCommentsFromDb(this.db, scope, true);
-  saveComments(input: unknown, scopeOverride?: GB.BumperScope): GB.BumperComment[] {
+  comments = (_scope: GB.BumperScope = 'group'): GB.BumperComment[] =>
+    listBumperCommentsFromDb(this.db, 'group', true);
+  saveComments(input: unknown, _scopeOverride?: GB.BumperScope): GB.BumperComment[] {
     const parsed = GB.BumperCommentsInput.parse(input),
-      scope: GB.BumperScope = scopeOverride ?? parsed.scope ?? 'group';
+      scope: GB.BumperScope = 'group';
     const { texts, consumeCommentOnUse, baseComments } = parsed;
     return transaction(this.db, () => {
       const existing = new Map(
@@ -416,7 +409,7 @@ export class SqliteGroupBumperRepository {
         return out;
       })();
       const baseNow = Date.now();
-      this.db.prepare('DELETE FROM group_bumper_comments WHERE scope=?').run(scope);
+      this.db.prepare('DELETE FROM group_bumper_comments').run();
       const add = this.db.prepare(
         'INSERT INTO group_bumper_comments(id,comment_text,used_count,created_at,scope) VALUES(?,?,?,?,?)',
       );
@@ -425,9 +418,7 @@ export class SqliteGroupBumperRepository {
         add.run(prev?.id ?? randomUUID(), text, prev?.usedCount ?? 0, baseNow + idx, scope);
       });
       if (consumeCommentOnUse !== undefined) {
-        if (scope === 'page')
-          this.savePageSettings({ ...this.pageSettings(), consumeCommentOnUse });
-        else this.saveSettings({ ...this.settings(), consumeCommentOnUse });
+        this.savePageSettings({ ...this.settings(), consumeCommentOnUse });
       }
       return listBumperCommentsFromDb(this.db, scope, true);
     });
@@ -436,13 +427,13 @@ export class SqliteGroupBumperRepository {
     postId: string,
     random = Math.random(),
     excludeIds: ReadonlyArray<string> = [],
-    scope: GB.BumperScope = 'group',
+    _scope: GB.BumperScope = 'group',
   ): GB.BumperComment | null =>
     pickBumperCommentFromDb(
       this.db,
       postId,
-      scope,
-      (scope === 'page' ? this.pageSettings() : this.settings()).consumeCommentOnUse,
+      'group',
+      this.settings().consumeCommentOnUse,
       random,
       excludeIds,
       true,
@@ -468,16 +459,12 @@ export class SqliteGroupBumperRepository {
     const pendingSql =
       "SELECT 1 FROM group_bumper_operations WHERE post_id=? AND (account_id=? OR profile_id=?) AND action_kind IN ('submit_like','submit_comment','submit_story_share') AND (status='PENDING_REVIEW' OR resolution_outcome='ENDED_UNKNOWN') LIMIT 1";
     const pending = Boolean(this.db.prepare(pendingSql).get(postId, accountId, profileId)),
-      settings = sourceMode === 'page' ? this.pageSettings() : this.settings();
+      settings = this.settings();
     return {
       today,
       postCount,
       duplicate,
-      allowed:
-        !duplicate &&
-        !pending &&
-        today < settings.dailyMaxLikesPerAccount &&
-        postCount < settings.maxLikesPerPost,
+      allowed: !duplicate && !pending && postCount < settings.maxLikesPerPost,
     };
   }
   record(input: GB.BumperLog, commentId?: string): boolean {
@@ -491,8 +478,7 @@ export class SqliteGroupBumperRepository {
       sourceMode,
       carrier: detectRecordCarrier(this.db, row.profileId),
       commentId,
-      consumeCommentOnUse: (sourceMode === 'page' ? this.pageSettings() : this.settings())
-        .consumeCommentOnUse,
+      consumeCommentOnUse: this.settings().consumeCommentOnUse,
       isDuplicate: () =>
         this.eligibility(row.accountId, row.profileId, row.postId, row.bumpedAt, sourceMode)
           .duplicate,
@@ -557,23 +543,26 @@ export class SqliteGroupBumperRepository {
   }
   pendingReviewOperations(limit = 100): GB.BumperPendingOperation[] {
     const sql =
-      "SELECT operation_id AS id, profile_id, account_id, group_id, group_name, page_id, page_name, post_id, action_kind, reason, updated_at FROM group_bumper_operations WHERE action_kind IN ('submit_like','submit_comment','submit_story_share') AND (status = 'PENDING_REVIEW' OR resolution_outcome = 'ENDED_UNKNOWN') ORDER BY updated_at DESC, operation_id DESC LIMIT ?";
-    return Q.allRows(this.db, sql, Q.clampLimit(limit, 1, 500)).map(
-      (r) =>
-        ({
-          ...Q.camel(r),
-          actionKind:
-            Q.s(r.action_kind) === 'submit_story_share'
-              ? 'story_share'
-              : Q.s(r.action_kind).includes('comment')
-                ? 'comment'
-                : 'like',
-          reason:
-            GB.stripAnsi(Q.s(r.reason))
-              .split(/\r?\nCall log:/)[0]
-              ?.trim() ?? '',
-        }) as GB.BumperPendingOperation,
-    );
+      "SELECT operation_id AS id, profile_id, account_id, group_id, group_name, page_id, page_name, post_id, post_url, comment_text, action_kind, reason, updated_at FROM group_bumper_operations WHERE action_kind IN ('submit_like','submit_comment','submit_story_share') AND (status = 'PENDING_REVIEW' OR resolution_outcome = 'ENDED_UNKNOWN') ORDER BY updated_at DESC, operation_id DESC LIMIT ?";
+    return Q.allRows(this.db, sql, Q.clampLimit(limit, 1, 500)).map((r) => {
+      const postUrl = Q.sn(r.post_url)?.trim();
+      const commentText = Q.sn(r.comment_text)?.trim();
+      return {
+        ...Q.camel(r, '', '', 'post_url,comment_text'),
+        ...(postUrl ? { postUrl } : {}),
+        ...(commentText ? { commentText } : {}),
+        actionKind:
+          Q.s(r.action_kind) === 'submit_story_share'
+            ? 'story_share'
+            : Q.s(r.action_kind).includes('comment')
+              ? 'comment'
+              : 'like',
+        reason:
+          GB.stripAnsi(Q.s(r.reason))
+            .split(/\r?\nCall log:/)[0]
+            ?.trim() ?? '',
+      } as GB.BumperPendingOperation;
+    });
   }
   deleteLogs(input: unknown): number {
     const { ids, all, sourceMode, carrier } = z

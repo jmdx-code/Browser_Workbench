@@ -4,7 +4,12 @@ import {
   resolveDisplayBsNumericId,
   type BluestacksState,
 } from '../../../shared/bluestacks.js';
-import { profileDisplayName, type Group, type Profile } from '../../../shared/contracts.js';
+import {
+  formatDeviceAccountLabel,
+  profileDisplayName,
+  type Group,
+  type Profile,
+} from '../../../shared/contracts.js';
 import {
   includesUngroupedBucket,
   resolveEffectiveInstanceIds,
@@ -16,13 +21,7 @@ import {
   type SheetPageBumpMode,
 } from '../../../shared/google-sheets.js';
 import type { BumperReactionType, BumperSettings } from '../../../shared/group-bumper.js';
-import {
-  UI_CHECKBOX,
-  UI_SELECT_SM,
-  UI_TEXTAREA,
-  UiSegmented,
-  UiSwitch,
-} from '../../ui/primitives.js';
+import { UI_CHECKBOX, UI_SELECT_SM, UI_TEXTAREA, UiSwitch } from '../../ui/primitives.js';
 import type { ControlledNumberInputHandle } from '../shared/controlled-number-input.js';
 import { ControlledNumberInput } from '../shared/controlled-number-input.js';
 import {
@@ -207,13 +206,12 @@ function GsAutoSaveModal(p: {
   );
 }
 
-const DEFAULT_GROUP_SETTINGS: Required<BumperSettings> = {
+const DEFAULT_BUMP_SETTINGS: Required<BumperSettings> = {
   searchMode: 'time_sort',
   maxPostAgeHours: 24,
   maxPostsPerGroupPage: 5,
   maxPostsPerPage: 3,
   maxConcurrentProfiles: 8,
-  dailyMaxLikesPerAccount: 20,
   maxLikesPerPost: 50,
   likeProbability: 100,
   commentProbability: 30,
@@ -222,11 +220,6 @@ const DEFAULT_GROUP_SETTINGS: Required<BumperSettings> = {
   enableSound: false,
   useLongPressReaction: false,
   reactionTypes: [...DEFAULT_REACTIONS],
-};
-
-const DEFAULT_PAGE_SETTINGS: Required<BumperSettings> = {
-  ...DEFAULT_GROUP_SETTINGS,
-  shareToStoryProbability: 10,
 };
 
 function mergeBumperWithDefaults(
@@ -248,13 +241,10 @@ interface BumpModalDraft {
   enabled: boolean;
   groupBumpMode: SheetGroupBumpMode;
   groupFallbackToDirect: boolean;
-  bumperSettings: Required<BumperSettings>;
-  commentsText: string;
   pageBumpMode: SheetPageBumpMode;
   pageFallbackToDirect: boolean;
-  pageBumperSettings: Required<BumperSettings>;
-  useSeparatePageComments: boolean;
-  pageCommentsText: string;
+  bumperSettings: Required<BumperSettings>;
+  commentsText: string;
 }
 
 function buildBumpDraft(rc: PostRecordsSheetConfig | undefined): BumpModalDraft {
@@ -262,13 +252,10 @@ function buildBumpDraft(rc: PostRecordsSheetConfig | undefined): BumpModalDraft 
     enabled: Boolean(rc?.enabled),
     groupBumpMode: rc?.groupBumpMode ?? 'time_sort',
     groupFallbackToDirect: rc?.groupFallbackToDirect ?? true,
-    bumperSettings: mergeBumperWithDefaults(rc?.bumperSettings, DEFAULT_GROUP_SETTINGS),
-    commentsText: (rc?.commentPool ?? []).join('\n'),
     pageBumpMode: rc?.pageBumpMode ?? 'page_timeline',
     pageFallbackToDirect: rc?.pageFallbackToDirect ?? true,
-    pageBumperSettings: mergeBumperWithDefaults(rc?.pageBumperSettings, DEFAULT_PAGE_SETTINGS),
-    useSeparatePageComments: Boolean(rc?.useSeparatePageComments),
-    pageCommentsText: (rc?.pageCommentPool ?? []).join('\n'),
+    bumperSettings: mergeBumperWithDefaults(rc?.bumperSettings, DEFAULT_BUMP_SETTINGS),
+    commentsText: (rc?.commentPool ?? []).join('\n'),
   };
 }
 
@@ -287,7 +274,6 @@ const PAGE_MODE_OPTIONS: ReadonlyArray<readonly [SheetPageBumpMode, string]> = [
 type BumpNumKey =
   | 'maxLikesPerPost'
   | 'maxPostAgeHours'
-  | 'dailyMaxLikesPerAccount'
   | 'likeProbability'
   | 'commentProbability'
   | 'shareToStoryProbability';
@@ -299,9 +285,8 @@ const BUMP_NUM_FIELDS: ReadonlyArray<{
   max: number;
   hint?: string;
 }> = [
-  { key: 'maxLikesPerPost', label: '每个贴文顶几次', min: 1, max: 500 },
+  { key: 'maxLikesPerPost', label: '单帖顶贴上限', min: 1, max: 500 },
   { key: 'maxPostAgeHours', label: '仅顶最近几小时贴文', min: 1, max: 720 },
-  { key: 'dailyMaxLikesPerAccount', label: '单号每日顶贴上限', min: 1, max: 500 },
   { key: 'likeProbability', label: '点赞概率（%）', min: 0, max: 100 },
   { key: 'commentProbability', label: '留言概率（%）', min: 0, max: 100 },
   {
@@ -317,182 +302,112 @@ export function RecordsBumpConfigModal(p: {
   link: GoogleSheetLink;
   onClose: () => void;
   onAutoSavePatch: (patch: PostRecordsSheetConfigPatch) => Promise<void>;
+  onOpenRiskLimits?: ((carrier: 'browser' | 'bluestacks') => void) | undefined;
 }) {
-  const [tab, setTab] = useState<'group' | 'page'>('group');
   const [draft, setDraft] = useState<BumpModalDraft>(() => buildBumpDraft(p.link.recordsConfig));
   const tracker = useAutoSaveTracker(p.onAutoSavePatch);
   const { saving, hasSaved, error, markDirty, isDirty, resetDirty, savePatch } = tracker;
 
   const prevLinkIdRef = useRef(p.link.id);
   const numRefs = useRef<Record<string, ControlledNumberInputHandle | null>>({});
-  const commentTimersRef = useRef<{
-    group: ReturnType<typeof setTimeout> | null;
-    page: ReturnType<typeof setTimeout> | null;
-  }>({ group: null, page: null });
-  const latestTextsRef = useRef({
-    group: draft.commentsText,
-    page: draft.pageCommentsText,
-  });
-  const savedTextsRef = useRef({
-    group: parseComments(draft.commentsText).join('\n'),
-    page: parseComments(draft.pageCommentsText).join('\n'),
-  });
+  const commentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestCommentTextRef = useRef(draft.commentsText);
+  const savedCommentTextRef = useRef(parseComments(draft.commentsText).join('\n'));
 
   useEffect(() => {
-    const rc = p.link.recordsConfig;
-    const incoming = buildBumpDraft(rc);
+    const incoming = buildBumpDraft(p.link.recordsConfig);
     if (prevLinkIdRef.current !== p.link.id) {
       prevLinkIdRef.current = p.link.id;
       resetDirty();
-      latestTextsRef.current = { group: incoming.commentsText, page: incoming.pageCommentsText };
-      savedTextsRef.current = {
-        group: parseComments(incoming.commentsText).join('\n'),
-        page: parseComments(incoming.pageCommentsText).join('\n'),
-      };
+      latestCommentTextRef.current = incoming.commentsText;
+      savedCommentTextRef.current = parseComments(incoming.commentsText).join('\n');
       setDraft(incoming);
       return;
     }
     setDraft((prev) => {
-      const nextGroupSettings = { ...prev.bumperSettings };
+      const nextSettings = { ...prev.bumperSettings };
       for (const k of Object.keys(incoming.bumperSettings) as Array<
         keyof Required<BumperSettings>
       >) {
-        if (!isDirty(`group:${String(k)}`)) {
-          Object.assign(nextGroupSettings, { [k]: incoming.bumperSettings[k] });
+        if (!isDirty(`num:${String(k)}`)) {
+          Object.assign(nextSettings, { [k]: incoming.bumperSettings[k] });
         }
       }
-      const nextPageSettings = { ...prev.pageBumperSettings };
-      for (const k of Object.keys(incoming.pageBumperSettings) as Array<
-        keyof Required<BumperSettings>
-      >) {
-        if (!isDirty(`page:${String(k)}`)) {
-          Object.assign(nextPageSettings, { [k]: incoming.pageBumperSettings[k] });
-        }
-      }
-      const nextGroupComments = isDirty('group:commentPool')
-        ? prev.commentsText
-        : incoming.commentsText;
-      const nextPageComments = isDirty('page:pageCommentPool')
-        ? prev.pageCommentsText
-        : incoming.pageCommentsText;
-      if (!isDirty('group:commentPool')) {
-        latestTextsRef.current.group = nextGroupComments;
-        savedTextsRef.current.group = parseComments(nextGroupComments).join('\n');
-      }
-      if (!isDirty('page:pageCommentPool')) {
-        latestTextsRef.current.page = nextPageComments;
-        savedTextsRef.current.page = parseComments(nextPageComments).join('\n');
+      const nextComments = isDirty('commentPool') ? prev.commentsText : incoming.commentsText;
+      if (!isDirty('commentPool')) {
+        latestCommentTextRef.current = nextComments;
+        savedCommentTextRef.current = parseComments(nextComments).join('\n');
       }
       return {
         enabled: isDirty('enabled') ? prev.enabled : incoming.enabled,
-        groupBumpMode: isDirty('group:mode') ? prev.groupBumpMode : incoming.groupBumpMode,
-        groupFallbackToDirect: isDirty('group:fallback')
+        groupBumpMode: isDirty('groupBumpMode') ? prev.groupBumpMode : incoming.groupBumpMode,
+        groupFallbackToDirect: isDirty('groupFallbackToDirect')
           ? prev.groupFallbackToDirect
           : incoming.groupFallbackToDirect,
-        bumperSettings: nextGroupSettings,
-        commentsText: nextGroupComments,
-        pageBumpMode: isDirty('page:mode') ? prev.pageBumpMode : incoming.pageBumpMode,
-        pageFallbackToDirect: isDirty('page:fallback')
+        pageBumpMode: isDirty('pageBumpMode') ? prev.pageBumpMode : incoming.pageBumpMode,
+        pageFallbackToDirect: isDirty('pageFallbackToDirect')
           ? prev.pageFallbackToDirect
           : incoming.pageFallbackToDirect,
-        pageBumperSettings: nextPageSettings,
-        useSeparatePageComments: isDirty('page:separateComments')
-          ? prev.useSeparatePageComments
-          : incoming.useSeparatePageComments,
-        pageCommentsText: nextPageComments,
+        bumperSettings: nextSettings,
+        commentsText: nextComments,
       };
     });
   }, [p.link, isDirty, resetDirty]);
 
-  const flushCommentScope = useCallback(
-    (scope: 'group' | 'page'): Promise<void> => {
-      const timer = commentTimersRef.current[scope];
-      if (timer) {
-        clearTimeout(timer);
-        commentTimersRef.current[scope] = null;
-      }
-      const rawText = latestTextsRef.current[scope];
-      const lines = parseComments(rawText);
-      const norm = lines.join('\n');
-      const dirtyKey = scope === 'group' ? 'group:commentPool' : 'page:pageCommentPool';
-      if (savedTextsRef.current[scope] === norm && !isDirty(dirtyKey)) return Promise.resolve();
-      savedTextsRef.current[scope] = norm;
-      const ver = markDirty(dirtyKey);
-      const patch: PostRecordsSheetConfigPatch =
-        scope === 'group' ? { commentPool: lines } : { pageCommentPool: lines };
-      return savePatch([dirtyKey], patch, new Map([[dirtyKey, ver]]));
-    },
-    [isDirty, markDirty, savePatch],
-  );
+  const flushComments = useCallback((): Promise<void> => {
+    if (commentTimerRef.current) {
+      clearTimeout(commentTimerRef.current);
+      commentTimerRef.current = null;
+    }
+    const lines = parseComments(latestCommentTextRef.current);
+    const norm = lines.join('\n');
+    if (savedCommentTextRef.current === norm && !isDirty('commentPool')) return Promise.resolve();
+    savedCommentTextRef.current = norm;
+    const ver = markDirty('commentPool');
+    return savePatch(['commentPool'], { commentPool: lines }, new Map([['commentPool', ver]]));
+  }, [isDirty, markDirty, savePatch]);
 
-  const flushScopeControls = useCallback(
-    (scope: 'group' | 'page' | 'both') => {
-      const scopes: Array<'group' | 'page'> = scope === 'both' ? ['group', 'page'] : [scope];
-      const promises: Array<Promise<unknown>> = [];
-      for (const sc of scopes) {
-        for (const f of BUMP_NUM_FIELDS) {
-          const handle = numRefs.current[`${sc}:${f.key}`];
-          if (handle) promises.push(handle.flush());
-        }
-        promises.push(flushCommentScope(sc));
-      }
-      return Promise.all(promises);
-    },
-    [flushCommentScope],
-  );
+  const flushAllControls = useCallback(() => {
+    const promises: Array<Promise<unknown>> = BUMP_NUM_FIELDS.map(
+      (f) => numRefs.current[f.key]?.flush() ?? Promise.resolve(),
+    );
+    promises.push(flushComments());
+    return Promise.all(promises);
+  }, [flushComments]);
 
   useEffect(
     () => () => {
-      if (commentTimersRef.current.group) clearTimeout(commentTimersRef.current.group);
-      if (commentTimersRef.current.page) clearTimeout(commentTimersRef.current.page);
+      if (commentTimerRef.current) clearTimeout(commentTimerRef.current);
     },
     [],
   );
 
   const handleClose = () => {
-    void flushScopeControls('both').catch(() => {});
+    void flushAllControls().catch(() => {});
     p.onClose();
   };
-
-  const handleTabChange = (nextTab: 'group' | 'page') => {
-    if (nextTab === tab) return;
-    void flushScopeControls(tab).catch(() => {});
-    setTab(nextTab);
-  };
-
-  const isPage = tab === 'page';
-  const settingsKey = isPage ? 'pageBumperSettings' : 'bumperSettings';
-  const activeSettings = isPage ? draft.pageBumperSettings : draft.bumperSettings;
-  const activeFallback = isPage ? draft.pageFallbackToDirect : draft.groupFallbackToDirect;
-  const activeDefaults = isPage ? DEFAULT_PAGE_SETTINGS : DEFAULT_GROUP_SETTINGS;
 
   const commitImmediateSetting = <K extends keyof Required<BumperSettings>>(
     key: K,
     val: Required<BumperSettings>[K],
   ) => {
-    const dirtyKey = `${tab}:${String(key)}`;
+    const dirtyKey = `num:${String(key)}`;
     const ver = markDirty(dirtyKey);
     setDraft((prev) => ({
       ...prev,
-      [settingsKey]: { ...prev[settingsKey], [key]: val },
+      bumperSettings: { ...prev.bumperSettings, [key]: val },
     }));
-    void savePatch([dirtyKey], { [settingsKey]: { [key]: val } }, new Map([[dirtyKey, ver]]));
+    void savePatch([dirtyKey], { bumperSettings: { [key]: val } }, new Map([[dirtyKey, ver]]));
   };
 
-  const handleCommentChange = (scope: 'group' | 'page', nextText: string) => {
-    latestTextsRef.current[scope] = nextText;
-    const dirtyKey = scope === 'group' ? 'group:commentPool' : 'page:pageCommentPool';
-    markDirty(dirtyKey);
-    setDraft((prev) =>
-      scope === 'group'
-        ? { ...prev, commentsText: nextText }
-        : { ...prev, pageCommentsText: nextText },
-    );
-    const prevTimer = commentTimersRef.current[scope];
-    if (prevTimer) clearTimeout(prevTimer);
-    commentTimersRef.current[scope] = setTimeout(() => {
-      commentTimersRef.current[scope] = null;
-      void flushCommentScope(scope);
+  const handleCommentChange = (nextText: string) => {
+    latestCommentTextRef.current = nextText;
+    markDirty('commentPool');
+    setDraft((prev) => ({ ...prev, commentsText: nextText }));
+    if (commentTimerRef.current) clearTimeout(commentTimerRef.current);
+    commentTimerRef.current = setTimeout(() => {
+      commentTimerRef.current = null;
+      void flushComments();
     }, 350);
   };
 
@@ -502,19 +417,16 @@ export function RecordsBumpConfigModal(p: {
       saving={saving}
       hasSaved={hasSaved}
       error={error}
-      widthClass="w-[min(560px,94vw)]"
+      widthClass="w-[min(580px,94vw)]"
       onClose={handleClose}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-slate-50 px-3 py-2">
-        <UiSegmented<'group' | 'page'>
-          ariaLabel="切换小组与专页顶贴参数"
-          value={tab}
-          options={[
-            { value: 'group', label: '小组贴参数' },
-            { value: 'page', label: '专页贴参数' },
-          ]}
-          onChange={handleTabChange}
-        />
+        <div className="flex flex-col">
+          <span className="text-xs font-semibold text-slate-900">通用顶贴参数</span>
+          <span className="text-[11px] text-[var(--text-3)]">
+            小组贴与专页贴共用同一套顶贴限制、互动概率与留言词库
+          </span>
+        </div>
         <UiSwitch
           checked={draft.enabled}
           label="启用自动顶贴"
@@ -527,36 +439,22 @@ export function RecordsBumpConfigModal(p: {
         />
       </div>
 
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        <Fld label="顶贴方式">
-          {isPage ? (
+      <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-[var(--line)] bg-slate-50/70 p-2.5 sm:grid-cols-2">
+        <div className="flex flex-col gap-1.5">
+          <Fld label="小组贴查找方式">
             <select
               className={`${UI_SELECT_SM} w-full`}
-              aria-label="顶贴方式"
-              value={draft.pageBumpMode}
-              onChange={(e) => {
-                const pageBumpMode = e.target.value as SheetPageBumpMode;
-                const ver = markDirty('page:mode');
-                setDraft((prev) => ({ ...prev, pageBumpMode }));
-                void savePatch(['page:mode'], { pageBumpMode }, new Map([['page:mode', ver]]));
-              }}
-            >
-              {PAGE_MODE_OPTIONS.map(([val, lbl]) => (
-                <option key={val} value={val}>
-                  {lbl}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <select
-              className={`${UI_SELECT_SM} w-full`}
-              aria-label="顶贴方式"
+              aria-label="小组贴查找方式"
               value={draft.groupBumpMode}
               onChange={(e) => {
                 const groupBumpMode = e.target.value as SheetGroupBumpMode;
-                const ver = markDirty('group:mode');
+                const ver = markDirty('groupBumpMode');
                 setDraft((prev) => ({ ...prev, groupBumpMode }));
-                void savePatch(['group:mode'], { groupBumpMode }, new Map([['group:mode', ver]]));
+                void savePatch(
+                  ['groupBumpMode'],
+                  { groupBumpMode },
+                  new Map([['groupBumpMode', ver]]),
+                );
               }}
             >
               {GROUP_MODE_OPTIONS.map(([val, lbl]) => (
@@ -565,25 +463,57 @@ export function RecordsBumpConfigModal(p: {
                 </option>
               ))}
             </select>
-          )}
-        </Fld>
-        <div className="flex items-end pb-1">
+          </Fld>
           <UiSwitch
-            checked={activeFallback}
-            label="流中未命中平滑兜底直达"
-            ariaLabel="流中未命中平滑兜底直达"
-            onCheckedChange={(next) => {
-              const dirtyKey = `${tab}:fallback`;
-              const ver = markDirty(dirtyKey);
-              setDraft((prev) =>
-                isPage
-                  ? { ...prev, pageFallbackToDirect: next }
-                  : { ...prev, groupFallbackToDirect: next },
-              );
+            checked={draft.groupFallbackToDirect}
+            label="小组流未命中兜底直达"
+            ariaLabel="小组流未命中兜底直达"
+            onCheckedChange={(groupFallbackToDirect) => {
+              const ver = markDirty('groupFallbackToDirect');
+              setDraft((prev) => ({ ...prev, groupFallbackToDirect }));
               void savePatch(
-                [dirtyKey],
-                isPage ? { pageFallbackToDirect: next } : { groupFallbackToDirect: next },
-                new Map([[dirtyKey, ver]]),
+                ['groupFallbackToDirect'],
+                { groupFallbackToDirect },
+                new Map([['groupFallbackToDirect', ver]]),
+              );
+            }}
+          />
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Fld label="专页贴查找方式">
+            <select
+              className={`${UI_SELECT_SM} w-full`}
+              aria-label="专页贴查找方式"
+              value={draft.pageBumpMode}
+              onChange={(e) => {
+                const pageBumpMode = e.target.value as SheetPageBumpMode;
+                const ver = markDirty('pageBumpMode');
+                setDraft((prev) => ({ ...prev, pageBumpMode }));
+                void savePatch(
+                  ['pageBumpMode'],
+                  { pageBumpMode },
+                  new Map([['pageBumpMode', ver]]),
+                );
+              }}
+            >
+              {PAGE_MODE_OPTIONS.map(([val, lbl]) => (
+                <option key={val} value={val}>
+                  {lbl}
+                </option>
+              ))}
+            </select>
+          </Fld>
+          <UiSwitch
+            checked={draft.pageFallbackToDirect}
+            label="专页流未命中兜底直达"
+            ariaLabel="专页流未命中兜底直达"
+            onCheckedChange={(pageFallbackToDirect) => {
+              const ver = markDirty('pageFallbackToDirect');
+              setDraft((prev) => ({ ...prev, pageFallbackToDirect }));
+              void savePatch(
+                ['pageFallbackToDirect'],
+                { pageFallbackToDirect },
+                new Map([['pageFallbackToDirect', ver]]),
               );
             }}
           />
@@ -592,20 +522,20 @@ export function RecordsBumpConfigModal(p: {
 
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         {BUMP_NUM_FIELDS.map((field) => {
-          const dirtyKey = `${tab}:${field.key}`;
-          const defVal = activeDefaults[field.key];
+          const dirtyKey = `num:${field.key}`;
+          const defVal = DEFAULT_BUMP_SETTINGS[field.key];
           return (
             <Fld
-              key={dirtyKey}
+              key={field.key}
               label={field.label}
               className={field.hint ? 'sm:col-span-2' : undefined}
             >
               <ControlledNumberInput
                 ref={(el) => {
-                  numRefs.current[dirtyKey] = el;
+                  numRefs.current[field.key] = el;
                 }}
                 ariaLabel={field.label}
-                value={activeSettings[field.key]}
+                value={draft.bumperSettings[field.key]}
                 min={field.min}
                 max={field.max}
                 defaultValue={defVal}
@@ -614,18 +544,18 @@ export function RecordsBumpConfigModal(p: {
                   markDirty(dirtyKey);
                   setDraft((prev) => ({
                     ...prev,
-                    [settingsKey]: { ...prev[settingsKey], [field.key]: v },
+                    bumperSettings: { ...prev.bumperSettings, [field.key]: v },
                   }));
                 }}
                 onCommit={(v) => {
                   const ver = markDirty(dirtyKey);
                   setDraft((prev) => ({
                     ...prev,
-                    [settingsKey]: { ...prev[settingsKey], [field.key]: v },
+                    bumperSettings: { ...prev.bumperSettings, [field.key]: v },
                   }));
                   return savePatch(
                     [dirtyKey],
-                    { [settingsKey]: { [field.key]: v } },
+                    { bumperSettings: { [field.key]: v } },
                     new Map([[dirtyKey, ver]]),
                   );
                 }}
@@ -640,29 +570,29 @@ export function RecordsBumpConfigModal(p: {
 
       <div className="flex flex-wrap items-center gap-3">
         <UiSwitch
-          checked={activeSettings.consumeCommentOnUse}
+          checked={draft.bumperSettings.consumeCommentOnUse}
           onCheckedChange={(v) => commitImmediateSetting('consumeCommentOnUse', v)}
           label="留言用完自动移除"
           ariaLabel="留言用完自动移除"
         />
         <UiSwitch
-          checked={activeSettings.enableSound}
+          checked={draft.bumperSettings.enableSound}
           onCheckedChange={(v) => commitImmediateSetting('enableSound', v)}
           label="开启声音"
           ariaLabel="开启声音"
         />
         <UiSwitch
-          checked={activeSettings.useLongPressReaction}
+          checked={draft.bumperSettings.useLongPressReaction}
           onCheckedChange={(v) => commitImmediateSetting('useLongPressReaction', v)}
           label="使用长按表情"
           ariaLabel="使用长按表情"
         />
       </div>
 
-      {activeSettings.useLongPressReaction && (
+      {draft.bumperSettings.useLongPressReaction && (
         <div className="flex flex-wrap items-center gap-1" role="group" aria-label="表情类型选择">
           {REACTION_OPTIONS.map((opt) => {
-            const checked = activeSettings.reactionTypes.includes(opt.id);
+            const checked = draft.bumperSettings.reactionTypes.includes(opt.id);
             return (
               <button
                 key={opt.id}
@@ -676,10 +606,10 @@ export function RecordsBumpConfigModal(p: {
                 }
                 onClick={() => {
                   const nextReactions = checked
-                    ? activeSettings.reactionTypes.length > 1
-                      ? activeSettings.reactionTypes.filter((t) => t !== opt.id)
-                      : activeSettings.reactionTypes
-                    : [...activeSettings.reactionTypes, opt.id];
+                    ? draft.bumperSettings.reactionTypes.length > 1
+                      ? draft.bumperSettings.reactionTypes.filter((t) => t !== opt.id)
+                      : draft.bumperSettings.reactionTypes
+                    : [...draft.bumperSettings.reactionTypes, opt.id];
                   commitImmediateSetting('reactionTypes', nextReactions);
                 }}
               >
@@ -690,53 +620,45 @@ export function RecordsBumpConfigModal(p: {
         </div>
       )}
 
-      {isPage ? (
-        <div className="flex flex-col gap-2">
-          <UiSwitch
-            checked={draft.useSeparatePageComments}
-            label="使用独立专页话术"
-            ariaLabel="使用独立专页话术"
-            onCheckedChange={(useSeparatePageComments) => {
-              const ver = markDirty('page:separateComments');
-              setDraft((prev) => ({ ...prev, useSeparatePageComments }));
-              void savePatch(
-                ['page:separateComments'],
-                { useSeparatePageComments },
-                new Map([['page:separateComments', ver]]),
-              );
-            }}
-          />
-          {!draft.useSeparatePageComments && (
-            <p className="m-0 text-[11px] text-[var(--text-3)]">
-              当前未开启独立专页话术，专页顶贴将复用「小组贴参数」中的评论词库。
-            </p>
-          )}
-          <Fld label="专页评论词库（每行一条，留空则只点赞不评论）">
-            <textarea
-              rows={4}
-              disabled={!draft.useSeparatePageComments}
-              aria-label="专页评论词库"
-              className={`${UI_TEXTAREA} min-h-[96px]`}
-              placeholder="Amen!&#10;God bless you!&#10;Thank you for sharing!"
-              value={draft.pageCommentsText}
-              onChange={(e) => handleCommentChange('page', e.target.value)}
-              onBlur={() => void flushCommentScope('page')}
-            />
-          </Fld>
-        </div>
-      ) : (
-        <Fld label="小组评论词库（每行一条，留空则只点赞不评论）">
-          <textarea
-            rows={4}
-            aria-label="小组评论词库"
-            className={`${UI_TEXTAREA} min-h-[96px]`}
-            placeholder="Amen!&#10;God bless you!&#10;Thank you for sharing!"
-            value={draft.commentsText}
-            onChange={(e) => handleCommentChange('group', e.target.value)}
-            onBlur={() => void flushCommentScope('group')}
-          />
-        </Fld>
-      )}
+      <Fld label="留言词库（每行一条，小组与专页共用，留空则只点赞不评论）">
+        <textarea
+          rows={4}
+          aria-label="留言词库"
+          className={`${UI_TEXTAREA} min-h-[96px]`}
+          placeholder="Amen!&#10;God bless you!&#10;Thank you for sharing!"
+          value={draft.commentsText}
+          onChange={(e) => handleCommentChange(e.target.value)}
+          onBlur={() => void flushComments()}
+        />
+      </Fld>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-slate-50 px-3 py-2 text-xs text-[var(--text-2)]">
+        <span>单号每日顶贴上限由全局「风控限额」统一限制（未开启全局限额时不限每日次数）</span>
+        {p.onOpenRiskLimits && (
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              className="font-semibold text-[var(--brand)] hover:underline"
+              onClick={() => {
+                handleClose();
+                p.onOpenRiskLimits?.('browser');
+              }}
+            >
+              浏览器风控 →
+            </button>
+            <button
+              type="button"
+              className="font-semibold text-[var(--brand)] hover:underline"
+              onClick={() => {
+                handleClose();
+                p.onOpenRiskLimits?.('bluestacks');
+              }}
+            >
+              蓝蝶风控 →
+            </button>
+          </div>
+        )}
+      </div>
     </GsAutoSaveModal>
   );
 }
@@ -745,9 +667,6 @@ interface FreqModalDraft {
   activePollMinutes: number;
   semiActiveAfterIdlePolls: number;
   semiActivePollMinutes: number;
-  maxLikesPerPost: number;
-  dailyMaxLikesPerAccount: number;
-  maxPostAgeHours: number;
 }
 
 function buildFreqDraft(cfg: PostRecordsSheetConfig | undefined): FreqModalDraft {
@@ -755,9 +674,6 @@ function buildFreqDraft(cfg: PostRecordsSheetConfig | undefined): FreqModalDraft
     activePollMinutes: cfg?.activePollMinutes ?? 2,
     semiActiveAfterIdlePolls: cfg?.semiActiveAfterIdlePolls ?? 5,
     semiActivePollMinutes: cfg?.semiActivePollMinutes ?? 10,
-    maxLikesPerPost: cfg?.bumperSettings.maxLikesPerPost ?? 50,
-    dailyMaxLikesPerAccount: cfg?.bumperSettings.dailyMaxLikesPerAccount ?? 20,
-    maxPostAgeHours: cfg?.bumperSettings.maxPostAgeHours ?? 24,
   };
 }
 
@@ -792,11 +708,6 @@ export function RecordsFrequencyModal(p: {
       semiActivePollMinutes: isDirty('semiActivePollMinutes')
         ? prev.semiActivePollMinutes
         : incoming.semiActivePollMinutes,
-      maxLikesPerPost: isDirty('maxLikesPerPost') ? prev.maxLikesPerPost : incoming.maxLikesPerPost,
-      dailyMaxLikesPerAccount: isDirty('dailyMaxLikesPerAccount')
-        ? prev.dailyMaxLikesPerAccount
-        : incoming.dailyMaxLikesPerAccount,
-      maxPostAgeHours: isDirty('maxPostAgeHours') ? prev.maxPostAgeHours : incoming.maxPostAgeHours,
     }));
   }, [p.link, isDirty, resetDirty]);
 
@@ -804,12 +715,9 @@ export function RecordsFrequencyModal(p: {
     p.globalMaxConcurrency ?? cfg?.bumperSettings.maxConcurrentProfiles ?? 8;
 
   const fields = [
-    ['activePollMinutes', '积极监听间隔（分钟）', '积极监听间隔', 1, 30, 2, false],
-    ['semiActiveAfterIdlePolls', '空闲几次后降频', '连续无更新次数后降频', 1, 30, 5, false],
-    ['semiActivePollMinutes', '半积极监听间隔（分钟）', '半积极监听间隔', 2, 120, 10, false],
-    ['maxPostAgeHours', '贴文顶贴时效（小时）', '贴文顶贴时效', 1, 720, 24, true],
-    ['maxLikesPerPost', '单帖本机上限', '单帖本机上限', 1, 500, 50, true],
-    ['dailyMaxLikesPerAccount', '每号每日上限', '每号每日上限', 1, 500, 20, true],
+    ['activePollMinutes', '积极监听间隔（分钟）', '积极监听间隔', 1, 30, 2],
+    ['semiActiveAfterIdlePolls', '空闲几次后降频', '连续无更新次数后降频', 1, 30, 5],
+    ['semiActivePollMinutes', '半积极监听间隔（分钟）', '半积极监听间隔', 2, 120, 10],
   ] as const;
 
   const handleClose = () => {
@@ -821,14 +729,14 @@ export function RecordsFrequencyModal(p: {
 
   return (
     <GsAutoSaveModal
-      label="频率限制"
+      label="监听频率"
       saving={saving}
       hasSaved={hasSaved}
       error={error}
       onClose={handleClose}
     >
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-        {fields.map(([k, label, aria, min, max, def, isBumperField]) => (
+        {fields.map(([k, label, aria, min, max, def]) => (
           <Fld key={k} label={label}>
             <ControlledNumberInput
               ref={(el) => {
@@ -847,10 +755,7 @@ export function RecordsFrequencyModal(p: {
               onCommit={(v) => {
                 const ver = markDirty(k);
                 setS((prev) => ({ ...prev, [k]: v }));
-                const patch: PostRecordsSheetConfigPatch = isBumperField
-                  ? { bumperSettings: { [k]: v } }
-                  : { [k]: v };
-                return savePatch([k], patch, new Map([[k, ver]]));
+                return savePatch([k], { [k]: v }, new Map([[k, ver]]));
               }}
             />
           </Fld>
@@ -951,7 +856,13 @@ function BsScopePicker(p: {
                     ? '[个人]'
                     : ''
                 : '';
-            const label = `${bluestacksDisplayTitle(inst)}${role || inst.accountName ? ` · ${[role, inst.accountName].filter(Boolean).join(' ')}` : ''}${numId ? ` · ${numId}` : ''}`;
+            const devTitle = bluestacksDisplayTitle(inst);
+            const cleanAccountName = inst.accountName?.trim() ?? '';
+            const sameName = Boolean(
+              cleanAccountName && devTitle.trim().toLowerCase() === cleanAccountName.toLowerCase(),
+            );
+            const acctDetail = [role, sameName ? '' : cleanAccountName].filter(Boolean).join(' ');
+            const label = `${formatDeviceAccountLabel(devTitle, acctDetail)}${numId ? ` · ${numId}` : ''}`;
             return (
               <Chk
                 key={inst.id}
@@ -974,6 +885,7 @@ export function RecordsAccountGroupDropdown(p: {
   profiles: readonly Profile[];
   bluestacksState?: BluestacksState | null;
   disabled?: boolean;
+  buttonClassName?: string;
   onChange: (patch: {
     bumperProfileGroupIds: string[];
     bumperProfileIds?: string[];
@@ -1040,6 +952,7 @@ export function RecordsAccountGroupDropdown(p: {
       ariaLabel="下拉选择顶贴账号组"
       warn={!totalSelected}
       disabled={p.disabled}
+      buttonClassName={p.buttonClassName}
     >
       <div className="flex flex-col gap-1">
         <ScopeHeader
@@ -1092,7 +1005,7 @@ export function RecordsAccountGroupDropdown(p: {
                     { profileIds: true },
                   )
                 }
-                label={`${profileDisplayName(pr)}${pr.account.name ? ` · ${pr.account.name}` : ''}`}
+                label={formatDeviceAccountLabel(profileDisplayName(pr), pr.account.name)}
               />
             ))}
           </div>
@@ -1121,6 +1034,7 @@ export function ScheduleBluestacksDropdown(p: {
   link: GoogleSheetLink;
   bluestacksState?: BluestacksState | null;
   disabled?: boolean;
+  buttonClassName?: string;
   onChange: (patch: {
     bluestacksFolderIds: string[];
     bluestacksInstanceIds: string[];
@@ -1155,6 +1069,7 @@ export function ScheduleBluestacksDropdown(p: {
       label={matched > 0 ? `蓝蝶范围 (${matched})` : '蓝蝶范围：全部'}
       ariaLabel="蓝蝶执行范围"
       disabled={p.disabled}
+      buttonClassName={p.buttonClassName}
     >
       <Chk
         className={optCls}
@@ -1190,6 +1105,7 @@ export function ScheduleBluestacksDropdown(p: {
 export function SchedulePolicyDropdown(p: {
   link: GoogleSheetLink;
   disabled?: boolean;
+  buttonClassName?: string;
   onChange: (patch: { pollIntervalMinutes?: number; autoWakeBumper?: boolean }) => void;
 }) {
   const sc = p.link.scheduleConfig,
@@ -1200,6 +1116,7 @@ export function SchedulePolicyDropdown(p: {
       label={`每${pollMin}分${autoWake ? ' · 自动唤醒' : ''}`}
       ariaLabel="排贴轮询与唤醒设置"
       disabled={p.disabled}
+      buttonClassName={p.buttonClassName}
     >
       <div className="flex flex-col gap-2.5 p-1">
         <Fld label="轮询间隔（分钟）">

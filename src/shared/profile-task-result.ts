@@ -1,5 +1,7 @@
 import type { ProfileTaskResultValue } from './task-contracts.js';
-export function profileTaskResultLabel(result: ProfileTaskResultValue): {
+export function profileTaskResultLabel(
+  result: ProfileTaskResultValue & { completedSteps?: number },
+): {
   tone: 'warn' | 'err' | 'pause' | 'ok';
   text: string;
 } {
@@ -36,6 +38,13 @@ export function profileTaskResultLabel(result: ProfileTaskResultValue): {
     result.reason.includes('待核对')
   )
     return { tone: 'warn', text: result.reason + ' · ' + name };
+  const completedSteps = result.completedSteps ?? 0;
+  if (result.reason === 'PARTIAL_STEP_FAILURE' || (result.failedSteps > 0 && completedSteps > 0)) {
+    const totalSteps = completedSteps + result.failedSteps + result.skippedSteps;
+    const progress =
+      completedSteps > 0 && totalSteps > 0 ? ` (${completedSteps}/${totalSteps})` : '';
+    return { tone: 'warn', text: `部分完成${progress} · ${name}` };
+  }
   if (result.state === 'FAILED') return { tone: 'err', text: '上次失败 · ' + name };
   if (result.state === 'STOPPED') return { tone: 'pause', text: '上次已停止 · ' + name };
   if (result.failedSteps > 0) return { tone: 'warn', text: '上次部分失败 · ' + name };

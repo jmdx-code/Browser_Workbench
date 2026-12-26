@@ -134,21 +134,40 @@ export interface GoogleOAuthPort {
   invalidateAccessToken?(expectedToken?: string): Promise<void>;
   shutdown(): Promise<void>;
 }
+export type SheetValueInputOption = 'USER_ENTERED' | 'RAW';
 export type SheetValuesDualRead = { formulaRows: string[][]; formattedRows: string[][] };
 export interface GoogleSheetsApiPort {
   getSpreadsheetMeta(spreadsheetId: string): Promise<SpreadsheetMeta>;
   readSheetValues(spreadsheetId: string, sheetName: string): Promise<SheetValuesDualRead>;
   readHeaderRow?(spreadsheetId: string, sheetName: string): Promise<string[]>;
   readColumnValues?(spreadsheetId: string, sheetName: string, colIndex: number): Promise<string[]>;
+  readRanges?(
+    spreadsheetId: string,
+    ranges: readonly string[],
+    options?: {
+      readonly renderOption?: 'FORMATTED_VALUE' | 'FORMULA' | 'UNFORMATTED_VALUE';
+      readonly majorDimension?: 'ROWS' | 'COLUMNS';
+    },
+  ): Promise<string[][][]>;
+  addSheetTab?(spreadsheetId: string, title: string): Promise<{ sheetId: number }>;
   batchUpdateCells(
     spreadsheetId: string,
     sheetName: string,
     updates: ReadonlyArray<{ rowNumber: number; colIndex: number; value: string }>,
+    options?: {
+      readonly valueInputOption?: SheetValueInputOption;
+      readonly singleAttempt?: boolean;
+    },
   ): Promise<void>;
   appendRows(
     spreadsheetId: string,
     sheetName: string,
     rows: readonly (readonly (string | null)[])[],
+    options?: {
+      readonly startRow?: number;
+      readonly valueInputOption?: SheetValueInputOption;
+      readonly singleAttempt?: boolean;
+    },
   ): Promise<void>;
   deleteRowsDescending(
     spreadsheetId: string,
@@ -161,6 +180,20 @@ export interface GoogleSheetsApiPort {
     headers: readonly string[],
     columnTitle: string,
   ): Promise<number>;
+  createSpreadsheet?(input: {
+    title: string;
+    templateSpreadsheetId?: string | null;
+    folderId?: string | null;
+    firstSheetName?: string | null;
+    headers?: readonly string[];
+  }): Promise<{
+    spreadsheetId: string;
+    spreadsheetUrl: string;
+    title: string;
+    firstSheetId: number;
+    firstSheetName: string;
+    copiedFromTemplate: boolean;
+  }>;
 }
 export interface SheetImageHostTestResult {
   remoteUrl: string;
@@ -173,7 +206,13 @@ export interface SheetImageHostPort {
   uploadDataUrlOrUrl(input: {
     source: string;
     filenameHint: string;
+    requiredHost?: 'gyazo' | 'drive';
   }): Promise<{ remoteUrl: string; host: 'gyazo' | 'drive'; cached: boolean } | null>;
+  getStatus?(): Promise<{
+    preferredHost: 'auto' | 'gyazo' | 'drive';
+    hasGyazoToken: boolean;
+    gyazoTokenCount: number;
+  }>;
   testUpload(): Promise<SheetImageHostTestResult>;
 }
 export interface DirectPostBumpItem {
@@ -203,17 +242,27 @@ export interface ScrapedPostMetrics {
   unavailable?: boolean;
   error?: string;
 }
+export interface ScheduleReconcileTargetInput {
+  isTimeline: boolean;
+  groupId: string;
+  groupName: string;
+}
+export interface ScheduleReconcileTargetResult {
+  isTimeline: boolean;
+  groupId: string;
+  verdict: 'published' | 'pending_approval' | 'missing' | 'unconfirmed';
+  postId?: string;
+  postUrl?: string;
+  reason?: string;
+}
 export interface LiveDirectBumpConfig {
   enabled: boolean;
   settings: BumperSettings;
-  pageSettings: BumperSettings;
   groupBumpMode: SheetGroupBumpMode;
   groupFallbackToDirect: boolean;
   pageBumpMode: SheetPageBumpMode;
   pageFallbackToDirect: boolean;
   commentPool: string[];
-  pageCommentPool: string[];
-  useSeparatePageComments: boolean;
   isPostStillNeeded?: (postCode: string, postKind: 'group' | 'page') => Promise<boolean> | boolean;
 }
 export interface SheetAutomationBridgePort {
@@ -224,6 +273,16 @@ export interface SheetAutomationBridgePort {
     targetPageId?: string;
     targetPageName?: string;
     onPosted: (log: PosterLog, isTimeline: boolean) => Promise<void>;
+    onStatus: (text: string) => void;
+    cancelled: () => boolean;
+  }): Promise<{ postedCount: number; timelinePosted: boolean; error?: string }>;
+  publishManualWorkPool?(input: {
+    profileId: string;
+    files: string[];
+    claimNextTask: () => Promise<{ group: BumperTarget; material: PosterMaterial } | null>;
+    requeueTask: (group: BumperTarget, material: PosterMaterial) => void;
+    onPosted: (log: PosterLog, material: PosterMaterial, isTimeline: boolean) => Promise<void>;
+    onTargetError?: (groupId: string, material: PosterMaterial, reason: string) => void;
     onStatus: (text: string) => void;
     cancelled: () => boolean;
   }): Promise<{ postedCount: number; timelinePosted: boolean; error?: string }>;
@@ -243,18 +302,23 @@ export interface SheetAutomationBridgePort {
     profileId: string;
     posts: DirectPostBumpItem[];
     settings: BumperSettings;
-    pageSettings?: BumperSettings;
     groupBumpMode?: SheetGroupBumpMode;
     groupFallbackToDirect?: boolean;
     pageBumpMode?: SheetPageBumpMode;
     pageFallbackToDirect?: boolean;
     commentPool: string[];
-    pageCommentPool?: string[];
-    useSeparatePageComments?: boolean;
     resolveLiveConfig?: () => Promise<LiveDirectBumpConfig | null>;
     onPostBumped: (result: DirectPostBumpResult) => Promise<void>;
+    onPostSkipped?: (info: {
+      postCode: string;
+      postId?: string;
+      reason: string;
+    }) => Promise<void> | void;
+    onAccountAbnormal?: (
+      state: 'logged-out' | 'verification' | 'restricted',
+      reason: string,
+    ) => Promise<void> | void;
     onCommentConsumed?: (comment: string) => Promise<void>;
-    onPageCommentConsumed?: (comment: string) => Promise<void>;
     onStatus: (text: string) => void;
     cancelled: () => boolean;
   }): Promise<DirectPostBumpResult[]>;
@@ -267,4 +331,13 @@ export interface SheetAutomationBridgePort {
     posts: Array<{ postCode: string; postUrl: string }>;
     signal?: AbortSignal;
   }): Promise<ScrapedPostMetrics[]>;
+  reconcileUncertainSchedule?(input: {
+    carrier: 'browser' | 'bluestacks';
+    executorId: string;
+    pageId: string;
+    pageName: string;
+    caption: string;
+    targets: ScheduleReconcileTargetInput[];
+    signal?: AbortSignal;
+  }): Promise<ScheduleReconcileTargetResult[]>;
 }

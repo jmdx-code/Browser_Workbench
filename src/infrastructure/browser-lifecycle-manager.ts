@@ -5,6 +5,7 @@ import type { Core, Peer } from '../bridge/core.js';
 import type { BridgeStorePort } from './persistence-port.js';
 import { inferBrowserBrandFromRoot, type LocalBrowserLabels } from './local-browser-labels.js';
 import { devDiag } from '../shared/dev-diagnostics.js';
+import { isSyntheticProfileAlias, profileDisplayName } from '../shared/contracts.js';
 import {
   cleanupProfileSavedTabGroups,
   defaultLocalBrowserUserDataRoots,
@@ -571,8 +572,9 @@ export class BrowserLifecycleManager implements ProfileLifecyclePort {
         const row = rowById.get(id);
         const alias = typeof row?.alias === 'string' ? row.alias.trim() : '';
         const bName = this.opts.browserLabels.name(id)?.trim() ?? '';
-        if (alias && bName && alias !== bName) return `${alias}（${bName}）`;
-        return alias || bName || id.slice(0, 8);
+        if (alias && !isSyntheticProfileAlias(alias) && bName && alias !== bName)
+          return `${alias}（${bName}）`;
+        return profileDisplayName({ id, alias, browserName: bName });
       };
       const allIds = rows.map((r) => String(r.profileId));
       const selfNeedle = Buffer.from(profileId);

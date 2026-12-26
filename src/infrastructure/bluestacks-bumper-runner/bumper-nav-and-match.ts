@@ -44,24 +44,48 @@ export function buildGroupUrl(groupId: string, searchMode: BumperSettings['searc
   return searchMode === 'time_sort' ? `${base}?sorting_setting=CHRONOLOGICAL` : base;
 }
 
-async function assertBumperScreenHealthy(
+export async function assertBumperScreenHealthy(
   ctx: BluestacksBumperContext,
   ops: ScreenOps,
   inst: BluestacksInstance,
   xml: LiteXmlNode | null,
   png: Buffer,
 ): Promise<void> {
-  const abnormal = await ops.abnormal(xml, png);
-  if (abnormal) {
-    await ctx.repo.saveInspectionResult({
-      id: inst.id,
-      fbLiteInstalled: true,
-      accountState: abnormal,
-      fbWidth: inst.fbWidth,
-      fbHeight: inst.fbHeight,
-    });
-    throw new AccountCircuitBreakError('FB Lite 账号已退出、需验证或受限');
+  const detail =
+    typeof ops.abnormalDetail === 'function'
+      ? await ops.abnormalDetail(xml, png)
+      : await ops
+          .abnormal(xml, png)
+          .then((state) => (state ? { state, reason: '', ocrText: '', png } : null));
+  if (!detail) return;
+  const reason =
+    detail.reason ||
+    (detail.state === 'logged-out'
+      ? 'FB Lite 未登录账号'
+      : detail.state === 'verification'
+        ? '账号需安全验证 (Checkpoint)'
+        : '账号已受限或被停用');
+  if (typeof ctx.devices.reportAbnormalAccountState === 'function') {
+    await ctx.devices
+      .reportAbnormalAccountState(inst.id, detail.state, reason, {
+        xml,
+        png: detail.png ?? png,
+        ocrText: detail.ocrText,
+        stage: 'bumper-abnormal',
+      })
+      .catch(() => null);
+  } else {
+    await Promise.resolve(
+      ctx.repo.saveInspectionResult({
+        id: inst.id,
+        fbLiteInstalled: true,
+        accountState: detail.state,
+        fbWidth: inst.fbWidth,
+        fbHeight: inst.fbHeight,
+      }),
+    ).catch(() => null);
   }
+  throw new AccountCircuitBreakError(reason);
 }
 
 export const runInstByCtx = new WeakMap<BluestacksBumperContext, BluestacksInstance>();
@@ -200,7 +224,8 @@ export async function enterAndVerifyGroup(
   return currentGroup;
 }
 
-const NEW_POSTS_SORT_RE = /新帖子|最新帖子|新貼文|最新貼文|newposts|mostrecent|recentposts/i;
+const NEW_POSTS_SORT_RE =
+  /新帖[子芊]|最新帖[子芊]|新貼文|最新貼文|newposts|mostrecent|recentposts/i;
 const MOST_RELEVANT_SORT_RE = /最相关|最相關|mostrelevant/i;
 
 export function extractGroupSortSheetRows(sheetXml: LiteXmlNode | null): LiteXmlNode[] {

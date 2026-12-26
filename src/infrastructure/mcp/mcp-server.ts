@@ -10,6 +10,7 @@ import {
 import { createActiveAccountsTools } from './tools-active-accounts.js';
 import { createAgentBrowserTools } from './tools-browser.js';
 import { createMonitorAndDiagnosticTools } from './tools-monitor-diagnostics.js';
+import { createPluginTools } from './tools-plugins.js';
 import { createPosterAndModuleTools } from './tools-poster-modules.js';
 import { createWorkspaceAndTargetTools } from './tools-workspace-targets.js';
 const PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
@@ -61,6 +62,7 @@ export function buildWorkbenchMcpTools(deps: WorkbenchMcpDependencies): McpToolD
     ...createPosterAndModuleTools(deps),
     ...createMonitorAndDiagnosticTools(deps),
     ...createAgentBrowserTools(deps),
+    ...createPluginTools(deps),
   ];
 }
 export function isLocalMcpRequestAllowed(

@@ -17,7 +17,7 @@ import type { BluestacksState } from '../src/shared/bluestacks.js';
 import type { Group, Profile, Workspace } from '../src/shared/contracts.js';
 import { BumperSettings } from '../src/shared/group-bumper.js';
 import type { GroupInviterState } from '../src/shared/group-inviter.js';
-import type { UpdateStatus } from '../src/shared/software-update.js';
+import { EXTENSION_VERSION, type UpdateStatus } from '../src/shared/software-update.js';
 import { defaultWindowLayout } from '../src/shared/window-layout.js';
 
 vi.mock('../src/renderer/api.js', () => ({
@@ -115,7 +115,7 @@ function makeProfile(overrides: Partial<Profile> = {}): Profile {
     phase: 'PAUSED',
     synced: true,
     unresolved: 0,
-    extensionVersion: '0.3.92',
+    extensionVersion: EXTENSION_VERSION,
     capabilities: [],
     presentation: null,
     account: { state: 'logged-in', id: '10001', name: 'Alice', avatar: 'https://img/a.jpg' },

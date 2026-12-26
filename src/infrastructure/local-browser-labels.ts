@@ -20,6 +20,7 @@ type ScanState = {
   matchedByFolder: Map<string, FolderEntry>;
   remainingFolders: Set<string>;
   candidateFolders: Set<string>;
+  hadReadFailure: boolean;
 };
 export function inferBrowserBrandFromRoot(root: string): BrowserBrand {
   if (/brave/i.test(root)) return 'brave';
@@ -82,6 +83,21 @@ async function scanExtensionLdbFiles(
   }
   return { stopped: false, readFailed };
 }
+const defaultReadFileSlice = async (location: string, size: number): Promise<Buffer> => {
+  const handle = await open(location, 'r');
+  try {
+    const buffer = Buffer.alloc(size);
+    let count = 0;
+    while (count < size) {
+      const result = await handle.read(buffer, count, size - count, count);
+      if (!result.bytesRead) break;
+      count += result.bytesRead;
+    }
+    return buffer.subarray(0, count);
+  } finally {
+    await handle.close();
+  }
+};
 export class LocalBrowserLabels {
   private readonly labels = new Map<string, string>();
   private readonly bindings = new Map<string, ProfileLaunchBinding>();
@@ -92,7 +108,14 @@ export class LocalBrowserLabels {
   private readonly inProgress = new Map<string, ScanState>();
   // Retain file-level progress too: a single profile may itself exceed the pass budget.
   private partial:
-    { key: string; files: Set<string>; found: Set<string>; ids: Set<string> } | undefined;
+    | {
+        key: string;
+        files: Set<string>;
+        found: Set<string>;
+        ids: Set<string>;
+        readFailed: boolean;
+      }
+    | undefined;
   constructor(
     private readonly extensionIds: readonly string[],
     private readonly roots = process.env.LOCALAPPDATA
@@ -104,6 +127,10 @@ export class LocalBrowserLabels {
       : [],
     private readonly now = Date.now,
     private readonly executableCandidates?: Partial<Record<BrowserBrand, readonly string[]>>,
+    private readonly readFileSlice: (
+      location: string,
+      size: number,
+    ) => Promise<Buffer> = defaultReadFileSlice,
   ) {}
   name(id: string): string | undefined {
     return this.labels.get(id);
@@ -129,7 +156,8 @@ export class LocalBrowserLabels {
     for (const item of valid) {
       const folderKey = `${item.userDataDir}::${item.profileDirectory}`;
       if ((folderCount.get(folderKey) ?? 0) !== 1) continue;
-      if (!this.labels.has(item.profileId)) this.labels.set(item.profileId, item.browserName);
+      if (item.browserName.trim() && !this.labels.has(item.profileId))
+        this.labels.set(item.profileId, item.browserName.trim());
       this.bindings.set(item.profileId, item);
       let owners = this.folderOwners.get(folderKey);
       if (!owners) {
@@ -298,6 +326,7 @@ export class LocalBrowserLabels {
             matchedByFolder: new Map(),
             remainingFolders: new Set(keys),
             candidateFolders: new Set(keys),
+            hadReadFailure: false,
           };
           this.inProgress.set(id, state);
         } else {
@@ -330,6 +359,7 @@ export class LocalBrowserLabels {
                 files: new Set<string>(),
                 found: new Set<string>(),
                 ids: new Set(activeIds),
+                readFailed: false,
               };
         let complete = true;
         const scanRes = await scanExtensionLdbFiles(
@@ -342,26 +372,14 @@ export class LocalBrowserLabels {
               complete = false;
               return 'stop';
             }
-            const handle = await open(location, 'r');
-            let bytes: Buffer;
-            try {
-              const buffer = Buffer.alloc(size);
-              let count = 0;
-              while (count < size) {
-                const result = await handle.read(buffer, count, size - count, count);
-                if (!result.bytesRead) break;
-                count += result.bytesRead;
-              }
-              bytes = buffer.subarray(0, count);
-            } finally {
-              await handle.close();
-            }
+            const bytes = await this.readFileSlice(location, size);
             bytesRead += bytes.length;
             for (const id of activeIds) if (bytes.includes(Buffer.from(id))) progress.found.add(id);
             progress.files.add(location);
             return 'continue';
           },
         );
+        if (scanRes.readFailed) progress.readFailed = true;
         if (exhausted || !complete) {
           this.partial = progress;
           this.nextCursor = index;
@@ -373,11 +391,11 @@ export class LocalBrowserLabels {
           const state = this.inProgress.get(id);
           if (!state || !state.remainingFolders.has(entry.key)) continue;
           if (progress.found.has(id)) state.matchedByFolder.set(entry.key, entry);
+          if (progress.readFailed) state.hadReadFailure = true;
           state.remainingFolders.delete(entry.key);
         }
         this.partial = undefined;
         this.nextCursor = (index + 1) % entries.length;
-        void scanRes.readFailed;
       }
       for (const id of activeIds) {
         const state = this.inProgress.get(id);
@@ -389,8 +407,8 @@ export class LocalBrowserLabels {
           this.removeFolderOwnership(id);
         }
         if (state.remainingFolders.size === 0) {
-          this.removeFolderOwnership(id);
           if (matches.length === 1 && matches[0]) {
+            this.removeFolderOwnership(id);
             const match = matches[0];
             this.labels.set(id, match.name);
             let owners = this.folderOwners.get(match.key);
@@ -415,7 +433,10 @@ export class LocalBrowserLabels {
               this.bindings.set(id, binding);
               newlyBound.push(binding);
             }
+          } else if (matches.length === 0 && state.hadReadFailure) {
+            // Preserve existing labels & bindings when transient EBUSY/lock read errors prevented full scanning.
           } else {
+            this.removeFolderOwnership(id);
             this.labels.delete(id);
             this.bindings.delete(id);
           }

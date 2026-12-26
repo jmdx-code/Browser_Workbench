@@ -9,6 +9,7 @@ import {
 import { sleepAbortable, throwIfAborted, type Workboard } from '../application/workboard.js';
 import type { Awaitable } from '../domain/persistence.js';
 import { classifyFacebookAbnormalUrl } from '../shared/facebook-browse-route.js';
+import { devDiag } from '../shared/dev-diagnostics.js';
 import type { TabProof } from '../shared/kernel-state.js';
 import type { ProfileLifecyclePort } from '../shared/profile-lifecycle.js';
 import type { Binding } from '../shared/task-execution.js';
@@ -483,11 +484,33 @@ export async function withBrowserSession<T>(
         if (!currentConnection) throw Error('FACEBOOK_EXECUTION_CONTEXT_LOST');
         return currentConnection;
       };
+      const tryReconnect = async (phase: string) => {
+        try {
+          await reconnectWithFiles(activeFiles);
+        } catch (reconnectErr) {
+          const reason =
+            reconnectErr instanceof Error
+              ? reconnectErr.message
+              : String(reconnectErr ?? 'RECONNECT_FAILED');
+          devDiag.emit('WARN', 'TASK_RUNNER', 'SESSION_RECONNECT_FAILED', {
+            profileId,
+            planId: options.jobId,
+            stepId: activeStepId,
+            reason: `${phase}:${reason}`.slice(0, 200),
+          });
+          if (
+            reason.includes('KERNEL_DEBUGGER_CANCELED_BY_USER') ||
+            currentConnection?.failureReason === 'KERNEL_DEBUGGER_CANCELED_BY_USER'
+          ) {
+            throw Error('KERNEL_DEBUGGER_CANCELED_BY_USER');
+          }
+        }
+      };
       let ctx = await conn().context(accountId);
       if (!ctx && !signal.aborted && conn().failureReason !== 'KERNEL_DEBUGGER_CANCELED_BY_USER') {
         const livePeer = core.peers.get(profileId);
         if (isPeerWindowOnline(livePeer) && livePeer.synced) {
-          await reconnectWithFiles(activeFiles).catch(() => {});
+          await tryReconnect('pre_context');
           ctx = currentConnection
             ? await currentConnection.context(accountId).catch(() => null)
             : null;
@@ -519,8 +542,12 @@ export async function withBrowserSession<T>(
           },
         );
       } catch (execError) {
-        if (currentConnection?.failureReason && !signal.aborted) {
-          await reconnectWithFiles(activeFiles).catch(() => {});
+        if (
+          currentConnection?.failureReason &&
+          currentConnection.failureReason !== 'KERNEL_DEBUGGER_CANCELED_BY_USER' &&
+          !signal.aborted
+        ) {
+          await tryReconnect('exec_error');
         }
         throw execError;
       }
@@ -559,8 +586,12 @@ export async function withBrowserSession<T>(
           accountId,
         }).catch(() => {});
       }
-      if ((!reconciled || currentConnection?.failureReason) && !signal.aborted) {
-        await reconnectWithFiles(activeFiles).catch(() => {});
+      if (
+        (!reconciled || currentConnection?.failureReason) &&
+        currentConnection?.failureReason !== 'KERNEL_DEBUGGER_CANCELED_BY_USER' &&
+        !signal.aborted
+      ) {
+        await tryReconnect('reconcile_failed');
       }
       throw err instanceof Error ? err : Error(String(err ?? 'OP_FAILED'));
     };

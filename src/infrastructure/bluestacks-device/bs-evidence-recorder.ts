@@ -10,8 +10,12 @@ import {
 import { flattenLiteNodes, type LiteXmlNode } from '../bluestacks-vision.js';
 
 export const BS_EVIDENCE_IMAGE_RE = /^[a-zA-Z0-9._-]{4,120}\.jpg$/;
-export const MAX_BS_EVIDENCE_ENTRIES = 20;
+export const MAX_BS_EVIDENCE_ENTRIES = 48;
+const BS_EVIDENCE_COOLDOWN_WINDOW_MS = 600_000;
+const BS_EVIDENCE_COOLDOWN_MAX_PER_KEY = 2;
+const BS_EVIDENCE_PRUNE_INSTANCE_SOFT_CAP = 8;
 const SENSITIVE_STAGE_RE = /login|password|2fa|totp/i;
+const EVIDENCE_STAMP_PREFIX_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-/;
 
 export function sanitizeEvidenceText(raw: string): string {
   if (!raw) return '';
@@ -66,9 +70,11 @@ export interface CaptureBluestacksEvidenceInput {
 
 export class BluestacksEvidenceRecorder {
   readonly dir: string;
+  private readonly recentCapturesByKey = new Map<string, number[]>();
   constructor(
     dataDir: string,
     private readonly maxEntries = MAX_BS_EVIDENCE_ENTRIES,
+    private readonly nowFn: () => number = () => Date.now(),
   ) {
     this.dir = path.join(dataDir, 'logs', 'bs-evidence');
   }
@@ -83,14 +89,44 @@ export class BluestacksEvidenceRecorder {
     return resolved;
   }
 
+  private checkAndRecordCooldown(instanceId: string, stageSlug: string, now: number): boolean {
+    const key = `${instanceId}::${stageSlug}`;
+    const cutoff = now - BS_EVIDENCE_COOLDOWN_WINDOW_MS;
+    const prev = this.recentCapturesByKey.get(key) ?? [];
+    const active = prev.filter((ts) => ts > cutoff);
+    if (active.length >= BS_EVIDENCE_COOLDOWN_MAX_PER_KEY) {
+      this.recentCapturesByKey.set(key, active);
+      return false;
+    }
+    active.push(now);
+    this.recentCapturesByKey.set(key, active);
+    return true;
+  }
+
+  private async resolveEvidenceInstanceKey(jsonFileName: string): Promise<string> {
+    try {
+      const raw = JSON.parse(await readFile(path.join(this.dir, jsonFileName), 'utf8')) as {
+        instanceId?: unknown;
+      };
+      if (typeof raw.instanceId === 'string' && raw.instanceId.trim()) {
+        return raw.instanceId.trim();
+      }
+    } catch {}
+    const base = jsonFileName.slice(0, -'.json'.length);
+    const rest = base.replace(EVIDENCE_STAMP_PREFIX_RE, '');
+    const firstPart = rest.split('-')[0];
+    return firstPart || rest || base;
+  }
+
   async capture(input: CaptureBluestacksEvidenceInput): Promise<BluestacksEvidenceItemType | null> {
     if (input.sensitive || SENSITIVE_STAGE_RE.test(input.stage)) return null;
     try {
-      await mkdir(this.dir, { recursive: true });
-      const now = Date.now();
-      const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+      const now = this.nowFn();
       const instSlug = sanitizePathSegment(input.instanceId, 'inst', 24);
       const stageSlug = sanitizePathSegment(input.stage, 'stage', 32);
+      if (!this.checkAndRecordCooldown(input.instanceId, stageSlug, now)) return null;
+      await mkdir(this.dir, { recursive: true });
+      const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
       const id = `${stamp}-${instSlug}-${stageSlug}`;
       const fileName = `${id}.jpg`;
       const jsonFileName = `${id}.json`;
@@ -133,11 +169,52 @@ export class BluestacksEvidenceRecorder {
 
   private async prune(): Promise<void> {
     const files = await readdir(this.dir).catch(() => []);
-    const jsons = files
-      .filter((f) => f.endsWith('.json'))
-      .sort()
-      .reverse();
-    for (const staleJson of jsons.slice(this.maxEntries)) {
+    const jsons = files.filter((f) => f.endsWith('.json')).sort();
+    let totalCount = jsons.length;
+    if (totalCount <= this.maxEntries) return;
+    const byInstance = new Map<string, string[]>();
+    for (const jf of jsons) {
+      const key = await this.resolveEvidenceInstanceKey(jf);
+      const bucket = byInstance.get(key);
+      if (bucket) bucket.push(jf);
+      else byInstance.set(key, [jf]);
+    }
+    const staleJsons: string[] = [];
+    while (totalCount > this.maxEntries) {
+      let victimKey: string | null = null;
+      let victimBucket: string[] | null = null;
+      for (const [key, bucket] of byInstance) {
+        if (bucket.length <= BS_EVIDENCE_PRUNE_INSTANCE_SOFT_CAP) continue;
+        if (
+          !victimBucket ||
+          bucket.length > victimBucket.length ||
+          (bucket.length === victimBucket.length && (bucket[0] ?? '') < (victimBucket[0] ?? ''))
+        ) {
+          victimKey = key;
+          victimBucket = bucket;
+        }
+      }
+      if (!victimBucket) {
+        for (const [key, bucket] of byInstance) {
+          if (bucket.length === 0) continue;
+          if (
+            !victimBucket ||
+            bucket.length > victimBucket.length ||
+            (bucket.length === victimBucket.length && (bucket[0] ?? '') < (victimBucket[0] ?? ''))
+          ) {
+            victimKey = key;
+            victimBucket = bucket;
+          }
+        }
+      }
+      if (!victimBucket || victimKey === null) break;
+      const oldest = victimBucket.shift();
+      if (!oldest) break;
+      staleJsons.push(oldest);
+      totalCount--;
+      if (victimBucket.length === 0) byInstance.delete(victimKey);
+    }
+    for (const staleJson of staleJsons) {
       const base = staleJson.slice(0, -'.json'.length);
       await unlink(path.join(this.dir, staleJson)).catch(() => {});
       await unlink(path.join(this.dir, `${base}.jpg`)).catch(() => {});
@@ -185,6 +262,7 @@ export class BluestacksEvidenceRecorder {
   }
 
   async clear(): Promise<number> {
+    this.recentCapturesByKey.clear();
     const files = await readdir(this.dir).catch(() => []);
     let removed = 0;
     for (const f of files) {

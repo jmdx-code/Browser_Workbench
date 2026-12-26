@@ -73,7 +73,7 @@ test('formatPosterLogsAsTsv produces aligned TSV rows with multi-line Burmese ca
   }
   const row1 = lines[1]?.split('\t') ?? [];
   assert.equal(row1[0], '2026-11-03 12:30:05');
-  assert.equal(row1[1], '用户8');
+  assert.equal(row1[1], '浏览器8');
   assert.equal(row1[2], '专页');
   assert.equal(row1[3], 'Grace Myanmar Page');
   assert.equal(row1[7], '已提交待群管审核');

@@ -2,10 +2,12 @@ import { spawn } from 'node:child_process';
 import { mkdir, open, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { crc32, deflateRawSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { crc32, deflateRaw } from 'node:zlib';
 import type { TaskRepository } from '../domain/tasks.js';
 import { ProductError } from '../domain/workspace.js';
 import { mapAsync } from '../shared/async-collections.js';
+import type { BluestacksState } from '../shared/bluestacks.js';
 import { profileDisplayName } from '../shared/contracts.js';
 import { devDiag } from '../shared/dev-diagnostics.js';
 import type { Core } from '../bridge/core.js';
@@ -22,6 +24,13 @@ import type { GoogleSheetsService } from '../application/google-sheets-service.j
 import type { PostBumpRecordsPort } from '../shared/post-bump-records.js';
 import { collectRecentBluestacksEvidenceForZip } from './bluestacks-device/bs-evidence-recorder.js';
 type ZipEntryInput = { name: string; data: Buffer | string };
+type PreparedZipEntry = {
+  nameBytes: Buffer;
+  rawBytes: Buffer;
+  comp: Buffer;
+  method: 0 | 8;
+};
+const deflateRawAsync = promisify(deflateRaw);
 const pickFields = <T extends object>(src: T, keys: string): Record<string, unknown> => {
   const rec = src as Record<string, unknown>,
     out: Record<string, unknown> = {};
@@ -31,7 +40,7 @@ const pickFields = <T extends object>(src: T, keys: string): Record<string, unkn
 const invalidPkg = (msg: string, code = 'DIAGNOSTIC_PACKAGE_INVALID', status = 400): never => {
   throw new ProductError(code, msg, status);
 };
-export function createZipArchive(entries: readonly ZipEntryInput[]): Buffer {
+function assembleZipArchive(entries: readonly PreparedZipEntry[]): Buffer {
   const localParts: Buffer[] = [],
     centralParts: Buffer[] = [],
     now = new Date(),
@@ -45,12 +54,8 @@ export function createZipArchive(entries: readonly ZipEntryInput[]): Buffer {
     w16 = (b: Buffer, o: number, v: number) => b.writeUInt16LE(v, o),
     w32 = (b: Buffer, o: number, v: number) => b.writeUInt32LE(v, o);
   let offset = 0;
-  for (const entry of entries) {
-    const nameBytes = Buffer.from(entry.name.replace(/\\/g, '/'), 'utf8'),
-      rawBytes = typeof entry.data === 'string' ? Buffer.from(entry.data, 'utf8') : entry.data,
-      uncomp = rawBytes.length,
-      method = uncomp > 0 ? 8 : 0,
-      comp = uncomp > 0 ? deflateRawSync(rawBytes) : Buffer.alloc(0),
+  for (const { nameBytes, rawBytes, comp, method } of entries) {
+    const uncomp = rawBytes.length,
       compSize = comp.length,
       checksum = crc32(rawBytes) >>> 0,
       lh = Buffer.alloc(30 + nameBytes.length),
@@ -87,6 +92,26 @@ export function createZipArchive(entries: readonly ZipEntryInput[]): Buffer {
   w32(eocd, 12, cd.length);
   w32(eocd, 16, offset);
   return Buffer.concat([...localParts, cd, eocd]);
+}
+export function createZipArchive(entries: readonly ZipEntryInput[]): Buffer {
+  return assembleZipArchive(
+    entries.map((entry) => {
+      const nameBytes = Buffer.from(entry.name.replace(/\\/g, '/'), 'utf8'),
+        rawBytes = typeof entry.data === 'string' ? Buffer.from(entry.data, 'utf8') : entry.data;
+      return { nameBytes, rawBytes, comp: rawBytes, method: 0 };
+    }),
+  );
+}
+export async function createZipArchiveAsync(entries: readonly ZipEntryInput[]): Promise<Buffer> {
+  const prepared: PreparedZipEntry[] = [];
+  for (const entry of entries) {
+    const nameBytes = Buffer.from(entry.name.replace(/\\/g, '/'), 'utf8'),
+      rawBytes = typeof entry.data === 'string' ? Buffer.from(entry.data, 'utf8') : entry.data,
+      method: 0 | 8 = rawBytes.length > 0 ? 8 : 0,
+      comp = rawBytes.length > 0 ? await deflateRawAsync(rawBytes) : Buffer.alloc(0);
+    prepared.push({ nameBytes, rawBytes, comp, method });
+  }
+  return assembleZipArchive(prepared);
 }
 function formatLocalTimestamp(date: Date): { fileStamp: string; readable: string } {
   const p = (n: number, len = 2) => String(n).padStart(len, '0'),
@@ -250,6 +275,30 @@ export interface DiagnosticPackageResult {
   entryId: number;
   at: string;
 }
+export function sanitizeBluestacksForDiagnostic(bsState: BluestacksState) {
+  return {
+    ...pickFields(
+      bsState,
+      'running pageBumperRunning activeRunning posterRunning inviterRunning statusText pageBumperStatusText activeStatusText posterStatusText inviterStatusText bumperSettings pageBumperSettings riskLimitSettings dailyUsage total pageTotal profileCounts pageBumperProfileCounts activeProfileCounts posterProfileCounts inviterProfileCounts',
+    ),
+    ...(bsState.config
+      ? {
+          config: pickFields(
+            bsState.config,
+            'installDir confPath detectedInstallDir detectedConfPath adbReady playerReady confReady confPathInvalid installDirInvalid apkReady apkPathInvalid',
+          ),
+        }
+      : {}),
+    instances: Array.isArray(bsState.instances)
+      ? bsState.instances.map((i) =>
+          pickFields(
+            i,
+            'id instanceKey displayName alias online adbPort serial androidSdk fbLiteVersion fbWidth fbHeight fbLiteInstalled accountState accountId accountName identityType lastStatus',
+          ),
+        )
+      : [],
+  };
+}
 export function createDiagnosticSnapshotBuilder(deps: {
   dataDir: string;
   softwareVersion: string;
@@ -365,20 +414,7 @@ export function createDiagnosticSnapshotBuilder(deps: {
           logs: googleSheetsOverview.logs.slice(0, 30),
         }
       : null;
-    const sanitizedBluestacks = bsState
-      ? {
-          ...pickFields(
-            bsState,
-            'running pageBumperRunning activeRunning posterRunning inviterRunning statusText pageBumperStatusText activeStatusText posterStatusText inviterStatusText bumperSettings pageBumperSettings riskLimitSettings dailyUsage total pageTotal profileCounts pageBumperProfileCounts activeProfileCounts posterProfileCounts inviterProfileCounts',
-          ),
-          instances: bsState.instances.map((i) =>
-            pickFields(
-              i,
-              'id instanceKey displayName alias online fbWidth fbHeight fbLiteInstalled accountState accountId accountName identityType lastStatus',
-            ),
-          ),
-        }
-      : null;
+    const sanitizedBluestacks = bsState ? sanitizeBluestacksForDiagnostic(bsState) : null;
     const activePlans = await mapAsync(runtime.plans.slice(-16), async (plan) => {
       const activeStep = await deps.tasksRepository.currentStepForPlan?.(
           plan.id,
@@ -562,7 +598,7 @@ export function createDiagnosticSnapshotBuilder(deps: {
     for (const evEntry of await collectRecentBluestacksEvidenceForZip(deps.dataDir, 10)) {
       zipEntries.push(evEntry);
     }
-    const zipBuffer = createZipArchive(zipEntries),
+    const zipBuffer = await createZipArchiveAsync(zipEntries),
       basePrefix = `问题反馈-v${deps.softwareVersion}-${fileStamp}`,
       customTargetDir = assertSafeDir(targetDir),
       outputDir = customTargetDir || feedbackDir;

@@ -11,11 +11,15 @@ import { api } from './api.js';
 import { useCardColors } from './card-colors.js';
 import { FeatureNavRail } from './feature-nav-rail.js';
 import { IconPanelOpen } from './icons.js';
-import { buildLiveRunCards } from './modules/live-run-cards.js';
+import { buildLiveRunCards, summarizeLiveRuns } from './modules/live-run-cards.js';
 import type { SheetsModuleId } from './modules/module-contracts.js';
 import type { RecordsTabId } from './modules/post-bump-records-page.js';
 import { buildWorkbenchProjection } from './modules/profile-activity-projector.js';
 import { useFeatureModulesPolling } from './modules/shared/use-feature-module-polling.js';
+import {
+  PluginToolboxShell,
+  type ToolboxActiveTarget,
+} from './modules/toolbox/plugin-toolbox-shell.js';
 import type { ResourceEditorHandle } from './resource-table-editor.js';
 import { useSoftwareUpdate } from './software-update-panel.js';
 import { useTasks } from './use-tasks.js';
@@ -70,8 +74,15 @@ const pruneSelection = (
 function App() {
   const [view, setView] = useState<View>({ kind: 'home' }),
     [carrier, setCarrier] = useState<'browser' | 'bluestacks'>('browser'),
+    [pluginHostChromeVisible, setPluginHostChromeVisible] = useState(false),
     lastSheetsKindRef = useRef<SheetsModuleId>('sheets-schedule'),
-    isBluestacksView = view.kind.startsWith('bluestacks-');
+    lastMainViewRef = useRef<View>({ kind: 'home' }),
+    isBluestacksView = view.kind.startsWith('bluestacks-'),
+    isToolboxView =
+      view.kind === 'plugin-hub' || view.kind === 'plugin-manager' || view.kind === 'plugin';
+  useEffect(() => {
+    if (view.kind !== 'plugin') setPluginHostChromeVisible(false);
+  }, [view.kind]);
   const sseRefreshRef = useRef<((topics: ReadonlySet<string>) => void) | null>(null);
   const { connected: sseConnected } = useWorkspaceEvents((topics) =>
     sseRefreshRef.current?.(topics),
@@ -108,6 +119,7 @@ function App() {
       ['bluestacks', () => mods.refreshBluestacks(false)],
       ['auto-scheduler', mods.refreshAutoScheduler],
       ['google-sheets', mods.refreshGoogleSheets],
+      ['plugins', mods.refreshPlugins],
       ['runtime-summary', mods.refreshRuntimeSummaryNow],
     ] as const)
       if (topics.has(topic)) fn();
@@ -193,6 +205,9 @@ function App() {
     if (next.kind.startsWith('bluestacks-')) setCarrier('bluestacks');
     else if (next.kind in BROWSER_TO_BS) setCarrier('browser');
     if (next.kind.startsWith('sheets-')) lastSheetsKindRef.current = next.kind as SheetsModuleId;
+    if (next.kind !== 'plugin-hub' && next.kind !== 'plugin-manager' && next.kind !== 'plugin') {
+      lastMainViewRef.current = next;
+    }
     setView(next);
   }, []);
   async function handleSwitchCarrier(nextCarrier: 'browser' | 'bluestacks') {
@@ -258,8 +273,8 @@ function App() {
         .filter((i) => !seen.has(i.id))
         .map((i, idx) => ({
           id: i.id,
-          alias: `[蓝蝶] ${bluestacksDisplayTitle(i)}`,
-          browserName: `[蓝蝶] ${bluestacksDisplayTitle(i)}`,
+          alias: bluestacksDisplayTitle(i),
+          browserName: bluestacksDisplayTitle(i),
           groupId: null,
           order: 10000 + idx,
           online: i.online,
@@ -282,6 +297,8 @@ function App() {
     () =>
       buildWorkbenchProjection({
         viewKind: view.kind,
+        ...(view.kind === 'plugin' ? { activePluginId: view.pluginId } : {}),
+        pluginsOverview: mods.pluginsOverview,
         carrier,
         profiles: workspace?.profiles,
         selected,
@@ -295,7 +312,8 @@ function App() {
         message,
       }),
     [
-      view.kind,
+      view,
+      mods.pluginsOverview,
       carrier,
       workspace?.profiles,
       selected,
@@ -334,6 +352,7 @@ function App() {
       bluestacks,
     ],
   );
+  const queueCounts = useMemo(() => summarizeLiveRuns(liveRunCards), [liveRunCards]);
   const actions = useWorkbenchActions({
     mutate,
     refresh,
@@ -385,7 +404,7 @@ function App() {
         setMessage,
       }
     : null;
-  const isSheetView = view.kind.startsWith('sheets-');
+  const isSheetView = view.kind.startsWith('sheets-') || view.kind === 'plugin';
   const isSplitCanvasView =
     view.kind === 'records' ||
     view.kind === 'group-bumper' ||
@@ -403,6 +422,50 @@ function App() {
   const bsOnlineCount = (bluestacks?.instances ?? []).filter((i) => i.online).length;
   const bsTotalCount = bluestacks?.instances.length ?? 0;
   const totalProfilesCount = workspace?.profiles.length ?? 0;
+  const toolboxRunningCount = (mods.pluginsOverview?.plugins ?? []).filter(
+    (pl) => pl.running,
+  ).length;
+  const toolboxTarget: ToolboxActiveTarget =
+    view.kind === 'plugin'
+      ? `plugin:${view.pluginId}`
+      : view.kind === 'plugin-manager'
+        ? 'manager'
+        : 'hub';
+  const pendingReviewCount =
+    (groupPoster?.pendingReviewOperations?.length ?? 0) +
+    (groupBumper?.pendingReviewOperations?.length ?? 0);
+  const hideWorkbenchTopbar = view.kind === 'plugin' && !pluginHostChromeVisible;
+  const routerCtx = {
+    view,
+    setView,
+    carrier,
+    cardColors,
+    resourceSummaries,
+    setResourceSummaries,
+    onOpenResources: setResourceRow,
+    refreshResources,
+    openQuickSchedule,
+    onOpenLiveRuns: () => setLiveQueueOpen(true),
+    openLedgerRecords,
+    ledger,
+    onOpenMenuSection: (section: 'logs' | 'google-sheets') => {
+      setMenuSection(section);
+      setMenuOpen(true);
+    },
+    onCarrierChange: (next: 'browser' | 'bluestacks') => {
+      void handleSwitchCarrier(next);
+    },
+    navigate,
+    onlineProfilesCount: onlineCount,
+    totalProfilesCount,
+    pendingReviewCount,
+    hostChromeVisible: pluginHostChromeVisible,
+    onToggleHostChrome: () => setPluginHostChromeVisible((v) => !v),
+    onExitToolbox: () => void navigate(lastMainViewRef.current),
+    onSelectToolboxHub: () => void navigate({ kind: 'plugin-hub' }),
+    onSelectToolboxManager: () => void navigate({ kind: 'plugin-manager' }),
+    onSelectToolboxPlugin: (pluginId: string) => void navigate({ kind: 'plugin', pluginId }),
+  };
   const closeMenu = () => {
     setMenuOpen(false);
     setUpdateMenu(false);
@@ -410,32 +473,36 @@ function App() {
   };
   return (
     <div className="app flex h-screen min-h-[480px] w-full flex-col overflow-x-hidden bg-[var(--bg)]">
-      <WorkbenchTopbar
-        version={__WORKBENCH_VERSION__}
-        breadcrumbText={projection.breadcrumbText}
-        busy={busy}
-        error={error}
-        carrier={carrier}
-        onlineCount={onlineCount}
-        totalProfilesCount={totalProfilesCount}
-        bluestacksOnlineCount={bsOnlineCount}
-        bluestacksTotalCount={bsTotalCount}
-        onSwitchCarrier={(next) => void handleSwitchCarrier(next)}
-        runningCount={liveRunCards.length}
-        onOpenWindowLayout={() => void navigate({ kind: 'window-layout' })}
-        onOpenLiveRuns={() => setLiveQueueOpen(true)}
-        updateStatus={updates.status}
-        updateError={updates.error}
-        schedulerSettings={autoScheduler?.settings ?? null}
-        onSaveGlobalConcurrency={actions.handleSaveGlobalConcurrency}
-        onOpenMenu={() => workspace && setMenuOpen(true)}
-        onOpenUpdateMenu={() => {
-          if (!workspace) return;
-          setUpdateMenu(true);
-          setMenuOpen(true);
-        }}
-        onApplyUpdate={applyUpdate}
-      />
+      {!hideWorkbenchTopbar && (
+        <WorkbenchTopbar
+          version={__WORKBENCH_VERSION__}
+          breadcrumbText={projection.breadcrumbText}
+          busy={busy}
+          error={error}
+          carrier={carrier}
+          onlineCount={onlineCount}
+          totalProfilesCount={totalProfilesCount}
+          bluestacksOnlineCount={bsOnlineCount}
+          bluestacksTotalCount={bsTotalCount}
+          onSwitchCarrier={(next) => void handleSwitchCarrier(next)}
+          runningCount={queueCounts.runningCount}
+          queuedCount={queueCounts.queuedCount}
+          pendingReviewCount={pendingReviewCount}
+          onOpenWindowLayout={() => void navigate({ kind: 'window-layout' })}
+          onOpenLiveRuns={() => setLiveQueueOpen(true)}
+          updateStatus={updates.status}
+          updateError={updates.error}
+          schedulerSettings={autoScheduler?.settings ?? null}
+          onSaveGlobalConcurrency={actions.handleSaveGlobalConcurrency}
+          onOpenMenu={() => workspace && setMenuOpen(true)}
+          onOpenUpdateMenu={() => {
+            if (!workspace) return;
+            setUpdateMenu(true);
+            setMenuOpen(true);
+          }}
+          onApplyUpdate={applyUpdate}
+        />
+      )}
       {!shell ? (
         <main className="mx-auto my-20 grid justify-items-center gap-3 px-4 text-center">
           <h2 className="text-base font-semibold text-slate-900">
@@ -450,19 +517,36 @@ function App() {
             重新连接
           </button>
         </main>
+      ) : isToolboxView ? (
+        <PluginToolboxShell
+          activeTarget={toolboxTarget}
+          overview={mods.pluginsOverview}
+          onlineProfilesCount={onlineCount}
+          isIframeMode={view.kind === 'plugin'}
+          onSelectHub={() => void navigate({ kind: 'plugin-hub' })}
+          onSelectManager={() => void navigate({ kind: 'plugin-manager' })}
+          onSelectPlugin={(pluginId) => void navigate({ kind: 'plugin', pluginId })}
+          onExitToolbox={() => void navigate(lastMainViewRef.current)}
+        >
+          <WorkbenchViewRouter shell={shell} router={routerCtx} />
+        </PluginToolboxShell>
       ) : (
         <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden max-[600px]:flex-col">
           <FeatureNavRail
             activeModule={projection.activeModule}
             carrier={carrier}
             items={projection.navItems}
+            toolboxRunningCount={toolboxRunningCount}
+            onOpenToolbox={() => void navigate({ kind: 'plugin-hub' })}
             onSelectModule={(mod) =>
               void navigate(
                 mod === 'active-accounts'
                   ? { kind: 'home' }
                   : mod.startsWith('sheets-')
                     ? { kind: lastSheetsKindRef.current }
-                    : { kind: mod },
+                    : mod.startsWith('plugin:')
+                      ? { kind: 'plugin', pluginId: mod.slice('plugin:'.length) }
+                      : { kind: mod as Exclude<typeof mod, `plugin:${string}`> },
               )
             }
           />
@@ -527,31 +611,7 @@ function App() {
                 {tasks.error}
               </p>
             )}
-            <WorkbenchViewRouter
-              shell={shell}
-              router={{
-                view,
-                setView,
-                carrier,
-                cardColors,
-                resourceSummaries,
-                setResourceSummaries,
-                onOpenResources: setResourceRow,
-                refreshResources,
-                openQuickSchedule,
-                onOpenLiveRuns: () => setLiveQueueOpen(true),
-                openLedgerRecords,
-                ledger,
-                onOpenMenuSection: (section) => {
-                  setMenuSection(section);
-                  setMenuOpen(true);
-                },
-                onCarrierChange: (next) => {
-                  void handleSwitchCarrier(next);
-                },
-                navigate,
-              }}
-            />
+            <WorkbenchViewRouter shell={shell} router={routerCtx} />
           </main>
         </div>
       )}

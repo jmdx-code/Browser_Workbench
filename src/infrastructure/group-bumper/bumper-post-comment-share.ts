@@ -270,22 +270,29 @@ export async function runBumperPostComment(
               return false;
             };
             const confirmComment = () => (
+              (commentRejectedByRestriction = false),
               (activePostState.record.commentText = chosen.text),
               (stats.consecutiveUnconfirmed = 0),
               true
             );
             const pollHit = await pollWithGuard(10000, session.guard, async (tick) => {
               if (native.confirmed()) return confirmComment();
-              if (await checkRestriction(tick % 2 === 1)) return true;
+              if (await checkRestriction(tick % 2 === 1)) {
+                if (native.confirmed()) return confirmComment();
+                return true;
+              }
               if (native.failed()) throw Error(native.failureReason());
               return null;
             });
             if (pollHit) return true;
             await native.waitForEvidence(2000, session.guard);
             if (native.confirmed()) return confirmComment();
-            if (await checkRestriction(true)) return true;
+            const restrictedAfterWait = await checkRestriction(true);
+            if (native.confirmed()) return confirmComment();
+            if (restrictedAfterWait) return true;
             if (native.failed()) throw Error(native.failureReason());
             const readBackPost = await checkPost().catch(() => null);
+            if (native.confirmed()) return confirmComment();
             const expectedNorm = normalizeBumperComment(chosen.text);
             const domMatched = Boolean(
               readBackPost?.comments.some(

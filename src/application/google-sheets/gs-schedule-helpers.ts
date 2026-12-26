@@ -22,6 +22,10 @@ import {
   type SheetGridSnapshot,
 } from '../../shared/google-sheets.js';
 import { ProductError } from '../../domain/workspace.js';
+import {
+  formatReadableErrorReason,
+  isUncertainAutomationError,
+} from '../../shared/automation-errors.js';
 import { isLocalAvatar, type BumperTarget } from '../../shared/group-bumper.js';
 import { shuffleArray } from '../module-worker-pool.js';
 import type { Workboard } from '../workboard.js';
@@ -55,7 +59,10 @@ export async function resetStuckRowsForLink(
     .toLowerCase();
   const rowNumbers: number[] = [];
   const updates: Array<{ rowNumber: number; colIndex: number; value: string }> = [];
-  const codesToReset = new Set<string>();
+  const codesToReset = new Map<
+    string,
+    NonNullable<Awaited<ReturnType<typeof ctx.repo.getScheduleItem>>>
+  >();
   for (const row of grid.rows) {
     if (row.isHintRow) continue;
     const statusText = (row.displayValues[cols.status] ?? '').trim();
@@ -71,28 +78,34 @@ export async function resetStuckRowsForLink(
         continue;
     }
     rowNumbers.push(row.rowNumber);
-    updates.push({ rowNumber: row.rowNumber, colIndex: cols.status, value: '待发布' });
     const code = cols.resourceCode >= 0 ? (row.displayValues[cols.resourceCode] ?? '').trim() : '';
-    if (code) codesToReset.add(code);
+    const prev = code ? await ctx.repo.getScheduleItem(link.id, code) : null;
+    const hasPartial = Boolean(prev && (prev.timelinePosted || prev.postedGroupCount > 0));
+    const sheetStatusValue = hasPartial
+      ? prev?.timelinePosted
+        ? `待续跑(时间线已发·已发${prev.postedGroupCount}组)`
+        : `待续跑(已发${prev?.postedGroupCount ?? 0}组)`
+      : '待发布';
+    updates.push({ rowNumber: row.rowNumber, colIndex: cols.status, value: sheetStatusValue });
+    if (code && prev) codesToReset.set(code, prev);
   }
   if (updates.length) {
     await ctx.deps.sheetsApi.batchUpdateCells(link.spreadsheetId, link.sheetName, updates);
     ctx.invalidateGridCache(link.id);
-    for (const code of codesToReset) {
-      const prev = await ctx.repo.getScheduleItem(link.id, code);
-      if (prev) {
-        await ctx.repo.upsertScheduleItem({
-          ...prev,
-          status: prev.timelinePosted || prev.postedGroupCount > 0 ? 'partial' : 'pending',
-          attemptCount: 0,
-          nextRetryAt: null,
-          lastError: null,
-          errorMessage: options?.onlyThisMachine
-            ? '启动检测到上次遗留发布中状态，已自动重置待续跑'
-            : '已手动重置卡死状态，等待重新调度',
-          updatedAt: ctx.nowFn(),
-        });
-      }
+    const resetNow = ctx.nowFn();
+    for (const prev of codesToReset.values()) {
+      const hasPartial = prev.timelinePosted || prev.postedGroupCount > 0;
+      await ctx.repo.upsertScheduleItem({
+        ...prev,
+        status: hasPartial ? 'partial' : 'pending',
+        attemptCount: 0,
+        nextRetryAt: hasPartial ? resetNow : null,
+        lastError: null,
+        errorMessage: options?.onlyThisMachine
+          ? '启动检测到上次遗留发布中状态，已自动重置待续跑'
+          : '已手动重置卡死状态，等待重新调度',
+        updatedAt: resetNow,
+      });
     }
   }
   const summary = updates.length
@@ -106,7 +119,43 @@ export async function resetStuckRowsForLink(
 }
 export const SCHEDULE_RETRY_BACKOFF_MS = [2 * 60_000, 6 * 60_000, 18 * 60_000] as const;
 export const SCHEDULE_MAX_ATTEMPTS = 3;
+export const SCHEDULE_AUTO_RECONCILE_DELAY_MS = 35_000;
+export const AUTO_RECONCILE_PREFIX = 'AUTO_RECONCILE:';
+export const AUTO_RECONCILE_DONE_PREFIX = 'AUTO_RECONCILE_DONE:';
+export interface AutoReconcilePayload {
+  reason: string;
+  targets: Array<{ isTimeline: boolean; groupId: string; groupName: string }>;
+}
+export function serializeAutoReconcileMarker(payload: AutoReconcilePayload): string {
+  return `${AUTO_RECONCILE_PREFIX}${JSON.stringify(payload)}`;
+}
+export function parseAutoReconcileMarker(
+  raw: string | null | undefined,
+): AutoReconcilePayload | null {
+  if (!raw || !raw.startsWith(AUTO_RECONCILE_PREFIX)) return null;
+  try {
+    const parsed = JSON.parse(
+      raw.slice(AUTO_RECONCILE_PREFIX.length),
+    ) as Partial<AutoReconcilePayload>;
+    const targets = Array.isArray(parsed.targets)
+      ? parsed.targets.filter(
+          (t): t is { isTimeline: boolean; groupId: string; groupName: string } =>
+            Boolean(t) &&
+            typeof t.isTimeline === 'boolean' &&
+            typeof t.groupId === 'string' &&
+            typeof t.groupName === 'string',
+        )
+      : [];
+    return {
+      reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+      targets,
+    };
+  } catch {
+    return { reason: '', targets: [] };
+  }
+}
 export const isTerminalScheduleError = (message: string): boolean =>
+  isUncertainAutomationError(message) ||
   /受限|restricted|verification|logged-out|checkpoint|RISK_LIMIT|日限额|未匹配到可发布的目标小组|未找到当前专页|未找到匹配专页|可用蓝蝶模拟器|对应的浏览器/i.test(
     message,
   );
@@ -124,19 +173,22 @@ export function computeScheduleRetryState(
   sheetStatus: string;
 } {
   const attemptCount = Math.max(0, prevAttempts) + 1;
-  const terminal = isTerminalScheduleError(errorMsg) || attemptCount >= SCHEDULE_MAX_ATTEMPTS;
+  const uncertain = isUncertainAutomationError(errorMsg);
+  const terminal =
+    uncertain || isTerminalScheduleError(errorMsg) || attemptCount >= SCHEDULE_MAX_ATTEMPTS;
   if (terminal) {
+    const cleanReason = formatReadableErrorReason(errorMsg, 44);
     const suffix =
       !isTerminalScheduleError(errorMsg) && attemptCount >= SCHEDULE_MAX_ATTEMPTS
-        ? `已重试${SCHEDULE_MAX_ATTEMPTS}次仍失败·${errorMsg.slice(0, 32)}`
-        : errorMsg.slice(0, 48);
+        ? `已重试${SCHEDULE_MAX_ATTEMPTS}次仍失败·${formatReadableErrorReason(errorMsg, 32)}`
+        : formatReadableErrorReason(errorMsg, 48);
     return {
       terminal: true,
       status: hasPartialProgress ? 'partial' : 'failed',
       attemptCount,
       nextRetryAt: null,
       delayMs: 0,
-      sheetStatus: `失败：${suffix}`,
+      sheetStatus: uncertain ? `待人工核对：${cleanReason}` : `失败：${suffix}`,
     };
   }
   const delayMs =
@@ -149,7 +201,7 @@ export function computeScheduleRetryState(
     attemptCount,
     nextRetryAt: nowMs + delayMs,
     delayMs,
-    sheetStatus: `待重试(${attemptCount}/${SCHEDULE_MAX_ATTEMPTS}·${mins}m后)：${errorMsg.slice(0, 28)}`,
+    sheetStatus: `待重试(${attemptCount}/${SCHEDULE_MAX_ATTEMPTS}·${mins}m后)：${formatReadableErrorReason(errorMsg, 28)}`,
   };
 }
 export interface DueScheduleRow {
@@ -166,7 +218,11 @@ export interface DueScheduleRow {
   existingThumbnailUrl: string | null;
   prevTimelinePosted: boolean;
   prevPostedGroupIds: string[];
+  prevTargetGroupCount: number;
   prevAttemptCount: number;
+  prevLastError?: string | null;
+  isAutoReconcile?: boolean;
+  hasAttemptedAutoReconcile?: boolean;
 }
 const makeStubTarget = (id: string, name: string): BumperTarget => ({
   id,
@@ -259,9 +315,11 @@ export async function collectDueScheduleRows(
     if (row.isHintRow) continue;
     const statusText = cell(row, cols.status);
     const isExplicitRetry = /^(?:重试|重試|retry)$/i.test(statusText);
+    const isSheetAutoReconcile = /^自动复核中|^自動復核中/i.test(statusText);
     if (
       statusText !== '' &&
-      !/^(?:待发布|待發佈|待执行|待執行|等待|pending|待重试)/i.test(statusText) &&
+      !/^(?:待发布|待發佈|待执行|待執行|等待|pending|待重试|待续跑|待續跑)/i.test(statusText) &&
+      !isSheetAutoReconcile &&
       !isExplicitRetry
     )
       continue;
@@ -282,24 +340,41 @@ export async function collectDueScheduleRows(
     const prev = existingResourceCode
       ? await ctx.repo.getScheduleItem(link.id, existingResourceCode)
       : null;
+    const isAwaitingAutoReconcile = Boolean(
+      prev?.lastError?.startsWith(AUTO_RECONCILE_PREFIX) && !isExplicitRetry,
+    );
+    const hasAttemptedAutoReconcile = Boolean(
+      prev?.lastError?.startsWith(AUTO_RECONCILE_DONE_PREFIX) && !isExplicitRetry,
+    );
+    if (isSheetAutoReconcile && !isAwaitingAutoReconcile) continue;
     if (prev && (prev.status === 'completed' || prev.status === 'running')) continue;
     if (
       prev &&
       prev.status === 'failed' &&
+      !isAwaitingAutoReconcile &&
       !isExplicitRetry &&
       !(manualTrigger && statusText === '')
     )
       continue;
+    const isLegacyStrandedPartial = Boolean(
+      prev &&
+      prev.status === 'partial' &&
+      (prev.attemptCount ?? 0) === 0 &&
+      prev.nextRetryAt == null &&
+      !hasAttemptedAutoReconcile,
+    );
     if (
       prev &&
       prev.status === 'partial' &&
+      !isAwaitingAutoReconcile &&
+      !isLegacyStrandedPartial &&
       !isExplicitRetry &&
       !(manualTrigger && statusText === '') &&
       (prev.nextRetryAt == null || (prev.attemptCount ?? 0) >= SCHEDULE_MAX_ATTEMPTS)
     )
       continue;
     if (prev && !isExplicitRetry && prev.nextRetryAt != null) {
-      if ((prev.attemptCount ?? 0) >= SCHEDULE_MAX_ATTEMPTS) continue;
+      if (!isAwaitingAutoReconcile && (prev.attemptCount ?? 0) >= SCHEDULE_MAX_ATTEMPTS) continue;
       if (now < prev.nextRetryAt) continue;
     }
     if (
@@ -345,7 +420,11 @@ export async function collectDueScheduleRows(
       ),
       prevTimelinePosted: Boolean(prev?.timelinePosted),
       prevPostedGroupIds: [...(prev?.postedGroupIds ?? [])],
+      prevTargetGroupCount: prev?.targetGroupCount ?? 0,
       prevAttemptCount: isExplicitRetry ? 0 : (prev?.attemptCount ?? 0),
+      prevLastError: prev?.lastError ?? null,
+      isAutoReconcile: isAwaitingAutoReconcile,
+      hasAttemptedAutoReconcile,
     });
   }
   return dueRows;

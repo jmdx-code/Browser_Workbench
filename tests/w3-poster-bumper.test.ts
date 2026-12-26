@@ -134,15 +134,11 @@ describe('W3 Group Poster & Bumper Deep Regression Suite', () => {
     );
   });
 
-  it('SqliteGroupBumperRepository.saveComments keeps monotonic order across multi-line batches & isolates group/page across DB reopen', async () => {
+  it('SqliteGroupBumperRepository.saveComments keeps monotonic order across multi-line batches & unifies group/page across DB reopen', async () => {
     const { file, store } = await openTempStore();
     const g1 = store.groupBumper.saveComments(
       { texts: ['G-Line-1 🙏', 'G-Line-2\n第二行', 'G-Line-3 🔥'], scope: 'group' },
       'group',
-    );
-    const p1 = store.groupBumper.saveComments(
-      { texts: ['P-Line-1 ✨', 'P-Line-2'], scope: 'page' },
-      'page',
     );
     assert.deepEqual(
       g1.map((c) => c.text),
@@ -151,15 +147,11 @@ describe('W3 Group Poster & Bumper Deep Regression Suite', () => {
     const [g10, g11, g12] = g1;
     assert.ok(g10 && g11 && g12);
     assert.ok(g10.createdAt < g11.createdAt && g11.createdAt < g12.createdAt);
-    assert.deepEqual(
-      p1.map((c) => c.text),
-      ['P-Line-1 ✨', 'P-Line-2'],
-    );
 
-    // Reorder & update group batch while page stays untouched
+    // Save reordered batch (page scope routes into the same unified pool)
     const g2 = store.groupBumper.saveComments(
-      { texts: ['G-Line-3 🔥', 'G-Line-4', 'G-Line-1 🙏'], scope: 'group' },
-      'group',
+      { texts: ['G-Line-3 🔥', 'G-Line-4', 'G-Line-1 🙏'], scope: 'page' },
+      'page',
     );
     assert.deepEqual(
       g2.map((c) => c.text),
@@ -180,10 +172,10 @@ describe('W3 Group Poster & Bumper Deep Regression Suite', () => {
       );
       assert.deepEqual(
         reopened.comments('page').map((c) => c.text),
-        ['P-Line-1 ✨', 'P-Line-2'],
+        ['G-Line-3 🔥', 'G-Line-4', 'G-Line-1 🙏'],
       );
       assert.ok(reopened.comments('group').every((c) => c.scope === 'group'));
-      assert.ok(reopened.comments('page').every((c) => c.scope === 'page'));
+      assert.ok(reopened.comments('page').every((c) => c.scope === 'group'));
     } finally {
       rawDb.close();
     }
@@ -1001,13 +993,12 @@ describe('W3 Group Poster & Bumper Deep Regression Suite', () => {
     const p2 = randomUUID();
     store.groupBumper.upsertTargets('groups', { items: [{ id: '111', name: 'G1' }] });
     store.groupBumper.upsertTargets('pages', { items: [{ id: '61501', name: 'P1' }] });
-    store.groupBumper.saveSettings(
-      BumperSettings.parse({ dailyMaxLikesPerAccount: 1, closeBrowserOnFinish: true }),
-    );
+    store.groupBumper.saveSettings(BumperSettings.parse({ closeBrowserOnFinish: true }));
 
-    // 1. Bumper daily-limit shouldStopAfterCurrentPost + Q2 closeBrowserOnFinish
+    // 1. Bumper global daily-limit shouldStopAfterCurrentPost + Q2 closeBrowserOnFinish
     const closedBumperProfiles: string[] = [];
     let stopAfterFlagOnAdded = false;
+    let addedCount = 0;
     const bumperService = new GroupBumperService(
       store.groupBumper as unknown as BumperRepository,
       {
@@ -1015,7 +1006,8 @@ describe('W3 Group Poster & Bumper Deep Regression Suite', () => {
         busy: async () => false,
         stop: async () => {},
         run: async (_pid, _groups, _pages, _settings, cb) => {
-          cb.added(1);
+          addedCount += 1;
+          cb.added(addedCount);
           stopAfterFlagOnAdded = Boolean(cb.shouldStopAfterCurrentPost?.());
         },
       },
@@ -1023,6 +1015,11 @@ describe('W3 Group Poster & Bumper Deep Regression Suite', () => {
       () => {},
       undefined,
       0,
+    );
+    bumperService.setCheckDailyRiskLimit(() =>
+      addedCount >= 1
+        ? { allowed: false, reason: '今日顶贴已达全局日上限' }
+        : { allowed: true, reason: null },
     );
     const mkLifecycle = (onClose: (id: string) => void): ProfileLifecyclePort => ({
       isLaunching: () => false,

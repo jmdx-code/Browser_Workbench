@@ -5,6 +5,7 @@ import type { GoogleSheetsOverview } from '../../../shared/google-sheets.js';
 import type { BumperState } from '../../../shared/group-bumper.js';
 import type { GroupInviterState } from '../../../shared/group-inviter.js';
 import type { PosterState } from '../../../shared/group-poster.js';
+import type { PluginsOverview } from '../../../shared/plugin-sdk.js';
 import { api } from '../../api.js';
 function playInviterCompletionChime(): void {
   try {
@@ -114,6 +115,9 @@ export function useFeatureModulesPolling(viewKind: string, sseConnected = false)
     usePolledModule<AutoSchedulerState>(api.autoSchedulerState);
   const [googleSheets, setGoogleSheets, refreshGoogleSheets] =
     usePolledModule<GoogleSheetsOverview>(api.googleSheetsOverview);
+  const [pluginsOverview, setPluginsOverview, refreshPlugins] = usePolledModule<PluginsOverview>(
+    api.pluginsList,
+  );
   const refreshGroupInviter = useCallback(() => fetchInviter(false), [fetchInviter]);
   const refreshBluestacks = useCallback(
     (force = false) =>
@@ -135,7 +139,7 @@ export function useFeatureModulesPolling(viewKind: string, sseConnected = false)
   );
   useChimeOnComplete(
     Boolean(bluestacks?.pageBumperRunning),
-    Boolean(bluestacks?.pageBumperSettings?.enableSound),
+    Boolean(bluestacks?.bumperSettings?.enableSound),
   );
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -150,6 +154,7 @@ export function useFeatureModulesPolling(viewKind: string, sseConnected = false)
       refreshBsIdle,
       refreshAutoScheduler,
       refreshGoogleSheets,
+      refreshPlugins,
     ])
       fn();
     void refreshGroupInviter();
@@ -160,6 +165,7 @@ export function useFeatureModulesPolling(viewKind: string, sseConnected = false)
     refreshBsIdle,
     refreshAutoScheduler,
     refreshGoogleSheets,
+    refreshPlugins,
   ]);
   const prevActiveSigRef = useRef(''),
     mountedRef = useRef(true);
@@ -325,6 +331,9 @@ export function useFeatureModulesPolling(viewKind: string, sseConnected = false)
     googleSheets,
     setGoogleSheets,
     refreshGoogleSheets,
+    pluginsOverview,
+    setPluginsOverview,
+    refreshPlugins,
     refreshRuntimeSummaryNow: useCallback(() => void pollSummary(), [pollSummary]),
   };
 }

@@ -641,6 +641,9 @@ export interface BluestacksRuntimeConfig {
   detectedConfPath: string | null;
   adbReady: boolean;
   playerReady: boolean;
+  confReady?: boolean;
+  confPathInvalid?: boolean;
+  installDirInvalid?: boolean;
   apkPath?: string | null;
   detectedApkPath?: string | null;
   effectiveApkPath?: string | null;
@@ -939,8 +942,38 @@ export function isFacebookShareUrl(raw: string): boolean {
     return false;
   }
 }
+const SYNTHETIC_IP_PORT_KEY_RE = /^(?:127\.0\.0\.1|localhost):\d+$/i;
+export function isSyntheticIpPortInstanceKey(raw: string | null | undefined): boolean {
+  const clean = raw?.trim();
+  return Boolean(clean && SYNTHETIC_IP_PORT_KEY_RE.test(clean));
+}
 export function isBluestacksPortraitResolution(fbWidth: number, fbHeight: number): boolean {
   return fbWidth > 0 && fbHeight > fbWidth;
+}
+const PROFILE_MENU_SUBTITLE_RE =
+  /(?:查\s*看|檢\s*視|检\s*视)\s*(?:你\s*的\s*)?(?:個\s*人\s*檔\s*案|个\s*人\s*档\s*案|個\s*人\s*主\s*頁|个\s*人\s*主\s*页|主\s*頁|主\s*页|粉\s*絲\s*專\s*頁|粉\s*丝\s*专\s*页|公\s*開\s*主\s*頁|公\s*共\s*主\s*頁|公\s*共\s*主\s*页|專\s*頁|专\s*页)|(?:查\s*)?看\s*你\s*的\s*主\s*页|管\s*理\s*(?:粉\s*絲\s*)?(?:專\s*頁|专\s*页|主\s*頁|主\s*页)|切\s*換\s*(?:個\s*人\s*檔\s*案|身\s*份)|see\s*your\s*profile|view\s*your\s*profile|view\s*profile|view\s*page|manage\s*page|switch\s*profile/gi;
+export function sanitizeBsMenuAccountName(text: string): string {
+  return text
+    .replace(/[|_~`]/g, '')
+    .replace(PROFILE_MENU_SUBTITLE_RE, '')
+    .replace(
+      /^[:：·•.,\-_\s\\/、，。《》〈〉‹›「」[\]【】]+|[:：·•.,\-_\s\\/、，。《》〈〉‹›「」[\]【】]+$/g,
+      '',
+    )
+    .replace(/\s+/g, ' ')
+    .replace(/(?<=[A-Za-z])\s+[下vVˇ∨>]$/u, '')
+    .trim();
+}
+export function isProfileMenuSubtitlePlaceholder(raw: string | null | undefined): boolean {
+  const t = raw?.trim() ?? '';
+  if (!t) return false;
+  PROFILE_MENU_SUBTITLE_RE.lastIndex = 0;
+  if (!PROFILE_MENU_SUBTITLE_RE.test(t)) return false;
+  PROFILE_MENU_SUBTITLE_RE.lastIndex = 0;
+  const leftover = t
+    .replace(PROFILE_MENU_SUBTITLE_RE, '')
+    .replace(/[\s,，.。·•…:：\-_\\/、()（）[\]【】《》〈〉"'“”‘’]+/g, '');
+  return leftover.length < 2;
 }
 export function bluestacksDisplayTitle(
   instance: Pick<BluestacksInstance, 'alias' | 'displayName' | 'instanceKey'>,

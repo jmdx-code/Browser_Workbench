@@ -433,6 +433,7 @@ export function DropdownPopover(p: {
   ariaLabel?: string;
   warn?: boolean;
   disabled?: boolean;
+  buttonClassName?: string;
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false),
@@ -464,7 +465,7 @@ export function DropdownPopover(p: {
   return (
     <div className="relative" ref={wrapRef}>
       <Btn
-        className={`inline-flex items-center gap-1.5 ${p.warn ? 'border-amber-300 bg-amber-50 text-amber-800' : ''}`}
+        className={`inline-flex items-center gap-1.5 ${p.warn ? 'border-amber-300 bg-amber-50 text-amber-800' : (p.buttonClassName ?? '')}`}
         disabled={p.disabled}
         aria-expanded={open}
         aria-label={p.ariaLabel}

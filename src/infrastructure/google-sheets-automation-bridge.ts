@@ -6,10 +6,17 @@ import type {
   DirectPostBumpResult,
   GoogleOAuthPort,
   LiveDirectBumpConfig,
+  ScheduleReconcileTargetInput,
+  ScheduleReconcileTargetResult,
   ScrapedPostMetrics,
   SheetAutomationBridgePort,
 } from '../application/google-sheets-ports.js';
+import { reconcileUncertainScheduleInChrome } from './google-sheets-reconcile.js';
 import { shuffleArray } from '../application/module-worker-pool.js';
+import {
+  formatReadableErrorReason,
+  isUncertainAutomationError,
+} from '../shared/automation-errors.js';
 import type { CheckDailyRiskLimitFn } from '../shared/daily-risk-limits.js';
 import { devDiag } from '../shared/dev-diagnostics.js';
 import type { BumperSettings, BumperTarget } from '../shared/group-bumper.js';
@@ -224,6 +231,92 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
     );
     return Boolean(switched);
   }
+  private async runBridgePosterPool(opts: {
+    profileId: string;
+    files: string[];
+    maxPosts: number;
+    claimNext: () => Promise<{ group: BumperTarget; material: PosterMaterial } | null>;
+    requeue?: (group: BumperTarget, material: PosterMaterial) => void;
+    onPosted: (log: PosterLog, material: PosterMaterial, isTimeline: boolean) => Promise<void>;
+    onTargetError?: (groupId: string, material: PosterMaterial, reason: string) => void;
+    onStatus: (text: string) => void;
+    cancelled: () => boolean;
+  }) {
+    let postedCount = 0;
+    let timelinePosted = false;
+    let currentTask: { group: BumperTarget; material: PosterMaterial } | null = null;
+    const targetErrors: string[] = [];
+    const uncertainTargets: Array<{
+      isTimeline: boolean;
+      groupId: string;
+      groupName: string;
+      reason: string;
+    }> = [];
+    const fmtErr = (raw: unknown) => {
+      const clean = formatReadableErrorReason(raw, 120);
+      return isUncertainAutomationError(raw) && !isUncertainAutomationError(clean)
+        ? `UNKNOWN: ${clean || '发布结果未确认'}`
+        : clean || (raw instanceof Error ? raw.message : String(raw));
+    };
+    const pushUncertain = (t: BumperTarget, formatted: string) => {
+      if (!uncertainTargets.some((u) => u.groupId === t.id))
+        uncertainTargets.push({
+          isTimeline: t.id === PAGE_TIMELINE_SYNTHETIC_GROUP_ID,
+          groupId: t.id,
+          groupName: t.name || t.id,
+          reason: formatted,
+        });
+    };
+    try {
+      await this.posterBrowser.runProfileWorker(
+        opts.profileId,
+        opts.files,
+        { maxConcurrentProfiles: 1, maxPostsPerAccount: opts.maxPosts, materialsPerGroup: 1 },
+        {
+          runId: randomUUID(),
+          cancelled: opts.cancelled,
+          status: opts.onStatus,
+          claimNextTask: async () => (currentTask = await opts.claimNext()),
+          returnTaskOnRestriction: () => {
+            if (currentTask) opts.requeue?.(currentTask.group, currentTask.material);
+          },
+          onTargetError: (groupId, reason) => {
+            const formatted = fmtErr(reason);
+            if (formatted) targetErrors.push(formatted);
+            if (currentTask) opts.onTargetError?.(groupId, currentTask.material, formatted);
+            if (isUncertainAutomationError(reason) && currentTask)
+              pushUncertain(currentTask.group, formatted);
+          },
+          onTaskPosted: async (log) => {
+            if (!currentTask) return;
+            const isTimeline = currentTask.group.id === PAGE_TIMELINE_SYNTHETIC_GROUP_ID;
+            if (isTimeline) timelinePosted = true;
+            else postedCount++;
+            await opts.onPosted(log, currentTask.material, isTimeline);
+          },
+          canContinueAccount: async () => !opts.cancelled(),
+        },
+      );
+      return {
+        postedCount,
+        timelinePosted,
+        ...(targetErrors.length > 0 ? { error: targetErrors[0] } : {}),
+        ...(uncertainTargets.length > 0 ? { uncertainTargets } : {}),
+        failureRecorded: false,
+      };
+    } catch (err) {
+      const formatted = fmtErr(err);
+      const activeTask = currentTask as { group: BumperTarget; material: PosterMaterial } | null;
+      if (isUncertainAutomationError(err) && activeTask) pushUncertain(activeTask.group, formatted);
+      return {
+        postedCount,
+        timelinePosted,
+        error: formatted,
+        ...(uncertainTargets.length > 0 ? { uncertainTargets } : {}),
+        failureRecorded: false,
+      };
+    }
+  }
   async publishScheduledMaterial(input: {
     profileId: string;
     material: PosterMaterial;
@@ -231,56 +324,42 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
     onPosted: (log: PosterLog, isTimeline: boolean) => Promise<void>;
     onStatus: (text: string) => void;
     cancelled: () => boolean;
-  }): Promise<{ postedCount: number; timelinePosted: boolean; error?: string | undefined }> {
+  }) {
     const queue = [...input.targets];
-    let postedCount = 0;
-    let timelinePosted = false;
-    let currentIsTimeline = false;
-    const targetErrors: string[] = [];
-    const files = input.material.localFilePath ? [input.material.localFilePath] : [];
-    try {
-      await this.posterBrowser.runProfileWorker(
-        input.profileId,
-        files,
-        {
-          maxConcurrentProfiles: 1,
-          maxPostsPerAccount: Math.max(queue.length + 2, 20),
-          materialsPerGroup: 1,
-        },
-        {
-          runId: randomUUID(),
-          cancelled: input.cancelled,
-          status: input.onStatus,
-          claimNextTask: async () => {
-            const next = queue.shift();
-            if (!next) return null;
-            currentIsTimeline = next.id === PAGE_TIMELINE_SYNTHETIC_GROUP_ID;
-            return { group: next, material: input.material };
-          },
-          returnTaskOnRestriction: () => {},
-          onTargetError: (_groupId, reason) => {
-            if (reason.trim()) targetErrors.push(reason.trim());
-          },
-          onTaskPosted: async (log) => {
-            if (currentIsTimeline) timelinePosted = true;
-            else postedCount++;
-            await input.onPosted(log, currentIsTimeline);
-          },
-          canContinueAccount: async () => queue.length > 0 && !input.cancelled(),
-        },
-      );
-      return {
-        postedCount,
-        timelinePosted,
-        ...(targetErrors.length > 0 ? { error: targetErrors[0] } : {}),
-      };
-    } catch (err) {
-      return {
-        postedCount,
-        timelinePosted,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
+    return this.runBridgePosterPool({
+      profileId: input.profileId,
+      files: input.material.localFilePath ? [input.material.localFilePath] : [],
+      maxPosts: Math.max(queue.length + 2, 20),
+      claimNext: async () => {
+        const next = queue.shift();
+        return next ? { group: next, material: input.material } : null;
+      },
+      onPosted: (log, _mat, isTimeline) => input.onPosted(log, isTimeline),
+      onStatus: input.onStatus,
+      cancelled: input.cancelled,
+    });
+  }
+  async publishManualWorkPool(input: {
+    profileId: string;
+    files: string[];
+    claimNextTask: () => Promise<{ group: BumperTarget; material: PosterMaterial } | null>;
+    requeueTask: (group: BumperTarget, material: PosterMaterial) => void;
+    onPosted: (log: PosterLog, material: PosterMaterial, isTimeline: boolean) => Promise<void>;
+    onTargetError?: (groupId: string, material: PosterMaterial, reason: string) => void;
+    onStatus: (text: string) => void;
+    cancelled: () => boolean;
+  }) {
+    return this.runBridgePosterPool({
+      profileId: input.profileId,
+      files: input.files,
+      maxPosts: 500,
+      claimNext: input.claimNextTask,
+      requeue: input.requeueTask,
+      onPosted: input.onPosted,
+      onTargetError: input.onTargetError,
+      onStatus: input.onStatus,
+      cancelled: input.cancelled,
+    });
   }
   private async settleBumperOperation(
     activeConn: BumperConn,
@@ -317,18 +396,22 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
     profileId: string;
     posts: DirectPostBumpItem[];
     settings: BumperSettings;
-    pageSettings?: BumperSettings;
     groupBumpMode?: SheetGroupBumpMode;
     groupFallbackToDirect?: boolean;
     pageBumpMode?: SheetPageBumpMode;
     pageFallbackToDirect?: boolean;
     commentPool: string[];
-    pageCommentPool?: string[];
-    useSeparatePageComments?: boolean;
     resolveLiveConfig?: () => Promise<LiveDirectBumpConfig | null>;
     onPostBumped: (result: DirectPostBumpResult) => Promise<void>;
+    onPostSkipped?:
+      ((info: { postCode: string; reason: string }) => Promise<void> | void) | undefined;
+    onAccountAbnormal?:
+      | ((
+          state: 'logged-out' | 'verification' | 'restricted',
+          reason: string,
+        ) => Promise<void> | void)
+      | undefined;
     onCommentConsumed?: ((comment: string) => Promise<void>) | undefined;
-    onPageCommentConsumed?: ((comment: string) => Promise<void>) | undefined;
     onStatus: (text: string) => void;
     cancelled: () => boolean;
   }): Promise<DirectPostBumpResult[]> {
@@ -372,18 +455,19 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
           customCloseConnection: (c) => closeBumperConnection(c),
         },
         async (lease) => {
-          const activeConn = lease.connection;
-          const page = lease.page;
+          const getConn = () => lease.connection;
+          const getPage = () => lease.page;
           const accountId = lease.accountId;
           const leaseGuard = lease.guard;
           const assertIdentity = async () => {
             const deadline = Date.now() + 12_000;
             for (;;) {
               leaseGuard();
-              let st = await readGroupInvitationState(page, leaseGuard);
+              const curPage = getPage();
+              let st = await readGroupInvitationState(curPage, leaseGuard);
               if (st.verificationRequired) {
-                await dismissFeatureInterventionDialogIfPresent(page, leaseGuard);
-                st = await readGroupInvitationState(page, leaseGuard);
+                await dismissFeatureInterventionDialogIfPresent(curPage, leaseGuard);
+                st = await readGroupInvitationState(getPage(), leaseGuard);
               }
               if (st.verificationRequired) throw new Error('受限 · 需要手机验证或操作受限');
               if (st.accountId !== null && st.accountId !== accountId)
@@ -397,7 +481,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
             purpose: string,
             actionDigestData: Record<string, unknown>,
           ): Promise<Binding> => {
-            const ctx = await activeConn.context(accountId);
+            const ctx = await getConn().context(accountId);
             if (!ctx) throw new Error('账号控制上下文已失效');
             return {
               ...ctx,
@@ -423,22 +507,17 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
             });
             let succeeded = false;
             try {
-              const res = await activeConn.execute<T>(binding, work, assertIdentity, () =>
-                closeBumperConnection(activeConn),
+              const res = await getConn().execute<T>(binding, work, assertIdentity, () =>
+                closeBumperConnection(getConn()),
               );
               succeeded = true;
               return res.value;
             } finally {
-              await this.settleBumperOperation(
-                activeConn,
+              await this.settleBumperOperation(getConn(), binding, succeeded, (settledOutcome) => ({
                 binding,
-                succeeded,
-                (settledOutcome) => ({
-                  binding,
-                  label,
-                  settledOutcome,
-                }),
-              );
+                label,
+                settledOutcome,
+              }));
             }
           };
           const runBoundOperation = async <
@@ -479,45 +558,47 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                 ...(opts.commentText !== undefined ? { commentText: opts.commentText } : {}),
               });
               native.bindOperation(opBinding.operationId);
-              await activeConn.execute(
+              await getConn().execute(
                 opBinding,
                 async () => {
                   applied = await opts.run(native);
                   return applied;
                 },
                 assertIdentity,
-                () => closeBumperConnection(activeConn),
+                () => closeBumperConnection(getConn()),
               );
               return applied;
             } finally {
               await native.close();
               if (opBinding) {
                 const resolved = opBinding;
-                await this.settleBumperOperation(activeConn, resolved, applied, (outcome) =>
+                await this.settleBumperOperation(getConn(), resolved, applied, (outcome) =>
                   opts.makeEvidence(resolved, applied, outcome),
                 );
               }
             }
           };
-          const [groupTodayMap, pageTodayMap] = await Promise.all([
-            Promise.resolve(this.bumperRepo.todayCounts('group')).catch(
-              () => ({}) as Record<string, number>,
-            ),
-            Promise.resolve(this.bumperRepo.todayCounts('page')).catch(
-              () => ({}) as Record<string, number>,
-            ),
-          ]);
-          let todayGroupUsed = groupTodayMap[input.profileId] ?? 0;
-          let todayPageUsed = pageTodayMap[input.profileId] ?? 0;
           let cachedIsPageIdentity: boolean | null = null;
           let storyShareLimitReached = false;
+          let lastBumpRiskReason: string | null = null;
+          const checkBumpRiskLimit = async (): Promise<string | null> => {
+            if (!this.checkDailyRiskLimit) return null;
+            const risk = await Promise.resolve(
+              this.checkDailyRiskLimit(input.profileId, 'bump'),
+            ).catch(() => ({ allowed: true as const, reason: undefined }));
+            if (risk.allowed) return null;
+            lastBumpRiskReason = risk.reason ?? '今日已达浏览器安全日限额，自动跳过保护';
+            return lastBumpRiskReason;
+          };
           const checkStoryShareAllowed = async (
             postId: string,
             groupId: string,
           ): Promise<boolean> => {
             if (storyShareLimitReached) return false;
             if (cachedIsPageIdentity === null)
-              cachedIsPageIdentity = await isActingAsFacebookPageIdentity(page).catch(() => false);
+              cachedIsPageIdentity = await isActingAsFacebookPageIdentity(getPage()).catch(
+                () => false,
+              );
             if (cachedIsPageIdentity) {
               devDiag.record({
                 level: 'INFO',
@@ -557,22 +638,16 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
             return true;
           };
           let liveDisabled = false;
-          let liveGroupSettings = input.settings;
-          let livePageSettings = input.pageSettings ?? input.settings;
+          let liveSettings = input.settings;
           let liveGroupBumpMode = input.groupBumpMode ?? 'time_sort';
           let liveGroupFallback = input.groupFallbackToDirect !== false;
           let livePageBumpMode = input.pageBumpMode ?? 'page_timeline';
           let livePageFallback = input.pageFallbackToDirect !== false;
-          let liveUseSeparatePageComments = Boolean(input.useSeparatePageComments);
           let liveIsPostStillNeeded:
             | ((postCode: string, postKind: 'group' | 'page') => Promise<boolean> | boolean)
             | undefined;
-          let availableGroupComments = [...input.commentPool];
-          let availablePageComments = liveUseSeparatePageComments
-            ? [...(input.pageCommentPool ?? [])]
-            : availableGroupComments;
-          let lastSyncedGroupPoolKey = JSON.stringify(input.commentPool);
-          let lastSyncedPagePoolKey = JSON.stringify(input.pageCommentPool ?? input.commentPool);
+          let availableComments = [...input.commentPool];
+          let lastSyncedPoolKey = JSON.stringify(input.commentPool);
           const refreshLiveConfig = async (): Promise<boolean> => {
             if (!input.resolveLiveConfig) return !liveDisabled;
             const live = await input.resolveLiveConfig().catch(() => null);
@@ -581,29 +656,16 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
               liveDisabled = true;
               return false;
             }
-            liveGroupSettings = live.settings;
-            livePageSettings = live.pageSettings;
+            liveSettings = live.settings;
             liveGroupBumpMode = live.groupBumpMode;
             liveGroupFallback = live.groupFallbackToDirect;
             livePageBumpMode = live.pageBumpMode;
             livePageFallback = live.pageFallbackToDirect;
-            liveUseSeparatePageComments = live.useSeparatePageComments;
             liveIsPostStillNeeded = live.isPostStillNeeded;
-            const nextGroupKey = JSON.stringify(live.commentPool);
-            if (nextGroupKey !== lastSyncedGroupPoolKey) {
-              lastSyncedGroupPoolKey = nextGroupKey;
-              availableGroupComments = [...live.commentPool];
-              if (!liveUseSeparatePageComments) availablePageComments = availableGroupComments;
-            }
-            const rawPagePool = liveUseSeparatePageComments
-              ? live.pageCommentPool
-              : live.commentPool;
-            const nextPageKey = JSON.stringify(rawPagePool);
-            if (nextPageKey !== lastSyncedPagePoolKey) {
-              lastSyncedPagePoolKey = nextPageKey;
-              availablePageComments = liveUseSeparatePageComments
-                ? [...live.pageCommentPool]
-                : availableGroupComments;
+            const nextKey = JSON.stringify(live.commentPool);
+            if (nextKey !== lastSyncedPoolKey) {
+              lastSyncedPoolKey = nextKey;
+              availableComments = [...live.commentPool];
             }
             return true;
           };
@@ -634,10 +696,10 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
             pageId?: string;
             targetPostId?: string;
           }) => {
-            let surface = await readGroupBumper(page, opts);
+            let surface = await readGroupBumper(getPage(), opts);
             if (surface.restricted && !surface.restrictionReason) {
-              await dismissFeatureInterventionDialogIfPresent(page, guard);
-              surface = await readGroupBumper(page, opts);
+              await dismissFeatureInterventionDialogIfPresent(getPage(), guard);
+              surface = await readGroupBumper(getPage(), opts);
             }
             if (surface.restricted)
               throw new Error(`受限 · ${surface.restrictionReason ?? '账号操作受限'}`);
@@ -652,11 +714,8 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
           }): Promise<'done' | 'daily_limit'> => {
             const { item, postKind, effectiveGroupId, onCommentConsumed } = opts;
             if (!(await refreshLiveConfig())) return 'daily_limit';
-            const effSettings = postKind === 'page' ? livePageSettings : liveGroupSettings;
-            const comments =
-              postKind === 'page' && liveUseSeparatePageComments
-                ? availablePageComments
-                : availableGroupComments;
+            const effSettings = liveSettings;
+            const comments = availableComments;
             if (liveIsPostStillNeeded) {
               const needed = await Promise.resolve(
                 liveIsPostStillNeeded(item.postCode, postKind),
@@ -666,10 +725,9 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                 return 'done';
               }
             }
-            const dailyLimit = Math.max(1, effSettings.dailyMaxLikesPerAccount);
-            const usedBefore = postKind === 'page' ? todayPageUsed : todayGroupUsed;
-            if (usedBefore >= dailyLimit) {
-              results.push(skippedBumpResult(item, `今日已达单号顶贴上限 (${dailyLimit})`));
+            const riskMsg = await checkBumpRiskLimit();
+            if (riskMsg) {
+              results.push(skippedBumpResult(item, riskMsg));
               return 'daily_limit';
             }
             const anchor =
@@ -678,7 +736,9 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
               opts.initialPost.commentButtonCSS ??
               opts.initialPost.commentCSS;
             if (anchor) {
-              await revealBumperControlIfNeeded(page.locator(anchor).first(), 1).catch(() => {});
+              await revealBumperControlIfNeeded(getPage().locator(anchor).first(), 1).catch(
+                () => {},
+              );
             }
             await randomWait(2200, 4000);
             const numericTargetPostId = /^\d+$/.test(opts.initialPost.postId)
@@ -694,7 +754,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
               refreshedSurface?.posts.find((p) => p.postId === opts.initialPost.postId) ??
               opts.initialPost;
             if (!post.liked && post.reactionState === 'unknown' && post.feedbackId) {
-              const freshState = await readBumperReactionFromServer(page, {
+              const freshState = await readBumperReactionFromServer(getPage(), {
                 actorId: accountId,
                 postId: post.postId,
                 feedbackId: post.feedbackId,
@@ -735,7 +795,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                 item,
                 postId: targetPost.postId,
                 createNative: () =>
-                  observeBumperGraphql(page, {
+                  observeBumperGraphql(getPage(), {
                     actorId: accountId,
                     feedbackId: targetPost.feedbackId ?? '',
                     kind: 'like',
@@ -745,14 +805,15 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                   }),
                 makeEvidence: (binding, applied, outcome) => ({ binding, liked: applied, outcome }),
                 run: async (native) => {
-                  await revealBumperControlIfNeeded(page.locator(likeSelector).first(), 1).catch(
-                    () => {},
-                  );
+                  await revealBumperControlIfNeeded(
+                    getPage().locator(likeSelector).first(),
+                    1,
+                  ).catch(() => {});
                   let clickSelector = likeSelector;
                   if (selectedReaction !== 'like') {
                     const hover = async () => {
                       guard();
-                      await page.locator(likeSelector).first().hover({ timeout: 3000 });
+                      await getPage().locator(likeSelector).first().hover({ timeout: 3000 });
                     };
                     await hover().catch(() => {});
                     const deadline = Date.now() + 1800;
@@ -760,7 +821,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                     let rehovered = false;
                     while (Date.now() < deadline) {
                       guard();
-                      targetBtn = await page
+                      targetBtn = await getPage()
                         .evaluate(projectBumperReactionTarget, {
                           postId: targetPost.postId,
                           feedbackId: targetPost.feedbackId ?? '',
@@ -781,12 +842,12 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                       native.setExpectedReactionId(activeReactionId);
                     }
                   }
-                  const loc = page.locator(clickSelector).first();
+                  const loc = getPage().locator(clickSelector).first();
                   await loc.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
                   await loc.click({ timeout: 4000 });
                   let ok = await waitNativeConfirm(native, 8000, '受限 · 账号点赞被限制');
                   if (!ok && targetPost.feedbackId) {
-                    const fresh = await readBumperReactionFromServer(page, {
+                    const fresh = await readBumperReactionFromServer(getPage(), {
                       actorId: accountId,
                       postId: targetPost.postId,
                       feedbackId: targetPost.feedbackId,
@@ -802,7 +863,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
               if (!post.commentCSS && post.commentButtonCSS) {
                 const btnSel = post.commentButtonCSS;
                 await execSetup('展开评论', 'setup_expand_comment', async () => {
-                  const btn = page.locator(btnSel).first();
+                  const btn = getPage().locator(btnSel).first();
                   await revealBumperControlIfNeeded(btn, 1).catch(() => {});
                   await btn.click({ timeout: 4000 });
                   await wait(800);
@@ -825,9 +886,10 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                   commentText: commentValue,
                   preAct: async () => {
                     await execSetup('填写评论', 'setup_fill_comment', async () => {
+                      const curPage = getPage();
                       await typeBumperComment(
-                        page,
-                        page.locator(editorCss).first(),
+                        curPage,
+                        curPage.locator(editorCss).first(),
                         commentValue,
                         1,
                         guard,
@@ -836,7 +898,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                     });
                   },
                   createNative: () =>
-                    observeBumperGraphql(page, {
+                    observeBumperGraphql(getPage(), {
                       actorId: accountId,
                       feedbackId: refreshedPost?.feedbackId ?? post.feedbackId ?? '',
                       kind: 'comment',
@@ -850,12 +912,12 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                     outcome,
                   }),
                   run: async (native) => {
-                    await page.locator(editorCss).first().press('Enter', { timeout: 4000 });
+                    await getPage().locator(editorCss).first().press('Enter', { timeout: 4000 });
                     if (await waitNativeConfirm(native, 10_000, '受限 · 账号评论被限制'))
                       return true;
                     await native.waitForEvidence(2000, guard);
                     if (native.confirmed()) return true;
-                    const readBack = await readGroupBumper(page, readOpts).catch(() => null);
+                    const readBack = await readGroupBumper(getPage(), readOpts).catch(() => null);
                     const rbPost = readBack?.posts.find((p) => p.postId === post.postId);
                     const expectedNorm = normalizeBumperComment(commentValue);
                     return Boolean(
@@ -881,7 +943,9 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                 .then((s) => s.posts.find((p) => p.postId === post.postId) ?? post)
                 .catch(() => post);
               if (!sharePost.shareCSS && anchor) {
-                await revealBumperControlIfNeeded(page.locator(anchor).first(), 1).catch(() => {});
+                await revealBumperControlIfNeeded(getPage().locator(anchor).first(), 1).catch(
+                  () => {},
+                );
                 await randomWait(400, 700);
                 sharePost = await readSurfaceSafe(readOpts)
                   .then((s) => s.posts.find((p) => p.postId === post.postId) ?? sharePost)
@@ -892,13 +956,13 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                 let storyButtonReady = false;
                 try {
                   await execSetup('打开分享弹窗', 'setup_navigate', async () => {
-                    const btn = page.locator(shareBtnCss).first();
+                    const btn = getPage().locator(shareBtnCss).first();
                     await revealBumperControlIfNeeded(btn, 1).catch(() => {});
                     await btn.click({ timeout: 4000 });
                     const openEnd = Date.now() + 4500;
                     while (Date.now() < openEnd) {
                       guard();
-                      const dlg = await readBumperShareDialog(page).catch(() => null);
+                      const dlg = await readBumperShareDialog(getPage()).catch(() => null);
                       if (dlg?.restricted) throw new Error('受限 · 账号分享功能被 Facebook 限制');
                       if (dlg?.open && dlg.storyButtonCSS) {
                         storyButtonReady = true;
@@ -906,7 +970,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                       }
                       await wait(200);
                     }
-                    const finalDlg = await readBumperShareDialog(page).catch(() => null);
+                    const finalDlg = await readBumperShareDialog(getPage()).catch(() => null);
                     storyButtonReady = Boolean(finalDlg?.open && finalDlg.storyButtonCSS);
                     return storyButtonReady;
                   });
@@ -920,7 +984,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                       item,
                       postId: post.postId,
                       createNative: () =>
-                        observeBumperStoryShareGraphql(page, {
+                        observeBumperStoryShareGraphql(getPage(), {
                           actorId: accountId,
                           postId: post.postId,
                           feedbackId: sharePost.feedbackId ?? post.feedbackId ?? undefined,
@@ -932,15 +996,18 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                         outcome,
                       }),
                       run: async (native) => {
-                        const dlg = await readBumperShareDialog(page);
+                        const dlg = await readBumperShareDialog(getPage());
                         if (dlg.restricted) throw new Error('受限 · 账号分享功能被 Facebook 限制');
                         if (!dlg.open || !dlg.storyButtonCSS) return false;
-                        await page.locator(dlg.storyButtonCSS).first().click({ timeout: 4000 });
+                        await getPage()
+                          .locator(dlg.storyButtonCSS)
+                          .first()
+                          .click({ timeout: 4000 });
                         const checkDone = async () => {
                           if (native.restricted())
                             throw new Error('受限 · 账号分享功能被 Facebook 限制');
                           if (native.failed()) return false;
-                          const d = await readBumperShareDialog(page).catch(() => null);
+                          const d = await readBumperShareDialog(getPage()).catch(() => null);
                           if (d?.restricted) throw new Error('受限 · 账号分享功能被 Facebook 限制');
                           return Boolean(
                             native.confirmed() ||
@@ -960,16 +1027,18 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                     });
                   }
                 } finally {
-                  const openDlg = await readBumperShareDialog(page).catch(() => null);
+                  const openDlg = await readBumperShareDialog(getPage()).catch(() => null);
                   if (openDlg?.open) {
                     if (openDlg.closeButtonCSS) {
-                      await page
+                      await getPage()
                         .locator(openDlg.closeButtonCSS)
                         .first()
                         .click({ timeout: 2000 })
                         .catch(() => {});
                     } else {
-                      await page.keyboard.press('Escape').catch(() => {});
+                      await getPage()
+                        .keyboard.press('Escape')
+                        .catch(() => {});
                     }
                   }
                 }
@@ -987,8 +1056,6 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
             };
             results.push(postRes);
             if (bumped) {
-              if (postKind === 'page') todayPageUsed++;
-              else todayGroupUsed++;
               await this.bumperRepo.record({
                 id: randomUUID(),
                 profileId: input.profileId,
@@ -1010,13 +1077,41 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
             await randomWait(2500, 4500);
             return 'done';
           };
+          const pushSkipped = async (
+            item: DirectPostBumpItem,
+            reason: string,
+            notify = /贴文已失效|未匹配|内容不可用|无法查看|不可用|已删除|content_unavailable/i.test(
+              reason,
+            ),
+          ) => {
+            results.push(skippedBumpResult(item, reason));
+            if (notify && input.onPostSkipped) {
+              await Promise.resolve(input.onPostSkipped({ postCode: item.postCode, reason })).catch(
+                () => {},
+              );
+            }
+          };
+          const checkAbnormalRedirect = async (): Promise<string> => {
+            const curPage = getPage();
+            const url = curPage.url();
+            const pathname = new URL(url).pathname;
+            if (/^\/(?:login|checkpoint)(?:\/|\.php|$)/i.test(pathname)) {
+              await kernel
+                .observeExternalPageAccount?.(input.profileId, curPage, null)
+                ?.catch(() => {});
+              const st = /^\/checkpoint/i.test(pathname) ? 'verification' : 'logged-out';
+              const msg = '受限 · 账号被重定向至登录或验证页';
+              await Promise.resolve(input.onAccountAbnormal?.(st, msg)).catch(() => {});
+              throw new Error(msg);
+            }
+            return url;
+          };
           const bumpSingleDirectItem = async (
             item: DirectPostBumpItem,
             postKind: 'group' | 'page',
             onCommentConsumed?: (comment: string) => Promise<void>,
           ): Promise<'done' | 'daily_limit'> => {
             if (!(await refreshLiveConfig())) return 'daily_limit';
-            const effSettings = postKind === 'page' ? livePageSettings : liveGroupSettings;
             if (liveIsPostStillNeeded) {
               const needed = await Promise.resolve(
                 liveIsPostStillNeeded(item.postCode, postKind),
@@ -1026,21 +1121,19 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                 return 'done';
               }
             }
-            const dailyLimit = Math.max(1, effSettings.dailyMaxLikesPerAccount);
-            const usedBefore = postKind === 'page' ? todayPageUsed : todayGroupUsed;
-            if (usedBefore >= dailyLimit) {
-              results.push(skippedBumpResult(item, `今日已达单号顶贴上限 (${dailyLimit})`));
+            const riskMsg = await checkBumpRiskLimit();
+            if (riskMsg) {
+              results.push(skippedBumpResult(item, riskMsg));
               return 'daily_limit';
             }
             input.onStatus(`正在打开贴文 · ${item.postCode}`);
             await execSetup('打开目标贴文', 'setup_navigate', async () => {
-              await page.goto(item.postUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-              return page.url();
+              const curPage = getPage();
+              await curPage.goto(item.postUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+              return curPage.url();
             });
             await randomWait(2000, 2500);
-            const currentUrl = page.url();
-            if (/\/(?:login|checkpoint)(?:\/|\.php|$)/i.test(new URL(currentUrl).pathname))
-              throw new Error('受限 · 账号被重定向至登录或验证页');
+            const currentUrl = await checkAbnormalRedirect();
             const effectiveGroupId = resolveItemGroupId(item);
             const expectedPostId =
               item.postId ||
@@ -1059,13 +1152,23 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
               expectedPostId ?? extractFacebookPostIdFromUrl(currentUrl) ?? undefined;
             const post = matchPostInSurface(surface.posts, resolvedPostId, currentUrlIsDirectPost);
             if (!post) {
-              results.push(
-                skippedBumpResult(
-                  item,
-                  currentUrlIsDirectPost
+              const unavailable =
+                currentUrlIsDirectPost &&
+                (await getPage()
+                  .evaluate(() =>
+                    /此内容目前无法查看|内容目前无法查看|this content isn't available/i.test(
+                      document.body?.innerText ?? '',
+                    ),
+                  )
+                  .catch(() => false));
+              await pushSkipped(
+                item,
+                unavailable
+                  ? '内容不可用（此内容目前无法查看）'
+                  : currentUrlIsDirectPost
                     ? '目标贴文未匹配或无权限访问（已跳过防误顶）'
                     : '贴文已失效或跳转至主页流（已跳过防误顶）',
-                ),
+                true,
               );
               return 'done';
             }
@@ -1089,18 +1192,20 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
             let hitDailyLimit = false;
             input.onStatus(opts.statusLabel);
             await execSetup('打开目标主页', 'setup_navigate', async () => {
-              await page.goto(opts.bucketUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-              return page.url();
+              const curPage = getPage();
+              await curPage.goto(opts.bucketUrl, {
+                waitUntil: 'domcontentloaded',
+                timeout: 30_000,
+              });
+              return curPage.url();
             });
             await randomWait(2000, 2600);
-            const currentPath = new URL(page.url()).pathname;
-            if (/^\/(?:login|checkpoint)(?:\/|\.php|$)/i.test(currentPath))
-              throw new Error('受限 · 账号被重定向至登录或验证页');
+            await checkAbnormalRedirect();
             for (let frame = 0; frame < 12 && remaining.length > 0; frame++) {
               guard();
               if (liveDisabled) break;
               if (frame > 0) {
-                await page
+                await getPage()
                   .evaluate(() =>
                     window.scrollBy({
                       top: 680 + Math.floor(Math.random() * 440),
@@ -1140,12 +1245,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                   }
                 } catch (err) {
                   if (isFatalBumpError(err)) throw err;
-                  results.push(
-                    skippedBumpResult(
-                      item,
-                      (err instanceof Error ? err.message : String(err)).slice(0, 80),
-                    ),
-                  );
+                  await pushSkipped(item, formatReadableErrorReason(err, 80) || '顶贴异常');
                 }
               }
               if (hitDailyLimit || liveDisabled) break;
@@ -1212,10 +1312,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
             guard();
             if (!(await refreshLiveConfig())) break;
             const isPage = bucket.postKind === 'page';
-            const effSettings = isPage ? livePageSettings : liveGroupSettings;
-            const onCommentConsumed = isPage
-              ? (input.onPageCommentConsumed ?? input.onCommentConsumed)
-              : input.onCommentConsumed;
+            const onCommentConsumed = input.onCommentConsumed;
             const fallbackEnabled = isPage ? livePageFallback : liveGroupFallback;
             const canScanFeed = isPage
               ? livePageBumpMode === 'page_timeline' &&
@@ -1275,10 +1372,8 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                 } catch (scanErr) {
                   if (isFatalBumpError(scanErr)) throw scanErr;
                   if (!fallbackEnabled) {
-                    const reason = (
-                      scanErr instanceof Error ? scanErr.message : String(scanErr)
-                    ).slice(0, 80);
-                    for (const left of target.items) results.push(skippedBumpResult(left, reason));
+                    const reason = formatReadableErrorReason(scanErr, 80) || '浏览异常';
+                    for (const left of target.items) await pushSkipped(left, reason);
                   } else {
                     nextFallback.push(...target.items);
                   }
@@ -1291,7 +1386,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                   results.push(
                     skippedBumpResult(
                       left,
-                      `今日已达单号顶贴上限 (${Math.max(1, effSettings.dailyMaxLikesPerAccount)})`,
+                      lastBumpRiskReason ?? '今日已达浏览器安全日限额，自动跳过保护',
                     ),
                   );
                 }
@@ -1319,12 +1414,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
                 if (outcome === 'daily_limit' || liveDisabled) break;
               } catch (err) {
                 if (isFatalBumpError(err)) throw err;
-                results.push(
-                  skippedBumpResult(
-                    item,
-                    (err instanceof Error ? err.message : String(err)).slice(0, 80),
-                  ),
-                );
+                await pushSkipped(item, formatReadableErrorReason(err, 80) || '顶贴异常');
               }
             }
             if (liveDisabled) break;
@@ -1341,7 +1431,7 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
             };
             const spaExecOp: SpaNavExecOp = (label, work) =>
               execSetup(label, 'setup_navigate', work);
-            await returnToHomeSmoothly(spaExecOp, page, spaGuard, ac.signal, {
+            await returnToHomeSmoothly(spaExecOp, getPage, spaGuard, ac.signal, {
               fallbackUrl: 'https://www.facebook.com/',
             }).catch(() => {});
           }
@@ -1369,5 +1459,31 @@ export class GoogleSheetsAutomationBridge implements SheetAutomationBridgePort {
         throw new Error('采集浏览器连接已断开');
     };
     return scrapeAuthenticatedPostMetricsInPage({ kernel, peer, guard, posts: input.posts });
+  }
+  async reconcileUncertainSchedule(input: {
+    carrier: 'browser' | 'bluestacks';
+    executorId: string;
+    pageId: string;
+    pageName: string;
+    caption: string;
+    targets: ScheduleReconcileTargetInput[];
+    signal?: AbortSignal;
+  }): Promise<ScheduleReconcileTargetResult[]> {
+    if (input.carrier !== 'browser') {
+      return input.targets.map((t) => ({
+        isTimeline: t.isTimeline,
+        groupId: t.groupId,
+        verdict: 'unconfirmed',
+      }));
+    }
+    return reconcileUncertainScheduleInChrome({
+      core: this.core,
+      kernel: this.getKernel(),
+      profileId: input.executorId,
+      pageId: input.pageId,
+      caption: input.caption,
+      targets: input.targets,
+      signal: input.signal,
+    });
   }
 }

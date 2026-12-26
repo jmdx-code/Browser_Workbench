@@ -1,6 +1,8 @@
 import type {
   BluestacksBumperRunnerPort,
   BsDirectPostInput,
+  BsDirectPostsOptions,
+  BsPostDone,
 } from '../application/bluestacks/bs-types.js';
 import type { CompatibleRepository } from '../domain/persistence.js';
 import {
@@ -45,6 +47,7 @@ import {
   type BluestacksTargetAvatarUpdater,
 } from './bluestacks-bumper-runner/bumper-bar-actions.js';
 import {
+  assertBumperScreenHealthy,
   buildGroupUrl,
   buildPlaceholderTarget,
   decodeGroupIdFromUrl,
@@ -100,15 +103,23 @@ export class BluestacksGroupBumperRunner {
     postClaims: this.postClaims,
     commentClaims: this.commentClaims,
   });
-  runDirectPosts: NonNullable<BluestacksBumperRunnerPort['runDirectPosts']> = async (
-    instanceId,
-    posts,
-    settings,
-    commentPool,
-    signal,
-    callbacks,
-    options,
-  ) => {
+  runDirectPosts = async (
+    instanceId: string,
+    posts: ReadonlyArray<BsDirectPostInput>,
+    settings: BumperSettings,
+    commentPool: readonly string[],
+    signal: AbortSignal,
+    callbacks: {
+      status(text: string): void;
+      onPostDone?: (res: BsPostDone) => void | Promise<void>;
+      onPostSkipped?: (info: {
+        postCode: string;
+        postId: string;
+        reason: string;
+      }) => Promise<void> | void;
+    },
+    options?: BsDirectPostsOptions,
+  ): Promise<{ bumped: number; attempted: number }> => {
     const ctx = this.context();
     const { status } = callbacks;
     status('正在校验蓝蝶账号与连接…');
@@ -122,23 +133,15 @@ export class BluestacksGroupBumperRunner {
       liveDisabled = false,
       lastMediaSound: boolean | null = null;
     const stoppedMode = new Set<BumperScope>();
-    let liveGroupSettings = settings;
-    let livePageSettings = options?.pageSettings ?? settings;
+    let liveSettings = settings;
     let liveGroupBumpMode = options?.groupBumpMode ?? 'time_sort';
     let liveGroupFallback = options?.groupFallbackToDirect !== false;
     let livePageBumpMode = options?.pageBumpMode ?? 'page_timeline';
     let livePageFallback = options?.pageFallbackToDirect !== false;
-    let liveUseSeparatePageComments = Boolean(
-      options?.useSeparatePageComments && options.pageCommentPool,
-    );
     let liveIsPostStillNeeded:
       ((postCode: string, postKind: 'group' | 'page') => Promise<boolean> | boolean) | undefined;
-    let localGroupComments = [...commentPool];
-    let localPageComments = liveUseSeparatePageComments
-      ? [...(options?.pageCommentPool ?? [])]
-      : localGroupComments;
-    let lastSyncedGroupPoolKey = JSON.stringify(commentPool);
-    let lastSyncedPagePoolKey = JSON.stringify(options?.pageCommentPool ?? commentPool);
+    let localComments = [...commentPool];
+    let lastSyncedPoolKey = JSON.stringify(commentPool);
     const knownPageById = new Map<string, BumperTarget>();
     for (const p of options?.knownPages ?? []) {
       const k = p.id.trim().toLowerCase();
@@ -167,40 +170,22 @@ export class BluestacksGroupBumperRunner {
         liveDisabled = true;
         return false;
       }
-      liveGroupSettings = live.settings;
-      livePageSettings = live.pageSettings;
+      liveSettings = live.settings;
       liveGroupBumpMode = live.groupBumpMode;
       liveGroupFallback = live.groupFallbackToDirect;
       livePageBumpMode = live.pageBumpMode;
       livePageFallback = live.pageFallbackToDirect;
-      liveUseSeparatePageComments = live.useSeparatePageComments;
       liveIsPostStillNeeded = live.isPostStillNeeded;
-      const nextGroupKey = JSON.stringify(live.commentPool);
-      if (nextGroupKey !== lastSyncedGroupPoolKey) {
-        lastSyncedGroupPoolKey = nextGroupKey;
-        localGroupComments = [...live.commentPool];
-        if (!liveUseSeparatePageComments) localPageComments = localGroupComments;
-      }
-      const rawPagePool = liveUseSeparatePageComments ? live.pageCommentPool : live.commentPool;
-      const nextPageKey = JSON.stringify(rawPagePool);
-      if (
-        nextPageKey !== lastSyncedPagePoolKey ||
-        (!liveUseSeparatePageComments && nextGroupKey === lastSyncedGroupPoolKey)
-      ) {
-        lastSyncedPagePoolKey = nextPageKey;
-        localPageComments = liveUseSeparatePageComments
-          ? [...live.pageCommentPool]
-          : localGroupComments;
+      const nextKey = JSON.stringify(live.commentPool);
+      if (nextKey !== lastSyncedPoolKey) {
+        lastSyncedPoolKey = nextKey;
+        localComments = [...live.commentPool];
       }
       return true;
     };
-    const activeSettingsFor = (mode: BumperScope): BumperSettings =>
-      mode === 'page' ? livePageSettings : liveGroupSettings;
-    const activeCommentsFor = (mode: BumperScope): string[] =>
-      mode === 'page' && liveUseSeparatePageComments ? localPageComments : localGroupComments;
     const shareState: StoryShareState = {
       enabled: inst.identityType !== 'page',
-      probability: liveGroupSettings.shareToStoryProbability ?? 0,
+      probability: liveSettings.shareToStoryProbability ?? 0,
       limitHit: false,
     };
     const syncSoundFor = async (effSettings: BumperSettings) => {
@@ -211,10 +196,7 @@ export class BluestacksGroupBumperRunner {
       }
       return wantSound;
     };
-    const checkPostEligible = async (
-      item: PreparedDirectPost,
-      effSettings: BumperSettings,
-    ): Promise<boolean> => {
+    const checkPostEligible = async (item: PreparedDirectPost): Promise<boolean> => {
       if (liveDisabled || stoppedMode.has(item.sourceMode)) return false;
       if (liveIsPostStillNeeded) {
         const postKey = item.post.postCode || item.normalizedPostId;
@@ -230,11 +212,6 @@ export class BluestacksGroupBumperRunner {
         Date.now(),
         item.sourceMode,
       );
-      if (q.today >= effSettings.dailyMaxLikesPerAccount) {
-        status(`今日顶贴已达上限 (${q.today}/${effSettings.dailyMaxLikesPerAccount})`);
-        stoppedMode.add(item.sourceMode);
-        return false;
-      }
       if (!q.allowed) {
         if (q.riskLimitReason) {
           status(q.riskLimitReason);
@@ -253,10 +230,8 @@ export class BluestacksGroupBumperRunner {
       headerOnScreen: boolean,
     ): Promise<boolean> => {
       if (!(await refreshLiveConfig())) return false;
-      const effSettings = activeSettingsFor(item.sourceMode);
-      const activeComments = activeCommentsFor(item.sourceMode);
-      const usedPagePool = item.sourceMode === 'page' && liveUseSeparatePageComments;
-      if (!(await checkPostEligible(item, effSettings))) return false;
+      const effSettings = liveSettings;
+      if (!(await checkPostEligible(item))) return false;
       const wantSound = await syncSoundFor(effSettings);
       const res = await performDirectPostBarInteraction({
         ctx,
@@ -273,8 +248,8 @@ export class BluestacksGroupBumperRunner {
         headerBottomY,
         headerOnScreen,
         effSettings,
-        activeComments,
-        usedPagePool,
+        activeComments: localComments,
+        usedPagePool: false,
         shareState,
         wantSound,
         status,
@@ -282,6 +257,15 @@ export class BluestacksGroupBumperRunner {
       });
       if (res.bumped) bumped++;
       return res.acted;
+    };
+    const notifyPostSkipped = async (reason: string, item: PreparedDirectPost) => {
+      await Promise.resolve(
+        callbacks.onPostSkipped?.({
+          postCode: item.post.postCode ?? item.post.postId,
+          postId: item.post.postId || item.normalizedPostId,
+          reason,
+        }),
+      ).catch(() => {});
     };
     const emitDirectSkipped = (
       reason: string,
@@ -308,8 +292,7 @@ export class BluestacksGroupBumperRunner {
         emitDirectSkipped('live_disabled', item, isFallback);
         return;
       }
-      const effSettings = activeSettingsFor(item.sourceMode);
-      if (!(await checkPostEligible(item, effSettings))) {
+      if (!(await checkPostEligible(item))) {
         emitDirectSkipped('not_eligible', item, isFallback);
         return;
       }
@@ -328,17 +311,19 @@ export class BluestacksGroupBumperRunner {
         );
         if (detectHomeTabBar(xml)) {
           emitDirectSkipped('home_tab_bar', item, isFallback);
+          await notifyPostSkipped('home_tab_bar', item);
           return;
         }
         const screenText = await ops
           .ocr(png, makeCanonicalRect(40, 180, 860, 1180))
           .catch(() => '');
         if (
-          /此内容目前无法查看|无法查看此内容|contentisn'?tavailable|内容不可用|贴文已删除|linkmaybebroken/i.test(
+          /此内容目前无法查看|目前無法查看此內容|无法查看此内容|無法查看此內容|contentisn'?tavailable|内容不可用|內容無法使用|贴文已删除|貼文已刪除|linkmaybebroken|連結可能已失效/i.test(
             screenText,
           )
         ) {
           emitDirectSkipped('content_unavailable', item, isFallback);
+          await notifyPostSkipped('content_unavailable', item);
           return;
         }
         let bar = extractActionBars(xml)[0] ?? null;
@@ -347,12 +332,15 @@ export class BluestacksGroupBumperRunner {
           ({ xml, png } = await ops.capture());
           if (detectHomeTabBar(xml)) {
             emitDirectSkipped('home_tab_bar', item, isFallback);
+            await notifyPostSkipped('home_tab_bar', item);
             return;
           }
           bar = extractActionBars(xml)[0] ?? null;
         }
         if (!bar) {
+          await assertBumperScreenHealthy(ctx, ops, inst, xml, png);
           emitDirectSkipped('no_action_bar', item, isFallback);
+          await notifyPostSkipped('no_action_bar', item);
           await ops.captureFailureEvidence?.(
             'bumper-direct-no-bar',
             `直达顶贴未找到操作栏: ${item.post.postId}`,
@@ -548,12 +536,11 @@ export class BluestacksGroupBumperRunner {
     };
     const filterEligibleBucket = async (
       bucket: PreparedDirectPost[],
-      effSettings: BumperSettings,
     ): Promise<PreparedDirectPost[]> => {
       const eligible: PreparedDirectPost[] = [];
       for (const item of bucket) {
         if (liveDisabled || riskStopTriggered || stoppedMode.has(item.sourceMode)) break;
-        if (await checkPostEligible(item, effSettings)) eligible.push(item);
+        if (await checkPostEligible(item)) eligible.push(item);
       }
       return eligible;
     };
@@ -590,7 +577,7 @@ export class BluestacksGroupBumperRunner {
       ops.guard();
       if (!(await refreshLiveConfig())) break;
       if (riskStopTriggered || stoppedMode.has('group')) break;
-      const eligible = await filterEligibleBucket(rawBucket, liveGroupSettings);
+      const eligible = await filterEligibleBucket(rawBucket);
       if (liveDisabled || riskStopTriggered) break;
       if (!eligible.length) continue;
       if (liveGroupBumpMode === 'direct' || groupIdKey === '__direct_group__') {
@@ -604,7 +591,7 @@ export class BluestacksGroupBumperRunner {
       );
       let unfound: PreparedDirectPost[] = eligible;
       try {
-        await syncSoundFor(liveGroupSettings);
+        await syncSoundFor(liveSettings);
         if (liveGroupBumpMode === 'page_group_feed') {
           await enterAndVerifyGroup(ctx, ops, inst, groupTarget, 'page_group_feed', signal, status);
           const byPage = new Map<string, PreparedDirectPost[]>();
@@ -670,7 +657,7 @@ export class BluestacksGroupBumperRunner {
       ops.guard();
       if (!(await refreshLiveConfig())) break;
       if (riskStopTriggered || stoppedMode.has('page')) break;
-      const eligible = await filterEligibleBucket(rawBucket, livePageSettings);
+      const eligible = await filterEligibleBucket(rawBucket);
       if (liveDisabled || riskStopTriggered) break;
       if (!eligible.length) continue;
       if (livePageBumpMode === 'direct' || pageIdKey === '__direct_page__' || pageIdKey === '-') {
@@ -684,7 +671,7 @@ export class BluestacksGroupBumperRunner {
       );
       let unfound: PreparedDirectPost[] = eligible;
       try {
-        await syncSoundFor(livePageSettings);
+        await syncSoundFor(liveSettings);
         const verifiedPage = await enterAndVerifyPage(ctx, ops, inst, pageTarget, signal, status);
         unfound = await scanFeedForBucket(
           eligible,

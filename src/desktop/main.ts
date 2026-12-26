@@ -18,7 +18,7 @@ import { pruneStaleRuntimeBackups } from '../infrastructure/software-update-back
 import { revealLocalFile } from '../infrastructure/local-file-location.js';
 import { productAiWorkspaceDirectory } from '../infrastructure/ai-workspace.js';
 import path from 'node:path';
-import { mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdir, writeFile, readFile, rm, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import {
   defaultBackupDirectory,
@@ -26,6 +26,10 @@ import {
   productExtensionDirectory,
 } from '../infrastructure/paths.js';
 import { DesktopTaskNotification } from '../shared/workspace-preferences.js';
+import {
+  appendStartupDiagnosticLog,
+  superviseControllerStartup,
+} from '../infrastructure/startup-diagnostics.js';
 import { DatabaseSync } from 'node:sqlite';
 import {
   breakawayFromMsixSandboxIfNeeded,
@@ -200,7 +204,21 @@ function handleControllerMessage(service: UtilityProcess, message: unknown): voi
           }),
         OPEN_AI_WORKSPACE_DIRECTORY: () => {
           const target = str('directory').trim() || productAiWorkspaceDirectory();
-          void mkdir(target, { recursive: true }).finally(() => void shell.openPath(target));
+          void mkdir(target, { recursive: true })
+            .then(() => stat(target))
+            .then((s) => {
+              if (s.isDirectory()) void shell.openPath(target);
+            })
+            .catch(() => {});
+        },
+        OPEN_PLUGINS_DIRECTORY: () => {
+          const target = str('directory').trim() || path.join(productDataDirectory(), 'plugins');
+          void mkdir(target, { recursive: true })
+            .then(() => stat(target))
+            .then((s) => {
+              if (s.isDirectory()) void shell.openPath(target);
+            })
+            .catch(() => {});
         },
         REVEAL_DIAGNOSTIC_PACKAGE: () =>
           void (str('filePath').trim() && shell.showItemInFolder(str('filePath'))),
@@ -284,47 +302,37 @@ async function spawnControllerProcess(
   });
   service.on('message', (message: unknown) => handleControllerMessage(service, message));
   service.stdout?.on('data', (b: Buffer) => process.stdout.write(b));
-  let diagnostics = '',
-    prepWin: BrowserWindow | null = null,
-    startupProgressMessages = 0;
+  let prepWin: BrowserWindow | null = null;
   const closePrep = () => {
     if (prepWin && !prepWin.isDestroyed()) prepWin.destroy();
   };
-  service.stderr?.on('data', (b: Buffer) => {
-    diagnostics = (diagnostics + b.toString()).slice(-8000);
-    process.stderr.write(b);
-  });
-  const nextOrigin = await new Promise<string>((resolve, reject) => {
-    const started = Date.now();
-    let settled = false;
-    const armTimeout = (ms: number, msg: string) =>
-      setTimeout(() => {
-        settled = true;
-        closePrep();
-        try {
-          service.kill();
-        } catch {}
-        reject(Error(msg));
-      }, ms);
-    let timer = armTimeout(15000, '控制服务启动超时');
-    service.on('message', (message: unknown) => {
-      if (settled) return;
-      const msg = objOf(message);
-      if (
-        msg?.type === 'STARTUP_PROGRESS' &&
-        typeof msg.completed === 'number' &&
-        Number.isFinite(msg.completed) &&
-        msg.completed >= 0 &&
-        typeof msg.total === 'number' &&
-        Number.isFinite(msg.total) &&
-        msg.total >= msg.completed
-      ) {
-        startupProgressMessages++;
-        clearTimeout(timer);
-        timer = armTimeout(
-          Math.max(1, Math.min(60000, 600000 - (Date.now() - started))),
-          '历史记录准备超时，请重新打开软件继续；原任务数据仍保留。',
-        );
+  const supervised = await superviseControllerStartup(
+    {
+      onMessage: (listener) => {
+        service.on('message', listener);
+      },
+      onStderr: (listener) => {
+        service.stderr?.on('data', (b: Buffer) => {
+          const text = b.toString();
+          process.stderr.write(b);
+          listener(text);
+        });
+      },
+      onExit: (listener) => {
+        service.once('exit', (code) => {
+          if (child === service) child = null;
+          listener(code);
+        });
+      },
+      kill: () => {
+        service.kill();
+      },
+    },
+    {
+      initialTimeoutMs: 15_000,
+      stageProgressTimeoutMs: 60_000,
+      maxTotalTimeoutMs: 600_000,
+      onProgress: (completed, total) => {
         if (showPrepWindow && !smokeFile && !startedViaAutoLaunch && !prepWin) {
           prepWin = new BrowserWindow({
             width: 520,
@@ -338,38 +346,23 @@ async function spawnControllerProcess(
           void prepWin.loadURL(PREP_HTML);
         }
         if (prepWin && !prepWin.isDestroyed()) {
-          prepWin.setProgressBar(msg.total ? msg.completed / msg.total : 2);
-          prepWin.setTitle(
-            msg.total ? `正在准备工作台 · ${msg.completed}/${msg.total}` : '正在准备工作台',
-          );
+          prepWin.setProgressBar(total ? completed / total : 2);
+          prepWin.setTitle(total ? `正在准备工作台 · ${completed}/${total}` : '正在准备工作台');
         }
-        return;
-      }
-      if (msg?.type === 'READY' && typeof msg.origin === 'string') {
-        settled = true;
-        clearTimeout(timer);
-        resolve(msg.origin);
-      }
-    });
-    service.once('exit', (code) => {
-      if (child === service) child = null;
-      clearTimeout(timer);
-      if (settled) return;
-      const failWith = (k: string, msg: string) => reject(Object.assign(Error(msg), { code: k }));
-      if (diagnostics.includes('DATABASE_VERSION_TOO_NEW'))
-        return failWith(
-          'DATABASE_VERSION_TOO_NEW',
-          '数据已被更新版本升级，请使用新版本打开；当前本地数据库保持完好未修改。',
-        );
-      if (diagnostics.includes('EADDRINUSE') || diagnostics.includes('CONTROLLER_PORT'))
-        return failWith(
-          'CONTROLLER_PORT_IN_USE',
-          '浏览器工作台已在运行（端口被占用），请切换到已打开的窗口或先关闭旧版本。',
-        );
-      reject(Error(`控制服务启动失败 (${code})；端口可能被占用。${diagnostics}`));
-    });
-  });
+      },
+    },
+  );
   closePrep();
+  if (!supervised.ok || !supervised.origin) {
+    await appendStartupDiagnosticLog(dataDir, supervised.summary);
+    const errCode =
+      supervised.summary.category === 'PORT_CONFLICT'
+        ? 'CONTROLLER_PORT_IN_USE'
+        : (supervised.summary.category ?? 'STARTUP_FAILED');
+    throw Object.assign(Error(supervised.summary.message), { code: errCode });
+  }
+  const nextOrigin = supervised.origin;
+  const startupProgressMessages = supervised.summary.progressMessages;
   currentOrigin = nextOrigin;
   service.on('exit', (code) => {
     if (child === service) child = null;
@@ -468,7 +461,11 @@ function attachMainWindowHandlers(win: BrowserWindow, origin: string) {
     app.quit();
   });
   win.webContents.on('will-navigate', (e, target) => {
-    if (new URL(target).origin !== currentOrigin) e.preventDefault();
+    try {
+      if (new URL(target).origin !== currentOrigin) e.preventDefault();
+    } catch {
+      e.preventDefault();
+    }
   });
   win.webContents.on('will-prevent-unload', (e) => {
     if (windowMayClose || quitting || recoveringController) e.preventDefault();

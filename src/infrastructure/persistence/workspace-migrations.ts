@@ -15,7 +15,8 @@ import {
   ensurePostBumpRecordsSchema,
 } from '../post-bump-records-store.js';
 import { backfillActivityStatsV63, ensureActivityStatsSchema } from '../activity-stats-store.js';
-export const workspaceSchemaVersion = 65;
+import { formatReadableErrorReason } from '../../shared/automation-errors.js';
+export const workspaceSchemaVersion = 67;
 const LEGACY_REBUILD_BEFORE_VERSION = 59;
 const LEGACY_SINGLETON_TABLES: readonly string[] = [
   'workspace_preferences',
@@ -535,6 +536,7 @@ export async function initializeOrMigrateWorkspaceDb(
         applyBaselineSchemaV62(db);
         ensureActivityStatsSchema(db);
         migrateDefaultsV65(db);
+        unifyBumperConfigsAndCommentsV67(db);
         if (db.prepare('PRAGMA foreign_key_check').all().length)
           throw Error('BASELINE_SCHEMA_FOREIGN_KEY_FAILED');
       } else {
@@ -546,8 +548,10 @@ export async function initializeOrMigrateWorkspaceDb(
         else ensureActivityStatsSchema(db);
         if (version < 64) cleanupW2LegacyArtifactsV64(db);
         if (version < 65) migrateDefaultsV65(db);
+        if (version < 66) deduplicatePostBumpRecordsV66(db);
+        if (version < 67) unifyBumperConfigsAndCommentsV67(db);
         if (db.prepare('PRAGMA foreign_key_check').all().length)
-          throw Error('V65_UPGRADE_FOREIGN_KEY_FAILED');
+          throw Error('V67_UPGRADE_FOREIGN_KEY_FAILED');
       }
       db.exec(`PRAGMA user_version=${workspaceSchemaVersion}; COMMIT`);
     } catch (error) {
@@ -558,4 +562,295 @@ export async function initializeOrMigrateWorkspaceDb(
     }
   }
   return version;
+}
+
+type V66PostBumpSuccessRow = {
+  id: string;
+  carrier: string;
+  profile_id: string;
+  account_id: string;
+  group_id: string;
+  group_name: string;
+  page_id: string;
+  page_name: string;
+  post_id: string;
+  post_url: string;
+  created_at: number;
+};
+
+type V66PostBumpFailedRow = {
+  id: string;
+  record_type: string;
+  carrier: string;
+  profile_id: string;
+  group_id: string;
+  error_reason: string;
+  created_at: number;
+};
+
+const isRealPostIdV66 = (raw: string): boolean => {
+  const t = raw.trim();
+  if (!t || t === 'pending_approval' || t.startsWith('pending-')) return false;
+  return /^(?:\d{1,30}|pfbid[A-Za-z0-9]+)$/i.test(t);
+};
+
+export function deduplicatePostBumpRecordsV66(db: DatabaseSync): void {
+  if (!sqliteTableExists(db, 'post_bump_records')) return;
+
+  const errorRows = db
+    .prepare("SELECT id, error_reason FROM post_bump_records WHERE error_reason <> ''")
+    .all() as Array<{ id?: unknown; error_reason?: unknown }>;
+  const updErrStmt = db.prepare('UPDATE post_bump_records SET error_reason = ? WHERE id = ?');
+  for (const row of errorRows) {
+    const id = typeof row.id === 'string' ? row.id : '';
+    const raw = typeof row.error_reason === 'string' ? row.error_reason : '';
+    if (!id || !raw) continue;
+    const cleaned = formatReadableErrorReason(raw, 120);
+    if (cleaned !== raw) updErrStmt.run(cleaned, id);
+  }
+
+  const authRows = db
+    .prepare(
+      "SELECT id, carrier, profile_id, account_id, group_id, group_name, page_id, page_name, post_id, post_url, created_at FROM post_bump_records WHERE record_type='post' AND status='success' AND source_log_id IS NOT NULL ORDER BY created_at ASC, id ASC",
+    )
+    .all() as V66PostBumpSuccessRow[];
+  const orphanRows = db
+    .prepare(
+      "SELECT id, carrier, profile_id, account_id, group_id, group_name, page_id, page_name, post_id, post_url, created_at FROM post_bump_records WHERE record_type='post' AND status='success' AND source_log_id IS NULL ORDER BY created_at ASC, id ASC",
+    )
+    .all() as V66PostBumpSuccessRow[];
+
+  const updAuthStmt = db.prepare(
+    'UPDATE post_bump_records SET page_id=?, page_name=?, group_name=?, post_url=? WHERE id=?',
+  );
+  const delStmt = db.prepare('DELETE FROM post_bump_records WHERE id=?');
+
+  for (const o of orphanRows) {
+    let bestP: V66PostBumpSuccessRow | null = null;
+    let bestDelta = Number.POSITIVE_INFINITY;
+    for (const p of authRows) {
+      if (p.carrier !== o.carrier || p.profile_id !== o.profile_id) continue;
+      const delta = Math.abs(p.created_at - o.created_at);
+      if (delta > 2000) continue;
+      const targetMatches =
+        p.group_id === o.group_id ||
+        (o.group_id === '' &&
+          (p.group_id === '' ||
+            (p.account_id !== '' && p.group_id === p.account_id) ||
+            (o.page_id !== '' && p.group_id === o.page_id)));
+      if (!targetMatches) continue;
+      if (
+        isRealPostIdV66(p.post_id) &&
+        isRealPostIdV66(o.post_id) &&
+        p.post_id.trim() !== o.post_id.trim()
+      ) {
+        continue;
+      }
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        bestP = p;
+      }
+    }
+    if (!bestP) continue;
+    let changed = false;
+    if (!bestP.page_id.trim() && o.page_id.trim()) {
+      bestP.page_id = o.page_id.trim();
+      changed = true;
+    }
+    if (!bestP.page_name.trim() && o.page_name.trim()) {
+      bestP.page_name = o.page_name.trim();
+      changed = true;
+    }
+    if (!bestP.group_name.trim() && o.group_name.trim()) {
+      bestP.group_name = o.group_name.trim();
+      changed = true;
+    }
+    if (
+      (!bestP.post_url.trim() || /\/share\/1/i.test(bestP.post_url)) &&
+      o.post_url.trim() &&
+      !/\/share\/1/i.test(o.post_url)
+    ) {
+      bestP.post_url = o.post_url.trim();
+      changed = true;
+    }
+    if (changed) {
+      updAuthStmt.run(bestP.page_id, bestP.page_name, bestP.group_name, bestP.post_url, bestP.id);
+    }
+    delStmt.run(o.id);
+  }
+
+  const failedRows = db
+    .prepare(
+      "SELECT id, record_type, carrier, profile_id, group_id, error_reason, created_at FROM post_bump_records WHERE status='failed' ORDER BY created_at ASC, id ASC",
+    )
+    .all() as V66PostBumpFailedRow[];
+  const groups = new Map<string, V66PostBumpFailedRow[]>();
+  for (const r of failedRows) {
+    const key = `${r.record_type}\0${r.carrier}\0${r.profile_id}\0${r.error_reason}`;
+    const bucket = groups.get(key);
+    if (bucket) bucket.push(r);
+    else groups.set(key, [r]);
+  }
+  for (const bucket of groups.values()) {
+    const clusters: V66PostBumpFailedRow[][] = [];
+    for (const row of bucket) {
+      const last = clusters[clusters.length - 1];
+      const anchor = last?.[0];
+      if (last && anchor && Math.abs(row.created_at - anchor.created_at) <= 2000) {
+        last.push(row);
+      } else {
+        clusters.push([row]);
+      }
+    }
+    for (const cluster of clusters) {
+      if (cluster.length <= 1) continue;
+      const sorted = [...cluster].sort((a, b) => {
+        const aGroup = a.group_id.trim() ? 0 : 1;
+        const bGroup = b.group_id.trim() ? 0 : 1;
+        if (aGroup !== bGroup) return aGroup - bGroup;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+      const keeper = sorted[0];
+      if (!keeper) continue;
+      for (const item of sorted.slice(1)) {
+        delStmt.run(item.id);
+      }
+    }
+  }
+}
+
+function stripDailyMaxBumpKey(obj: Record<string, unknown>): {
+  next: Record<string, unknown>;
+  changed: boolean;
+} {
+  if (!('dailyMaxLikesPerAccount' in obj)) return { next: obj, changed: false };
+  const next = { ...obj };
+  delete next.dailyMaxLikesPerAccount;
+  return { next, changed: true };
+}
+
+export function unifyBumperConfigsAndCommentsV67(db: DatabaseSync): void {
+  if (sqliteTableExists(db, 'group_bumper_comments')) {
+    const existingGroupTexts = new Set(
+      (
+        db
+          .prepare("SELECT comment_text FROM group_bumper_comments WHERE scope = 'group'")
+          .all() as Array<{ comment_text?: unknown }>
+      )
+        .map((r) => (typeof r.comment_text === 'string' ? r.comment_text : ''))
+        .filter(Boolean),
+    );
+    const pageRows = db
+      .prepare(
+        "SELECT id, comment_text FROM group_bumper_comments WHERE scope = 'page' ORDER BY created_at ASC, id ASC",
+      )
+      .all() as Array<{ id?: unknown; comment_text?: unknown }>;
+    const moveStmt = db.prepare("UPDATE group_bumper_comments SET scope = 'group' WHERE id = ?");
+    const delStmt = db.prepare('DELETE FROM group_bumper_comments WHERE id = ?');
+    for (const row of pageRows) {
+      const id = typeof row.id === 'string' ? row.id : '';
+      const text = typeof row.comment_text === 'string' ? row.comment_text : '';
+      if (!id) continue;
+      if (text && !existingGroupTexts.has(text)) {
+        moveStmt.run(id);
+        existingGroupTexts.add(text);
+      } else {
+        delStmt.run(id);
+      }
+    }
+  }
+
+  let unifiedBrowserBodyJson: string | null = null;
+  if (sqliteTableExists(db, 'group_bumper_settings')) {
+    const row = db.prepare('SELECT body FROM group_bumper_settings WHERE id = 1').get() as
+      { body?: unknown } | undefined;
+    if (row) {
+      const { next, changed } = stripDailyMaxBumpKey(parseJsonObject(row.body));
+      unifiedBrowserBodyJson = JSON.stringify(next);
+      if (changed) {
+        db.prepare('UPDATE group_bumper_settings SET body = ? WHERE id = 1').run(
+          unifiedBrowserBodyJson,
+        );
+      }
+    }
+  }
+  if (sqliteTableExists(db, 'page_bumper_settings') && unifiedBrowserBodyJson) {
+    db.prepare('UPDATE page_bumper_settings SET value = ?, updated_at = ? WHERE id = 1').run(
+      unifiedBrowserBodyJson,
+      Date.now(),
+    );
+  }
+
+  if (sqliteTableExists(db, 'bluestacks_settings')) {
+    const row = db
+      .prepare('SELECT bumper_settings, page_bumper_settings FROM bluestacks_settings WHERE id = 1')
+      .get() as { bumper_settings?: unknown; page_bumper_settings?: unknown } | undefined;
+    if (row) {
+      const { next } = stripDailyMaxBumpKey(parseJsonObject(row.bumper_settings));
+      const unifiedBsJson = JSON.stringify(next);
+      if (
+        unifiedBsJson !== String(row.bumper_settings ?? '') ||
+        unifiedBsJson !== String(row.page_bumper_settings ?? '')
+      ) {
+        db.prepare(
+          'UPDATE bluestacks_settings SET bumper_settings = ?, page_bumper_settings = ? WHERE id = 1',
+        ).run(unifiedBsJson, unifiedBsJson);
+      }
+    }
+  }
+
+  if (sqliteTableExists(db, 'google_sheet_links')) {
+    const rows = db
+      .prepare("SELECT id, config_json FROM google_sheet_links WHERE kind = 'post_records'")
+      .all() as Array<{ id?: unknown; config_json?: unknown }>;
+    const updStmt = db.prepare('UPDATE google_sheet_links SET config_json = ? WHERE id = ?');
+    for (const r of rows) {
+      const id = typeof r.id === 'string' ? r.id : '';
+      if (!id) continue;
+      const cfg = parseJsonObject(r.config_json);
+      let changed = false;
+      const nextCfg: Record<string, unknown> = { ...cfg };
+
+      if (isPlainRecord(cfg.bumperSettings)) {
+        const cleaned = stripDailyMaxBumpKey(cfg.bumperSettings);
+        if (cleaned.changed) {
+          nextCfg.bumperSettings = cleaned.next;
+          changed = true;
+        }
+      }
+
+      const useSep = cfg.useSeparatePageComments === true;
+      if (useSep && Array.isArray(cfg.pageCommentPool)) {
+        const basePool = Array.isArray(cfg.commentPool)
+          ? cfg.commentPool.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          : [];
+        const seen = new Set(basePool);
+        for (const raw of cfg.pageCommentPool) {
+          if (typeof raw !== 'string') continue;
+          const trimmed = raw.trim();
+          if (trimmed && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            basePool.push(trimmed);
+          }
+        }
+        nextCfg.commentPool = basePool;
+        changed = true;
+      }
+
+      for (const legacyKey of [
+        'pageBumperSettings',
+        'useSeparatePageComments',
+        'pageCommentPool',
+      ] as const) {
+        if (legacyKey in nextCfg) {
+          delete nextCfg[legacyKey];
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        updStmt.run(JSON.stringify(nextCfg), id);
+      }
+    }
+  }
 }

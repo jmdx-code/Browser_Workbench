@@ -1360,7 +1360,7 @@ test('W2.8: SQLite v64 migration cleans 单项测试/排班快捷 & zombie ACTIV
         verifyDb.prepare('PRAGMA user_version').get()?.user_version,
         workspaceSchemaVersion,
       );
-      assert.equal(workspaceSchemaVersion, 65);
+      assert.equal(workspaceSchemaVersion, 67);
       assert.deepEqual(verifyDb.prepare('PRAGMA foreign_key_check').all(), []);
     } finally {
       verifyDb.close();

@@ -10,7 +10,6 @@ async function formatBsState(
 ) {
   const bumperSt = await deps.getGroupBumperService()?.state();
   const gc = bumperSt?.comments ?? [];
-  const pc = bumperSt?.pageComments ?? [];
   return {
     ok: true,
     ...M.pick(
@@ -20,10 +19,10 @@ async function formatBsState(
     totalBumpedAllTime: st.total,
     totalPageBumpedAllTime: st.pageTotal,
     commentsCount: gc.length,
-    pageCommentsCount: pc.length,
+    pageCommentsCount: gc.length,
     ...(includeComments && {
       comments: gc.map((c) => c.text),
-      pageComments: pc.map((c) => c.text),
+      pageComments: gc.map((c) => c.text),
     }),
     instances: st.instances.map((i) => ({
       ...M.pick(
@@ -78,41 +77,36 @@ async function handleBluestacks(deps: M.WorkbenchMcpDependencies, args: Record<s
   if (action === 'save_settings' || action === 'save_page_settings') {
     const cur = await bs.state(false);
     const merged = {
-      ...(scopeMode === 'page' ? cur.pageBumperSettings : cur.bumperSettings),
+      ...cur.bumperSettings,
       ...M.objArg(args.settings),
     };
-    const updated = await (scopeMode === 'page'
-      ? bs.savePageBumperSettings(merged)
-      : bs.saveBumperSettings(merged));
+    const updated = await bs.saveBumperSettings(merged);
     return {
       ...(await render(updated)),
       updatedScope: scopeMode,
-      appliedSettings: scopeMode === 'page' ? updated.pageBumperSettings : updated.bumperSettings,
+      appliedSettings: updated.bumperSettings,
     };
   }
   if (action === 'save_comments') {
     const bumper = deps.getGroupBumperService();
     M.req(bumper, 'BUMPER_UNAVAILABLE', '留言池服务当前不可用', 503);
     const curBs = await bs.state(false);
-    const baseBs = scopeMode === 'page' ? curBs.pageBumperSettings : curBs.bumperSettings;
+    const baseBs = curBs.bumperSettings;
     const consume =
       typeof args.consumeCommentOnUse === 'boolean'
         ? args.consumeCommentOnUse
         : baseBs.consumeCommentOnUse;
-    const bumperSt = await bumper.manage(scopeMode === 'page' ? 'page-comments' : 'comments', {
+    const bumperSt = await bumper.manage('comments', {
       texts: M.strArrArg(args.comments),
       consumeCommentOnUse: consume,
-      scope: scopeMode,
+      scope: 'group',
     });
     if (consume !== baseBs.consumeCommentOnUse)
-      await (scopeMode === 'page'
-        ? bs.savePageBumperSettings({ ...baseBs, consumeCommentOnUse: consume })
-        : bs.saveBumperSettings({ ...baseBs, consumeCommentOnUse: consume }));
+      await bs.saveBumperSettings({ ...baseBs, consumeCommentOnUse: consume });
     return {
       mode: scopeMode,
       consumeCommentOnUse: consume,
-      commentsCount: ((scopeMode === 'page' ? bumperSt.pageComments : bumperSt.comments) ?? [])
-        .length,
+      commentsCount: (bumperSt.comments ?? []).length,
     };
   }
   if (action === 'logs') {

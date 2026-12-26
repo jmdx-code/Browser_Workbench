@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { mkdir, readdir, readFile, writeFile, rename, rm, access } from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { open, type ZipFile, type Entry } from 'yauzl';
 import { z } from 'zod';
@@ -59,7 +60,9 @@ export async function extractRuntimeArchive(archive: string, destination: string
     ),
   );
   await new Promise<void>((resolve, reject) => {
-    let bytes = 0;
+    const MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024;
+    let declaredBytes = 0;
+    let actualBytes = 0;
     const seen = new Set<string>();
     const fail = (error: unknown) => {
       zip.close();
@@ -81,8 +84,9 @@ export async function extractRuntimeArchive(archive: string, destination: string
         if (((entry.externalFileAttributes >>> 16) & 0o170000) === 0o120000 || seen.has(name))
           throw Error('UPDATE_ZIP_LINK_OR_DUPLICATE');
         seen.add(name);
-        bytes += entry.uncompressedSize;
-        if (bytes > 512 * 1024 * 1024 || seen.size > 20000) throw Error('UPDATE_ZIP_TOO_LARGE');
+        declaredBytes += entry.uncompressedSize;
+        if (declaredBytes > MAX_UNCOMPRESSED_BYTES || seen.size > 20000)
+          throw Error('UPDATE_ZIP_TOO_LARGE');
         if (directory) {
           zip.readEntry();
           return;
@@ -93,8 +97,18 @@ export async function extractRuntimeArchive(archive: string, destination: string
             fail(error ?? Error('UPDATE_ZIP_STREAM_FAILED'));
             return;
           }
+          const byteGuard = new Transform({
+            transform(chunk: Buffer, _encoding, cb) {
+              actualBytes += chunk.byteLength;
+              if (actualBytes > MAX_UNCOMPRESSED_BYTES) {
+                cb(Error('UPDATE_ZIP_TOO_LARGE'));
+                return;
+              }
+              cb(null, chunk);
+            },
+          });
           void mkdir(path.dirname(target), { recursive: true })
-            .then(() => pipeline(stream, createWriteStream(target, { flags: 'wx' })))
+            .then(() => pipeline(stream, byteGuard, createWriteStream(target, { flags: 'wx' })))
             .then(() => zip.readEntry(), fail);
         });
       } catch (error) {
@@ -178,6 +192,9 @@ export class SoftwareUpdateBackend {
       headers: { 'User-Agent': 'Browser-Workbench-Updater', Accept: 'application/vnd.github+json' },
       signal: AbortSignal.timeout(timeoutMs),
     });
+    if (response.url) {
+      this.validateUrl(response.url);
+    }
     if (!response.ok) throw Error('更新源请求失败：HTTP ' + response.status);
     return response;
   }

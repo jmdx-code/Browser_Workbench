@@ -1,0 +1,19 @@
+{
+  "id": "ai-studio-frame-classifier",
+  "name": "AI Studio 画面分类",
+  "version": "1.0.0",
+  "sdkVersion": "1",
+  "description": "读取表格中的视频抽帧与图文缩略图，向免费 AI Studio 视觉模型发送真实图片，按独立封闭分类目录严格校验并回填结果列",
+  "icon": "sparkles",
+  "entry": "server.mjs",
+  "uiEntry": "ui/index.html",
+  "permissions": [
+    "workboard:pool",
+    "google-sheets:read",
+    "google-sheets:write",
+    "capabilities:invoke",
+    "profiles:read",
+    "storage:sqlite"
+  ],
+  "capabilities": []
+}

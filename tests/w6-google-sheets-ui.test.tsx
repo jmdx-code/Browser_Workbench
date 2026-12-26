@@ -519,14 +519,14 @@ describe('W6 Google Sheets UI full config parity, toolbar, reset-stuck, and re-a
       closeBumpBtn.click();
     });
 
-    // 3. 频率限制 modal displays inherited globalMaxConcurrency cleanly
+    // 3. 监听频率 modal displays inherited globalMaxConcurrency cleanly
     const freqBtn = Array.from(host.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '频率限制',
+      (b) => b.textContent?.trim() === '监听频率',
     ) as HTMLButtonElement;
     await act(async () => {
       freqBtn.click();
     });
-    const freqDlg = host.querySelector('[role="dialog"][aria-label="频率限制"]') as HTMLElement;
+    const freqDlg = host.querySelector('[role="dialog"][aria-label="监听频率"]') as HTMLElement;
     expect(freqDlg.textContent).toContain('全局并发上限');
     expect(freqDlg.textContent).toContain('12 并发');
   });

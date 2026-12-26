@@ -4,7 +4,7 @@ import path from 'node:path';
 import { isFacebookShareUrl } from '../../shared/bluestacks.js';
 import { devDiag } from '../../shared/dev-diagnostics.js';
 import {
-  classifyAbnormalScreenText,
+  classifyAbnormalScreenDetail,
   detectHomeTabBar,
   extractActionBars,
   extractPostCards,
@@ -30,6 +30,7 @@ import {
   adb,
   hasFbLiteInstalled,
   lockPortraitOrientation,
+  parseSerialAdbPort,
 } from './device-runtime-and-adb.js';
 import {
   abortableWait,
@@ -275,7 +276,7 @@ export async function setInstanceSoundEnabled(
 }
 export async function focusBySerial(serial: string): Promise<void> {
   if (process.platform !== 'win32') return;
-  const port = Number(/:(\d+)$/.exec(serial)?.[1] ?? 0);
+  const port = parseSerialAdbPort(serial);
   if (!port) return;
   const matched = (await queryRunningBlueStacksWindows()).find((w) =>
     w.listeningPorts.includes(port),
@@ -458,7 +459,8 @@ export async function pushMediaToGallery(
 ): Promise<string> {
   if (!existsSync(localFilePath)) throw new Error(`媒体文件不存在: ${localFilePath}`);
   await pruneOldPushedMedia(ctx, serial, 15 * 60_000, signal).catch(() => 0);
-  const ext = path.extname(localFilePath).toLowerCase() || '.jpg';
+  const rawExt = path.extname(localFilePath).toLowerCase();
+  const ext = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : '.jpg';
   const isVideo = /\.(mp4|mov|m4v|webm|3gp|mkv)$/i.test(ext);
   const remoteDir = isVideo ? '/sdcard/Movies/Workbench' : '/sdcard/Pictures/Workbench';
   const remotePath = `${remoteDir}/wb_${Date.now()}_${randomUUID().slice(0, 6)}${ext}`;
@@ -509,7 +511,8 @@ export async function cleanupPushedMedia(
     await triggerMediaScan(ctx, serial, remotePath, 4000);
   }
 }
-const MORE_SHEET_ROW_RE = /复制链接|複製連結|复制连结|複製鏈接|copylink|保存帖子|savepost/i;
+const MORE_SHEET_ROW_RE =
+  /复制链接|複製連結|复制连结|複製鏈接|copylink|保存帖子|儲存貼文|保存貼文|savepost/i;
 const COPY_LINK_ROW_RE = /复制链接|複製連結|复制连结|複製鏈接|c[o0]py\s*l[i1l]nk/i;
 function extractMoreSheetRows(xml: LiteXmlNode | null): LiteXmlNode[] {
   return flattenLiteNodes(xml)
@@ -519,9 +522,9 @@ function extractMoreSheetRows(xml: LiteXmlNode | null): LiteXmlNode[] {
         n.bounds.x1 >= 0 &&
         n.bounds.x1 <= 80 &&
         n.bounds.x2 >= 820 &&
-        n.bounds.y1 >= 740 &&
-        n.bounds.h >= 50 &&
-        n.bounds.h <= 150,
+        n.bounds.y1 >= 620 &&
+        n.bounds.h >= 48 &&
+        n.bounds.h <= 185,
     )
     .sort((a, b) => b.bounds.y1 - a.bounds.y1);
 }
@@ -606,7 +609,16 @@ export async function copyLinkFromMoreMenu(
         await abortableWait(600, signal);
       }
       sheetMayBeOpen = false;
-      const clip = await getHostClipboard().catch(() => '');
+      let clip = await getHostClipboard().catch(() => '');
+      if (
+        !clip ||
+        !isFacebookShareUrl(clip) ||
+        (markerApplied && clip === marker) ||
+        (!markerApplied && prevClip !== null && clip === prevClip)
+      ) {
+        await abortableWait(450, signal);
+        clip = await getHostClipboard().catch(() => '');
+      }
       if (!clip || !isFacebookShareUrl(clip)) return null;
       if (markerApplied && clip === marker) return null;
       if (!markerApplied && prevClip !== null && clip === prevClip) return null;
@@ -655,6 +667,35 @@ export function isLoginOrLoggedOutXml(root: LiteXmlNode | null): boolean {
     return true;
   return inputCount >= 1 && /登录|登入|log\s*in|sign\s*in/i.test(joinedText);
 }
+export interface DetectedAbnormalScreenDetail {
+  state: 'logged-out' | 'verification' | 'restricted';
+  reason: string;
+  ocrText: string;
+  png: Buffer | null;
+}
+export async function detectAbnormalScreenDetail(
+  ctx: DeviceRuntimeContext,
+  serial: string,
+  xml: LiteXmlNode | null,
+  png?: Buffer,
+  signal?: AbortSignal,
+): Promise<DetectedAbnormalScreenDetail | null> {
+  if (isLoginOrLoggedOutXml(xml)) {
+    return {
+      state: 'logged-out',
+      reason: 'FB Lite 未登录账号',
+      ocrText: '',
+      png: png ?? null,
+    };
+  }
+  if (detectHomeTabBar(xml)) return null;
+  const shot = png ?? (await screencap(ctx, serial, signal).catch(() => null));
+  if (!shot) return null;
+  const ocrText = await ctx.ocr.recognizeBounds(shot, makeCanonicalRect(0, 0, 900, 1600));
+  if (isHomeFeedScreenText(ocrText)) return null;
+  const detail = classifyAbnormalScreenDetail(ocrText);
+  return detail ? { ...detail, ocrText, png: shot } : null;
+}
 export async function detectAbnormalScreen(
   ctx: DeviceRuntimeContext,
   serial: string,
@@ -662,11 +703,5 @@ export async function detectAbnormalScreen(
   png?: Buffer,
   signal?: AbortSignal,
 ): Promise<'logged-out' | 'verification' | 'restricted' | null> {
-  if (isLoginOrLoggedOutXml(xml)) return 'logged-out';
-  if (detectHomeTabBar(xml)) return null;
-  const shot = png ?? (await screencap(ctx, serial, signal).catch(() => null));
-  if (!shot) return null;
-  const ocrText = await ctx.ocr.recognizeBounds(shot, makeCanonicalRect(0, 0, 900, 1600));
-  if (isHomeFeedScreenText(ocrText)) return null;
-  return classifyAbnormalScreenText(ocrText);
+  return (await detectAbnormalScreenDetail(ctx, serial, xml, png, signal))?.state ?? null;
 }

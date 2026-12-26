@@ -1,0 +1,26 @@
+{
+  "id": "chrome-ocr-translate",
+  "name": "Chrome OCR & 翻译",
+  "version": "1.1.0",
+  "sdkVersion": "1",
+  "description": "后台辅助能力插件：默认首选 Google Lens 进行图片 OCR，自动回退 Google 翻译并提供多语种批量文本翻译与 SHA-256 缓存。",
+  "icon": "scan-text",
+  "entry": "server.mjs",
+  "permissions": [
+    "browser:agent-session",
+    "browser:tab-worker",
+    "workboard:pool",
+    "profiles:read",
+    "storage:sqlite"
+  ],
+  "capabilities": [
+    {
+      "id": "chrome-ocr-translate:ocr-image",
+      "summary": "对图片 URL、DataURL 或本地文件进行 OCR 识别并翻译"
+    },
+    {
+      "id": "chrome-ocr-translate:translate-text",
+      "summary": "复用单 Chrome 标签页批量翻译多段纯文本"
+    }
+  ]
+}

@@ -44,6 +44,7 @@ export function createBumperRuntime(opts: {
   ) => Promise<BumperRefreshResult | void>;
   staggerScale: number;
   stopAvatarRefresh?: (kind?: 'groups' | 'pages') => void;
+  onPendingIssue?: () => void;
 }) {
   const rt = {
     ...opts,
@@ -150,12 +151,7 @@ export async function resolveBumperTargetsAndSettings(
       ? [PAGE_BUMPER_SYNTHETIC_GROUP]
       : groupIds.flatMap((id) => allGroups.filter((g) => g.id === id));
   const pages = pageIds.flatMap((id) => allPages.filter((p) => p.id === id));
-  const rawSettings =
-    mode === 'page-bumper'
-      ? ctx.repo.pageSettings
-        ? await ctx.repo.pageSettings()
-        : (ctx.fallbackPageSettings ?? (await ctx.repo.settings()))
-      : await ctx.repo.settings();
+  const rawSettings = await ctx.repo.settings();
   return { groups, pages, rawSettings };
 }
 type IssueCounts = {
@@ -211,6 +207,7 @@ export async function runBumperSession(
         if (issue.kind === 'pending') {
           counts.pending++;
           counts.issueReason = issue.reason;
+          ctx.onPendingIssue?.();
         } else if (issue.kind === 'skipped') {
           counts.skippedPosts++;
           counts.skipReason = issue.reason;
@@ -235,15 +232,24 @@ export async function runBumperSession(
         if (!isCurrent()) return;
         stat.session++;
         stat.today = today;
-        if (today >= settings.dailyMaxLikesPerAccount) {
-          stopAfterPostReason ??= `今日已达上限 (${today}/${settings.dailyMaxLikesPerAccount})`;
-        }
         hooks.onStatUpdated?.();
-        if (ctx.checkDailyRiskLimit)
-          void checkBumperQuota(ctx, profileId).then((cap) => {
+        if (ctx.checkDailyRiskLimit) {
+          const applyCap = (cap: { allowed: boolean; reason?: string | null | undefined }) => {
             if (cap.allowed || !isCurrent() || isAborted()) return;
             stopAfterPostReason ??= cap.reason ?? '今日已达浏览器安全日限额，自动跳过保护';
-          });
+          };
+          try {
+            const raw = ctx.checkDailyRiskLimit(profileId, 'bump');
+            if (
+              raw instanceof Promise ||
+              (typeof raw === 'object' && raw !== null && 'then' in raw)
+            ) {
+              void Promise.resolve(raw).then(applyCap, () => {});
+            } else {
+              applyCap(raw);
+            }
+          } catch {}
+        }
       },
     });
     if (stopAfterPostReason && !isAborted() && isCurrent()) {

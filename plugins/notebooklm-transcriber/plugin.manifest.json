@@ -1,0 +1,38 @@
+{
+  "id": "notebooklm-transcriber",
+  "name": "NotebookLM 转录工作台",
+  "version": "1.1.0",
+  "sdkVersion": "1",
+  "description": "多笔记本并发媒体导入、NotebookLM 原生音视频转录提取、AI 翻译与 Colab / 本地 yt-dlp 双引擎插件",
+  "icon": "globe",
+  "entry": "server.mjs",
+  "uiEntry": "ui/index.html",
+  "permissions": [
+    "browser:agent-session",
+    "browser:tab-worker",
+    "workboard:pool",
+    "google-sheets:read",
+    "google-sheets:write",
+    "capabilities:invoke",
+    "profiles:read",
+    "storage:sqlite"
+  ],
+  "capabilities": [
+    {
+      "id": "notebooklm-transcriber:transcribe",
+      "summary": "批量将视频/音频链接通过 Colab 或本地 yt-dlp 导入 NotebookLM，提取转录文本并可选翻译与写回 Google Sheets"
+    },
+    {
+      "id": "notebooklm-transcriber:poll-direct-stream",
+      "summary": "轮询单次直接转录任务的增量结果流"
+    },
+    {
+      "id": "notebooklm-transcriber:colab-status",
+      "summary": "查询 Colab 远程下载桥接节点与本机 yt-dlp/ffmpeg 运行时状态"
+    },
+    {
+      "id": "notebooklm-transcriber:colab-extract-frames",
+      "summary": "在 Colab 节点临时下载视频并智能抽取代表性镜头拼图（不上传图床、不调用 AI Studio）"
+    }
+  ]
+}

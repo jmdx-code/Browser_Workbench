@@ -129,11 +129,12 @@ export class KernelExecutor {
     url: string,
     ownershipId?: string,
     foreground?: boolean,
+    keepTabOpen?: boolean,
   ): Promise<{ tabId: number }> {
     if (!kernelAccessURL(url, this.access)) throw Error('KERNEL_URL_REJECTED');
     const stamp = this.check();
     return this.track(async () => {
-      const tab = await this.backend.create(url, ownershipId, foreground);
+      const tab = await this.backend.create(url, ownershipId, foreground, keepTabOpen);
       this.owned.add(tab.tabId);
       try {
         this.check(stamp);
@@ -148,6 +149,54 @@ export class KernelExecutor {
         throw error;
       }
     });
+  }
+  async adoptBrowserTab(input: {
+    tabId?: number | undefined;
+    urlMatch?: string | undefined;
+    ownershipId?: string | undefined;
+    foreground?: boolean | undefined;
+  }): Promise<{ tabId: number; url: string }> {
+    if (this.access !== 'agent-browser' || !this.backend.adoptBrowserTab) {
+      throw Error('KERNEL_ADOPTION_UNAVAILABLE');
+    }
+    const stamp = this.check();
+    return this.track(async () => {
+      const adopted = await this.backend.adoptBrowserTab?.(input);
+      if (!adopted) throw Error('KERNEL_ADOPTION_UNAVAILABLE');
+      this.owned.add(adopted.tabId);
+      try {
+        this.check(stamp);
+        return adopted;
+      } catch (error) {
+        try {
+          await this.backend.releaseTab?.(adopted.tabId);
+          this.owned.delete(adopted.tabId);
+        } catch {
+          this.cleanupFailures.add(adopted.tabId);
+        }
+        throw error;
+      }
+    });
+  }
+  async releaseTab(tabId: number): Promise<void> {
+    if (this.access !== 'agent-browser' || !this.backend.releaseTab) {
+      throw Error('KERNEL_TAB_RELEASE_UNAVAILABLE');
+    }
+    if (!this.owned.has(tabId)) throw Error('KERNEL_TAB_NOT_OWNED');
+    if (this.operationFiles?.grant.proof.tabId === tabId) this.revokeFiles();
+    const stamp = this.check();
+    return this.scoped(
+      tabId,
+      stamp,
+      async () => {
+        await this.backend.releaseTab?.(tabId);
+        this.owned.delete(tabId);
+        this.attached.delete(tabId);
+        this.targetIds.delete(tabId);
+        this.check(stamp);
+      },
+      { skipScope: true },
+    );
   }
   async adopt(tabId: number): Promise<void> {
     const stamp = this.check();

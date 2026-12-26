@@ -31,6 +31,7 @@ import {
 } from './poster-network.js';
 import { fetchAndLocalizeAccountAvatar } from '../group-bumper-avatar.js';
 import { readGroupBumper } from '../group-bumper-effects.js';
+import { computePostTextSimilarity } from '../bluestacks-vision/vision-ocr.js';
 import type { SqliteGroupPosterRepository } from '../group-poster-store.js';
 import { dismissFeatureInterventionDialogIfPresent } from '../group-inviter-effects.js';
 import { extractInPageActorAvatarDom } from '../shared-dom-eval-runtime.js';
@@ -670,6 +671,66 @@ export const readPosterApprovalNotices = (page: Page): Promise<string[]> =>
       return [...new Set([...alerts, ...banners, ...bodyLines])];
     })
     .catch(() => [] as string[]);
+export async function scanPendingApprovalPostUrls(
+  page: Page,
+  opts: { effectiveGroupId: string; accountId: string },
+): Promise<Array<{ postId: string; postUrl: string; authorMatched: boolean; text: string }>> {
+  return page
+    .evaluate(
+      ({ groupId, accountId }) => {
+        const safeGroup = groupId.toLowerCase();
+        const safeAccount = accountId.toLowerCase();
+        const pendingRx = /\/groups\/([^/]+)\/pending_posts\/(\d+)/i;
+        const results: Array<{
+          postId: string;
+          postUrl: string;
+          authorMatched: boolean;
+          text: string;
+        }> = [];
+        const seen = new Set<string>();
+        for (const a of Array.from(
+          document.querySelectorAll<HTMLAnchorElement>('a[href*="/pending_posts/"]'),
+        )) {
+          const href = a.href || a.getAttribute('href') || '';
+          const m = pendingRx.exec(href);
+          if (!m?.[1] || !m[2]) continue;
+          if (safeGroup && safeGroup !== '-' && m[1].toLowerCase() !== safeGroup) continue;
+          const postId = `pending-${m[2]}`;
+          if (seen.has(postId)) continue;
+          seen.add(postId);
+          const container = a.closest('[role="article"], [role="feed"] > *') ?? a.parentElement;
+          const links = container
+            ? Array.from(container.querySelectorAll<HTMLAnchorElement>('a[href]'))
+            : [];
+          const authorMatched = Boolean(
+            safeAccount &&
+            links.some((link) => {
+              const h = (link.href || link.getAttribute('href') || '').toLowerCase();
+              return (
+                h.includes(`/user/${safeAccount}`) ||
+                h.includes(`profile.php?id=${safeAccount}`) ||
+                h.includes(`/${safeAccount}/`) ||
+                h.endsWith(`/${safeAccount}`)
+              );
+            }),
+          );
+          const text = ((container as HTMLElement | null)?.innerText ?? a.textContent ?? '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 500);
+          results.push({
+            postId,
+            postUrl: `https://www.facebook.com/groups/${encodeURIComponent(m[1])}/pending_posts/${m[2]}/`,
+            authorMatched,
+            text,
+          });
+        }
+        return results;
+      },
+      { groupId: opts.effectiveGroupId, accountId: opts.accountId },
+    )
+    .catch(() => []);
+}
 export async function readDomCreatedPostFallback(
   page: Page,
   opts: {
@@ -677,8 +738,15 @@ export async function readDomCreatedPostFallback(
     effectiveGroupId: string;
     isPageTimeline: boolean;
     preSubmitPostIds: ReadonlySet<string>;
+    expectedCaption?: string;
+    mediaKind?: 'image' | 'video' | 'none';
   },
-): Promise<{ postId: string | null; transcoding: boolean }> {
+): Promise<{
+  postId: string | null;
+  postUrl?: string | null;
+  pendingApproval?: boolean;
+  transcoding: boolean;
+}> {
   const probe = await page
     .evaluate(
       ({ accountId, groupId, isTimeline }) => {
@@ -692,8 +760,17 @@ export async function readDomCreatedPostFallback(
           .join(' ');
         const idRx =
           /(?:(?:\/groups\/[^/]+|\/[^/]+)?\/(?:posts|videos|permalink|reel)\/|[?&]story_fbid=)(\d{6,25}|pfbid[A-Za-z0-9]{8,})/i;
-        const candidates: Array<{ postId: string; authorMatched: boolean; timeTexts: string[] }> =
-          [];
+        const pendingRx = /\/groups\/([^/]+)\/pending_posts\/(\d+)/i;
+        const candidates: Array<{
+          postId: string;
+          postUrl?: string;
+          pendingApproval?: boolean;
+          authorMatched: boolean;
+          timeTexts: string[];
+          text?: string;
+          hasImage?: boolean;
+          hasVideo?: boolean;
+        }> = [];
         const seen = new Set<string>();
         const safeAccount = accountId.toLowerCase();
         const safeGroup = groupId.toLowerCase();
@@ -702,13 +779,21 @@ export async function readDomCreatedPostFallback(
         ).slice(0, 14)) {
           if (unit.closest('[role="dialog"]')) continue;
           const links = Array.from(unit.querySelectorAll<HTMLAnchorElement>('a[href]'));
-          const postId = links
-            .map((l) => l.href || l.getAttribute('href') || '')
+          const hrefs = links.map((l) => l.href || l.getAttribute('href') || '');
+          const regularId = hrefs
             .filter(
               (h) => isTimeline || !h.includes('/groups/') || h.toLowerCase().includes(safeGroup),
             )
             .map((h) => idRx.exec(h)?.[1] ?? null)
             .find(Boolean);
+          const pendingMatch = hrefs
+            .map((h) => pendingRx.exec(h))
+            .find((m) => {
+              const gid = m?.[1];
+              const pid = m?.[2];
+              return Boolean(gid && pid) && (isTimeline || (gid ?? '').toLowerCase() === safeGroup);
+            });
+          const postId = regularId ?? (pendingMatch?.[2] ? `pending-${pendingMatch[2]}` : null);
           if (!postId || seen.has(postId)) continue;
           seen.add(postId);
           const authorMatched = links.some((link) => {
@@ -727,7 +812,26 @@ export async function readDomCreatedPostFallback(
             .flatMap((el) => [el.getAttribute('aria-label') ?? '', el.textContent ?? ''])
             .map((s) => s.trim())
             .filter((s) => s.length > 0 && s.length <= 40);
-          candidates.push({ postId, authorMatched, timeTexts });
+          const text = (unit.innerText || unit.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 600);
+          const hasImage = Boolean(unit.querySelector('img[src*="fbcdn"], img[src*="scontent"]'));
+          const hasVideo = Boolean(unit.querySelector('video'));
+          candidates.push({
+            postId,
+            ...(pendingMatch?.[1] && pendingMatch[2] && !regularId
+              ? {
+                  postUrl: `https://www.facebook.com/groups/${encodeURIComponent(pendingMatch[1])}/pending_posts/${pendingMatch[2]}/`,
+                  pendingApproval: true,
+                }
+              : {}),
+            authorMatched,
+            timeTexts,
+            text,
+            hasImage,
+            hasVideo,
+          });
         }
         return { candidates, transcoding: transcodingRx.test(statusText) };
       },
@@ -738,14 +842,31 @@ export async function readDomCreatedPostFallback(
       },
     )
     .catch(() => ({ candidates: [], transcoding: false }));
-  const matched = probe.candidates.find(
-    (c) =>
-      c.authorMatched &&
-      !opts.preSubmitPostIds.has(c.postId) &&
-      c.timeTexts.some((t) => {
+  const expectedCap = opts.expectedCaption?.trim() ?? '';
+  const matched = probe.candidates.find((c) => {
+    if (!c.authorMatched || opts.preSubmitPostIds.has(c.postId)) return false;
+    const isRecent = c.timeTexts.some((t) => {
+      const age = relativePostAge(t);
+      return age !== null && age <= 5 / 60;
+    });
+    if (isRecent) return true;
+    if (expectedCap.length >= 4 && c.text && computePostTextSimilarity(expectedCap, c.text) >= 0.62)
+      return true;
+    const hasExpectedMedia =
+      (opts.mediaKind === 'image' && Boolean(c.hasImage)) ||
+      (opts.mediaKind === 'video' && Boolean(c.hasVideo));
+    if (hasExpectedMedia) {
+      return c.timeTexts.some((t) => {
         const age = relativePostAge(t);
-        return age !== null && age <= 5 / 60;
-      }),
-  );
-  return { postId: matched?.postId ?? null, transcoding: probe.transcoding };
+        return age !== null && age <= 15 / 60;
+      });
+    }
+    return false;
+  });
+  return {
+    postId: matched?.postId ?? null,
+    ...(matched?.postUrl ? { postUrl: matched.postUrl } : {}),
+    ...(matched?.pendingApproval ? { pendingApproval: true } : {}),
+    transcoding: probe.transcoding,
+  };
 }

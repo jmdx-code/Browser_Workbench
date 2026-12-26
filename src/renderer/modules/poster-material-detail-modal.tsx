@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { profileDisplayName, type Profile } from '../../shared/contracts.js';
+import type { PendingRecheckResult } from '../../shared/group-bumper.js';
 import {
   isPendingApprovalPostId,
   stripAnsi,
@@ -354,8 +355,19 @@ export interface PendingReviewDisplayItem {
   targetLabel: string;
   accountLabel: string;
   actionLabel?: string;
+  postUrl?: string;
+  postId?: string;
+  commentText?: string;
+  supportsRecheck?: boolean;
   updatedAt: number;
   reviewReason: string;
+}
+function resolvePendingPostUrl(item: PendingReviewDisplayItem): string | null {
+  const raw = item.postUrl?.trim();
+  if (raw && /^https?:\/\//i.test(raw)) return raw;
+  const pid = item.postId?.trim();
+  if (pid && !/^pending/i.test(pid)) return `https://www.facebook.com/${encodeURIComponent(pid)}`;
+  return null;
 }
 export function PendingReviewModal({
   title,
@@ -363,6 +375,8 @@ export function PendingReviewModal({
   busy,
   error,
   onResolve,
+  onResolveBatch,
+  onRecheck,
   onClose,
 }: {
   title: string;
@@ -370,85 +384,248 @@ export function PendingReviewModal({
   busy: boolean;
   error?: string;
   onResolve: (operationId: string, resolution: PendingOperationResolution) => Promise<void>;
+  onResolveBatch?: (
+    operationIds: string[],
+    resolution: PendingOperationResolution,
+  ) => Promise<void>;
+  onRecheck?: (operationIds?: string[]) => Promise<PendingRecheckResult | void>;
   onClose: () => void;
 }) {
   const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [recheckNotice, setRecheckNotice] = useState('');
+  const [recheckError, setRecheckError] = useState('');
+  const [recheckDetails, setRecheckDetails] = useState<Record<string, string>>({});
+  const [locallyResolvedIds, setLocallyResolvedIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const visibleItems = items.filter((item) => !locallyResolvedIds.has(item.id));
+  const recheckableIds = visibleItems
+    .filter((item) => item.supportsRecheck || Boolean(onRecheck))
+    .map((item) => item.id);
+  const anyBusy = busy || batchBusy || Boolean(resolvingId);
+  useEffect(() => {
+    const activeIds = new Set(items.map((item) => item.id));
+    setLocallyResolvedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (activeIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [items]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy && !resolvingId) {
+      if (e.key === 'Escape' && !anyBusy) {
         e.stopPropagation();
         onClose();
       }
     };
     document.addEventListener('keydown', onKey, true);
     return () => document.removeEventListener('keydown', onKey, true);
-  }, [busy, resolvingId, onClose]);
+  }, [anyBusy, onClose]);
   const handleAction = async (id: string, resolution: PendingOperationResolution) => {
     setResolvingId(id);
+    setRecheckError('');
     try {
       await onResolve(id, resolution);
     } finally {
       setResolvingId(null);
     }
   };
+  const handleRecheck = async (operationIds?: string[]) => {
+    const targetIds = operationIds?.length ? operationIds : recheckableIds;
+    if (!targetIds.length && !onRecheck) return;
+    const singleId = operationIds?.length === 1 ? operationIds[0] : null;
+    if (singleId) setResolvingId(singleId);
+    else setBatchBusy(true);
+    setRecheckError('');
+    setRecheckNotice('');
+    try {
+      const result = onRecheck
+        ? await onRecheck(targetIds)
+        : await api.recheckBumperPending(targetIds);
+      if (result && typeof result === 'object' && 'results' in result) {
+        const resolvedNow = result.results
+          .filter((r) => r.verdict !== 'inconclusive')
+          .map((r) => r.operationId);
+        if (resolvedNow.length > 0) {
+          setLocallyResolvedIds((prev) => new Set([...prev, ...resolvedNow]));
+        }
+        const detailMap: Record<string, string> = {};
+        for (const r of result.results) {
+          if (r.verdict === 'inconclusive' && r.detail) detailMap[r.operationId] = r.detail;
+        }
+        if (Object.keys(detailMap).length > 0) {
+          setRecheckDetails((prev) => ({ ...prev, ...detailMap }));
+        }
+        setRecheckNotice(
+          `自动复查完成：确认已发 ${result.confirmedCount} 条，解锁未发 ${result.notAppliedCount} 条，需人工核对 ${result.inconclusiveCount} 条`,
+        );
+      } else {
+        setRecheckNotice('已完成自动复查');
+      }
+    } catch (e) {
+      setRecheckError(errMsg(e, '自动复查失败'));
+    } finally {
+      if (singleId) setResolvingId(null);
+      else setBatchBusy(false);
+    }
+  };
+  const handleResolveAll = async (resolution: PendingOperationResolution) => {
+    if (!visibleItems.length) return;
+    const ids = visibleItems.map((i) => i.id);
+    setBatchBusy(true);
+    setRecheckError('');
+    setRecheckNotice('');
+    try {
+      if (onResolveBatch) {
+        await onResolveBatch(ids, resolution);
+      } else {
+        for (const id of ids) await onResolve(id, resolution);
+      }
+      setLocallyResolvedIds((prev) => new Set([...prev, ...ids]));
+      setRecheckNotice(
+        resolution === 'confirmed'
+          ? `已批量确认 ${ids.length} 条记录`
+          : `已批量解锁 ${ids.length} 条记录`,
+      );
+    } catch (e) {
+      setRecheckError(errMsg(e, '自动复查失败'));
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+  const showRecheckBar = recheckableIds.length > 0 || Boolean(onRecheck);
+  const combinedError = error || recheckError;
   return (
     <BackdropModal
       label={title}
       modalClass="!gap-0 !p-0 flex max-h-[86vh] w-[min(780px,94vw)] flex-col overflow-hidden"
-      busy={busy || Boolean(resolvingId)}
+      busy={anyBusy}
       blockEscape
       onClose={onClose}
     >
       <ModalHeading
-        title={`${title} (${items.length})`}
-        subtitle="提交后未收到明确成功/失败回执的操作已锁定防重，请人工核对实际页面后再选择处理。"
-        disabled={busy || Boolean(resolvingId)}
+        title={`${title} (${visibleItems.length})`}
+        subtitle="提交后未收到明确成功/失败回执的操作已锁定防重，可先只读自动复查或人工核对后处理。"
+        disabled={anyBusy}
         closeText="×"
         onClose={onClose}
       />
+      {visibleItems.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-slate-50/80 px-4 py-2 text-xs">
+          <span className="text-[11px] text-[var(--text-2)]">
+            共 <strong className="text-slate-900">{visibleItems.length}</strong> 条待核对
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {showRecheckBar && (
+              <Btn
+                disabled={anyBusy || !recheckableIds.length}
+                onClick={() => void handleRecheck()}
+              >
+                一键自动复查
+              </Btn>
+            )}
+            <Btn disabled={anyBusy} onClick={() => void handleResolveAll('not_applied')}>
+              全部解锁重试
+            </Btn>
+            <Btn v="primary" disabled={anyBusy} onClick={() => void handleResolveAll('confirmed')}>
+              全部确认已发
+            </Btn>
+          </div>
+        </div>
+      )}
       <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-4">
-        {error && (
+        {combinedError && (
           <p
             className="m-0 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700"
             role="alert"
           >
-            {error}
+            {combinedError}
           </p>
         )}
-        {!items.length ? (
+        {recheckNotice && (
+          <p
+            className="m-0 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800"
+            role="status"
+          >
+            {recheckNotice}
+          </p>
+        )}
+        {!visibleItems.length ? (
           <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-8 text-center text-xs text-[var(--text-3)]">
             当前没有待核对的操作
           </div>
         ) : (
-          items.map((item) => {
-            const itemBusy = busy || resolvingId === item.id;
+          visibleItems.map((item) => {
+            const itemBusy = anyBusy || resolvingId === item.id;
             const cleanReason = stripAnsi(item.reviewReason).trim();
+            const postLink = resolvePendingPostUrl(item);
+            const commentSnippet = item.commentText?.trim();
+            const recheckNote = recheckDetails[item.id];
+            const itemCanRecheck = Boolean(item.supportsRecheck || onRecheck);
             return (
               <div
                 key={item.id}
                 className="flex flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50/40 p-3 text-xs"
               >
-                <div className={UI_ROW_BT}>
-                  <div className={UI_ROW}>
-                    <span className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-900">
-                      {item.id}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span className="shrink-0 rounded bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                      {item.actionLabel || '发帖'}
                     </span>
-                    {item.actionLabel && (
-                      <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
-                        {item.actionLabel}
-                      </span>
-                    )}
-                    <strong className="text-slate-900">{item.targetLabel}</strong>
+                    <strong className="min-w-0 break-words text-slate-900">
+                      {item.targetLabel}
+                    </strong>
+                    <span
+                      className="font-mono text-[10px] text-[var(--text-3)]"
+                      title={`操作编号：${item.id}`}
+                    >
+                      #{item.id.slice(0, 8)}
+                    </span>
                   </div>
-                  <span className={UI_HINT}>{new Date(item.updatedAt).toLocaleString()}</span>
+                  <span className={`${UI_HINT} shrink-0`}>
+                    {new Date(item.updatedAt).toLocaleString()}
+                  </span>
                 </div>
-                <div className="text-[11px] text-[var(--text-2)]">
-                  执行账号：{item.accountLabel}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-2)]">
+                  <span>
+                    执行账号：
+                    <strong className="font-medium text-slate-800">{item.accountLabel}</strong>
+                  </span>
+                  {postLink && (
+                    <a
+                      href={postLink}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-[var(--brand)] no-underline transition-colors hover:border-slate-300 hover:bg-slate-50"
+                    >
+                      打开原帖 ↗
+                    </a>
+                  )}
                 </div>
-                <div className="rounded-lg border border-amber-200/80 bg-white px-2.5 py-1.5 text-[11px] leading-relaxed text-slate-700">
+                {commentSnippet && (
+                  <div className="rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 text-[11px] leading-relaxed break-words text-slate-700">
+                    留言内容：{commentSnippet}
+                  </div>
+                )}
+                <div className="rounded-lg border border-amber-200/80 bg-white px-2.5 py-1.5 text-[11px] leading-relaxed break-words text-slate-700">
                   原因：{cleanReason || '未能确认发布回执，请核对目标页面是否已有对应内容'}
                 </div>
+                {recheckNote && (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600">
+                    复查结果：{recheckNote}
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-end gap-2">
+                  {itemCanRecheck && (
+                    <Btn disabled={itemBusy} onClick={() => void handleRecheck([item.id])}>
+                      自动复查
+                    </Btn>
+                  )}
                   <Btn
                     disabled={itemBusy}
                     onClick={() => void handleAction(item.id, 'not_applied')}

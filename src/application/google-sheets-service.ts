@@ -34,6 +34,10 @@ import {
   type GoogleSheetsServiceDeps,
 } from './google-sheets/gs-context-and-library.js';
 import { collectDueMetricsForLink as runCollectDueMetricsForLink } from './google-sheets/gs-metrics-collector.js';
+import {
+  runManualScheduleDispatch,
+  startManualScheduleDispatch,
+} from './google-sheets/gs-manual-schedule-dispatch.js';
 import { runRecordsPoll } from './google-sheets/gs-records-poller.js';
 import { resetStuckRowsForLink } from './google-sheets/gs-schedule-helpers.js';
 import { runSchedulePoll } from './google-sheets/gs-schedule-poller.js';
@@ -88,16 +92,12 @@ export class GoogleSheetsService {
       );
       const targetCap = isBsOnly ? bsCap : browserCap;
       if (targetCap === null) continue;
-      if (
-        rc?.bumperSettings.maxConcurrentProfiles !== targetCap ||
-        rc?.pageBumperSettings?.maxConcurrentProfiles !== targetCap
-      ) {
+      if (rc?.bumperSettings.maxConcurrentProfiles !== targetCap) {
         await ignoreError(
           this.repo.updateLink({
             id: link.id,
             recordsConfig: {
               bumperSettings: { maxConcurrentProfiles: targetCap },
-              pageBumperSettings: { maxConcurrentProfiles: targetCap },
             },
           }),
         );
@@ -211,6 +211,7 @@ export class GoogleSheetsService {
         profileId,
         ...entry,
       })),
+      queuedJobs: [...this.ctx.queuedJobsByLink.values()].flat(),
     };
   }
   async importCredentials(rawJson: string): Promise<GoogleAuthStatus> {
@@ -352,6 +353,7 @@ export class GoogleSheetsService {
   async deleteLink(id: string): Promise<{ deleted: boolean }> {
     this.ctx.cancelledLinks.add(id);
     this.ctx.metricsAbortByLink.get(id)?.abort();
+    this.ctx.queuedJobsByLink.delete(id);
     this.invalidateGridCache(id);
     const existing = await this.repo.getLink(id);
     const deleted = await this.repo.deleteLink(id);
@@ -446,12 +448,17 @@ export class GoogleSheetsService {
   }
   async stopLinkWork(linkId: string): Promise<void> {
     this.ctx.cancelledLinks.add(linkId);
+    this.ctx.queuedJobsByLink.delete(linkId);
     this.ctx.metricsAbortByLink.get(linkId)?.abort();
     for (const [pid, entry] of this.ctx.activeProfiles.entries())
       if (entry.linkId === linkId) this.ctx.activeBluestacksAborts.get(pid)?.abort();
     await this.repo.updateLinkRuntime(linkId, { activeJobText: '正在停止…' });
   }
   refreshRecordMetrics = (linkId: string) => runCollectDueMetricsForLink(this.ctx, linkId, true);
+  manualDispatchSchedule = (input: unknown) =>
+    runManualScheduleDispatch(this.ctx, input, this.getWorkboard());
+  startManualDispatchSchedule = (input: unknown) =>
+    startManualScheduleDispatch(this.ctx, input, this.getWorkboard());
   collectDueMetricsForLink = (linkId: string, forceAllEligible: boolean) =>
     runCollectDueMetricsForLink(this.ctx, linkId, forceAllEligible);
 }

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  bluestacksDisplayTitle,
   isValidTotpSecret,
   normalizeLocalPathInput,
   type BluestacksInstance,
@@ -91,6 +92,11 @@ function BluestacksConfigDialog(p: {
     : p.config.apkPathInvalid
       ? '路径无效'
       : '未配置';
+  const confStatusText = p.config.confReady
+    ? '已就绪'
+    : p.config.confPathInvalid
+      ? '路径无效'
+      : '未找到';
   const fields = [
     [
       'installDir',
@@ -114,7 +120,7 @@ function BluestacksConfigDialog(p: {
   return (
     <NativeFormDialog
       title="蓝蝶多开路径与 APK 设置"
-      subtitle={`留空将自动从系统注册表探测。当前探测：HD-Adb ${p.config.adbReady ? '已就绪' : '未找到'} · HD-Player ${p.config.playerReady ? '已就绪' : '未找到'} · FB Lite APK ${apkStatusText}`}
+      subtitle={`留空将自动从系统注册表探测。当前探测：HD-Adb ${p.config.adbReady ? '已就绪' : '未找到'} · HD-Player ${p.config.playerReady ? '已就绪' : '未找到'} · bluestacks.conf ${confStatusText} · FB Lite APK ${apkStatusText}`}
       busy={busy}
       error={error}
       submitLabel={busy ? '保存中…' : '保存并刷新'}
@@ -132,6 +138,18 @@ function BluestacksConfigDialog(p: {
         )
       }
     >
+      {p.config.installDirInvalid && (
+        <NoticeBanner tone="err">
+          当前配置的 BlueStacks 安装目录无效或缺少 <code>HD-Adb.exe</code>
+          ，请重新选择或留空自动探测。
+        </NoticeBanner>
+      )}
+      {p.config.confPathInvalid && (
+        <NoticeBanner tone="err">
+          当前配置的 <code>bluestacks.conf</code>{' '}
+          路径无效或文件不存在，已尝试回退默认探测；建议重新选择或留空保存。
+        </NoticeBanner>
+      )}
       {p.config.apkPathInvalid && (
         <NoticeBanner tone="err">
           当前配置的 FB Lite APK 路径不存在或不是 <code>.apk</code> 文件，请重新选择或留空保存。
@@ -223,7 +241,7 @@ function BluestacksLoginDialog(p: {
   ] as const;
   return (
     <NativeFormDialog
-      title={`自动登录 FB Lite · ${p.instance.alias || p.instance.displayName}`}
+      title={`自动登录 FB Lite · ${bluestacksDisplayTitle(p.instance)}`}
       subtitle="账密与 2FA 密钥将使用 Windows 本机 DPAPI 加密存盘并同步至「蓝蝶账号与自动登录表格」。如遇 Facebook 安全验证将自动停下并标为「需验证」。"
       busy={busy}
       error={error}
@@ -305,7 +323,7 @@ function BluestacksSwitchIdentityDialog(p: {
         : '未知身份';
   return (
     <NativeFormDialog
-      title={`切换个人 / 专页身份 · ${instance.alias || instance.displayName}`}
+      title={`切换个人 / 专页身份 · ${bluestacksDisplayTitle(instance)}`}
       subtitle={`当前身份：${role}${instance.accountName ? `（${instance.accountName}）` : ''}${instance.numericAccountId ? ` · ID: ${instance.numericAccountId}` : ''}`}
       busy={busy}
       error={error}

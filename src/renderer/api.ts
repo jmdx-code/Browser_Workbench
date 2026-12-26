@@ -17,6 +17,7 @@ import {
   type Combination,
 } from '../shared/contracts.js';
 import { CleanupPreview, CleanupResult, CleanupSettings } from '../shared/data-cleanup.js';
+import type { PluginsOverview } from '../shared/plugin-sdk.js';
 import {
   BrowserRiskLimitsStateSchema,
   type DailyRiskLimitSettings,
@@ -26,11 +27,16 @@ import type {
   GoogleSheetLink,
   GoogleSheetsOverview,
   LibrarySyncSummary,
+  ManualDispatchScheduleInput,
   SheetGridSnapshot,
   SheetImageHostStatus,
   SpreadsheetMeta,
 } from '../shared/google-sheets.js';
-import type { BumperState } from '../shared/group-bumper.js';
+import type {
+  BumperState,
+  PendingOperationResolution,
+  PendingRecheckResult,
+} from '../shared/group-bumper.js';
 import {
   GroupInviterState,
   InviterRecordsResponseSchema,
@@ -228,6 +234,18 @@ const qs = (params: Record<string, string | number | undefined>) => {
 export const api = {
   bumperState: (sig?: Sig) => j<BumperState>('/group-bumper/state', undefined, 15_000, sig),
   bumperAction: (a: string, b: unknown = {}) => j<BumperState>('/group-bumper/' + a, b, 60_000),
+  recheckBumperPending: (operationIds?: string[]) =>
+    j<PendingRecheckResult>(
+      '/group-bumper/pending-operations/recheck',
+      operationIds?.length ? { operationIds } : {},
+      120_000,
+    ),
+  resolveBumperPendingBatch: (operationIds: string[], resolution: PendingOperationResolution) =>
+    j<BumperState>(
+      '/group-bumper/pending-operations/resolve-batch',
+      { operationIds, resolution },
+      60_000,
+    ),
   posterState: (sig?: Sig) => j<PosterState>('/group-poster/state', undefined, 15_000, sig),
   posterAction: (a: string, b: unknown = {}) => j<PosterState>('/group-poster/' + a, b, 60_000),
   posterLogs: (search = '', before?: number, beforeId?: string, materialId?: string, sig?: Sig) =>
@@ -626,6 +644,14 @@ export const api = {
     gs<LibrarySyncSummary>('/links/sync-library', { id, mode }, 180_000),
   googleSheetsPollSchedule: (id: string) =>
     gs<{ summary: string }>('/links/poll-schedule', { id }, 180_000),
+  googleSheetsManualDispatch: (b: ManualDispatchScheduleInput) =>
+    gs<{
+      started?: boolean;
+      summary: string;
+      postedCount: number;
+      timelinePostedCount: number;
+      failedCount: number;
+    }>('/links/manual-dispatch', b, 30_000),
   googleSheetsPollRecords: (id: string) =>
     gs<{ summary: string }>('/links/poll-records', { id }, 180_000),
   googleSheetsRefreshMetrics: (id: string) =>
@@ -643,4 +669,13 @@ export const api = {
     ),
   googleSheetsStopProfiles: (profileIds: string[]) =>
     gs<GoogleSheetsOverview>('/stop-profiles', { profileIds }),
+  pluginsList: (sig?: Sig) => j<PluginsOverview>('', undefined, 10_000, sig, '/api/plugins'),
+  pluginEnable: (pluginId: string) =>
+    j<PluginsOverview>('/enable', { pluginId }, 15_000, undefined, '/api/plugins'),
+  pluginDisable: (pluginId: string) =>
+    j<PluginsOverview>('/disable', { pluginId }, 15_000, undefined, '/api/plugins'),
+  pluginReload: (pluginId: string) =>
+    j<PluginsOverview>('/reload', { pluginId }, 20_000, undefined, '/api/plugins'),
+  pluginRescan: () => j<PluginsOverview>('/rescan', {}, 20_000, undefined, '/api/plugins'),
+  pluginOpenDir: () => j<{ directory: string }>('/open-dir', {}, 10_000, undefined, '/api/plugins'),
 };

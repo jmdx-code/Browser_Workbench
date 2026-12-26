@@ -1,3 +1,4 @@
+import os from 'node:os';
 import type { GlobalAccountAbnormalReporter } from '../application/account-abnormal-reporter.js';
 import type { TaskExecutionPort } from '../application/task-service.js';
 import { isWorkAbortError, sleepAbortable, Workboard } from '../application/workboard.js';
@@ -24,6 +25,23 @@ import {
 } from './active-account-runtime/facebook-spa-navigator.js';
 import type { z } from 'zod';
 export type { SessionNavContext };
+export const ACTIVE_LOW_MEMORY_THRESHOLD_BYTES = 2 * 1024 ** 3;
+export const ACTIVE_LOW_MEMORY_CONCURRENCY_THRESHOLD = 6;
+export const KERNEL_DEBUGGER_CANCELED_ZH = '您点击了 Chrome 顶部的「取消」调试横幅，导致控制断开';
+
+export function isActiveSessionDisconnectError(msg: string): boolean {
+  return /ACCOUNT_BUSY|ACCOUNT_CHANGED|FACEBOOK_(?:EXECUTION_CONTEXT_LOST|PAGE_MISSING)|KERNEL_|TARGET_CLOSED|BROWSER_OFFLINE|Target page, context or browser has been closed/i.test(
+    msg,
+  );
+}
+
+export function formatActiveRuntimeFailureReason(rawReason: string): string {
+  if (/KERNEL_DEBUGGER_CANCELED_BY_USER/.test(rawReason)) {
+    return KERNEL_DEBUGGER_CANCELED_ZH;
+  }
+  return rawReason;
+}
+
 export interface ActiveAccountRuntimeOptions {
   readonly workboard: Workboard;
   readonly store: WorkspaceStorePort;
@@ -36,6 +54,7 @@ export interface ActiveAccountRuntimeOptions {
   readonly accountAbnormalReporter?: GlobalAccountAbnormalReporter | undefined;
   readonly ensureExtensionReady?: ((peer: Peer) => Promise<void>) | undefined;
   readonly otherModuleBusy?: ((profileId: string) => Awaitable<boolean>) | undefined;
+  readonly getFreeMemoryBytes?: (() => number) | undefined;
   readonly dataDirectory: string;
   readonly uploadCacheRoot: string;
   readonly executionAcceptance?: {
@@ -150,6 +169,20 @@ export class ActiveAccountRuntime implements TaskExecutionPort {
     this.options.beforeStart?.();
     const profiles = await this.runtimeProfiles();
     const plans = await this.options.store.tasks.assign(input, profiles);
+    const concurrency = this.options.workboard.browserPermits.max;
+    const queuedProfiles = new Set(
+      plans.filter((p) => p.state === 'QUEUED').map((p) => p.profileId),
+    );
+    if (concurrency >= ACTIVE_LOW_MEMORY_CONCURRENCY_THRESHOLD && queuedProfiles.size > 0) {
+      const freeMemoryBytes = (this.options.getFreeMemoryBytes ?? os.freemem)();
+      if (freeMemoryBytes < ACTIVE_LOW_MEMORY_THRESHOLD_BYTES) {
+        const freeMb = Math.round(freeMemoryBytes / (1024 * 1024));
+        devDiag.emit('WARN', 'TASK_RUNNER', 'ACTIVE_LOW_MEMORY_WARNING', {
+          reason: `当前可用内存约 ${freeMb}MB（低于 2GB），同时运行并发数为 ${concurrency}，建议降低并发浏览器数量以避免页面崩溃或断开`,
+          data: { freeMemoryBytes, freeMb, concurrency, queuedCount: queuedProfiles.size },
+        });
+      }
+    }
     const seenProfiles = new Set<string>();
     for (const plan of plans) {
       if (seenProfiles.has(plan.profileId)) continue;
@@ -231,6 +264,14 @@ export class ActiveAccountRuntime implements TaskExecutionPort {
         activePlan = currentPlan;
         activePlanId = currentPlan.id;
         this.activePlanByProfile.set(profileId, currentPlan.id);
+        let activePeerEpoch = peer?.epoch ?? '';
+        const isUserCanceledDebugger = (
+          epoch: string,
+          connFailureReason?: string | null,
+        ): boolean =>
+          connFailureReason === 'KERNEL_DEBUGGER_CANCELED_BY_USER' ||
+          this.options.kernel?.lastSessionFailureReason?.(profileId, epoch) ===
+            'KERNEL_DEBUGGER_CANCELED_BY_USER';
         try {
           await withBrowserSession(
             {
@@ -252,116 +293,141 @@ export class ActiveAccountRuntime implements TaskExecutionPort {
               signal,
             },
             async (lease) => {
+              activePeerEpoch = lease.peer.epoch;
               const sessionCtx = createSessionNavContext();
-              currentPlan = await this.options.store.tasks.bindPlanAccount(
-                currentPlan.id,
-                lease.accountId,
-              );
-              activePlan = currentPlan;
-              while (!signal.aborted && currentPlan.state === 'RUNNING') {
-                lease.guard();
-                const step = await this.options.store.tasks.currentStepForPlan(
+              try {
+                currentPlan = await this.options.store.tasks.bindPlanAccount(
                   currentPlan.id,
-                  currentPlan.round,
-                  currentPlan.position,
+                  lease.accountId,
                 );
-                if (!step) break;
-                lease.setStepId(step.id);
-                try {
-                  if (step.spec.type === 'post') {
-                    const postResult = await executeDirectPostStep({
-                      plan: currentPlan,
-                      step,
-                      lease,
-                      store: this.options.store,
-                      dataDirectory: this.options.dataDirectory,
-                      uploadCacheRoot: this.options.uploadCacheRoot,
-                      claimedSourceKeys: this.claimedSourceKeys,
-                      sessionCtx,
-                      onProgress: async (nextProgress) => {
-                        try {
-                          await this.options.store.tasks.updateStepProgress(
-                            currentPlan.id,
-                            step.id,
-                            nextProgress,
-                          );
-                        } catch {}
-                      },
-                    });
-                    if (postResult.kind === 'SKIP_EXHAUSTED') {
-                      currentPlan = await this.options.store.tasks.skipStepDirect(
-                        currentPlan.id,
-                        step.id,
-                        'RESOURCE_EXHAUSTED',
-                      );
-                    } else if (postResult.kind === 'FAIL_EXHAUSTED') {
-                      currentPlan = await this.options.store.tasks.failStepDirect(
-                        currentPlan.id,
-                        step.id,
-                        'RESOURCE_EXHAUSTED',
-                        'NOT_PUBLISHED',
-                      );
-                    } else {
-                      currentPlan = await this.options.store.tasks.completeStepDirect(
-                        currentPlan.id,
-                        step.id,
-                        { ...step.progress, published: postResult.published },
-                      );
-                    }
-                  } else {
-                    const browseResult = await executeBrowseStep(
-                      this.options.store,
-                      currentPlan,
-                      step,
-                      lease,
-                      sessionCtx,
-                    );
-                    if (browseResult.kind === 'SKIPPED') {
-                      currentPlan = await this.options.store.tasks.skipStepDirect(
-                        currentPlan.id,
-                        step.id,
-                        browseResult.reason,
-                      );
-                    } else {
-                      currentPlan = await this.options.store.tasks.completeStepDirect(
-                        currentPlan.id,
-                        step.id,
-                        browseResult.progress,
-                      );
-                    }
-                  }
-                  activePlan = currentPlan;
-                } catch (stepError) {
-                  if (isWorkAbortError(stepError) || signal.aborted) throw stepError;
-                  const msg =
-                    stepError instanceof Error
-                      ? stepError.message
-                      : String(stepError ?? 'STEP_FAILED');
-                  if (
-                    isAccountAbnormalError(stepError) ||
-                    /ACCOUNT_BUSY|ACCOUNT_CHANGED|FACEBOOK_(?:EXECUTION_CONTEXT_LOST|PAGE_MISSING)|KERNEL_|TARGET_CLOSED|BROWSER_OFFLINE/i.test(
-                      msg,
-                    ) ||
-                    !lease.peer.online
-                  ) {
-                    throw stepError;
-                  }
-                  const businessResult =
-                    step.spec.type === 'post'
-                      ? /PUBLISH_RESULT_UNCONFIRMED|SUBMIT_DISPATCHED|OPERATION_RESULT_UNCONFIRMED|UNKNOWN/i.test(
-                          msg,
-                        )
-                        ? 'UNKNOWN'
-                        : 'NOT_PUBLISHED'
-                      : 'NOT_APPLICABLE';
-                  currentPlan = await this.options.store.tasks.failStepDirect(
+                activePlan = currentPlan;
+                while (!signal.aborted && currentPlan.state === 'RUNNING') {
+                  lease.guard();
+                  const step = await this.options.store.tasks.currentStepForPlan(
                     currentPlan.id,
-                    step.id,
-                    msg,
-                    businessResult,
+                    currentPlan.round,
+                    currentPlan.position,
                   );
-                  activePlan = currentPlan;
+                  if (!step) break;
+                  lease.setStepId(step.id);
+                  try {
+                    if (step.spec.type === 'post') {
+                      const postResult = await executeDirectPostStep({
+                        plan: currentPlan,
+                        step,
+                        lease,
+                        store: this.options.store,
+                        dataDirectory: this.options.dataDirectory,
+                        uploadCacheRoot: this.options.uploadCacheRoot,
+                        claimedSourceKeys: this.claimedSourceKeys,
+                        sessionCtx,
+                        onProgress: async (nextProgress) => {
+                          try {
+                            await this.options.store.tasks.updateStepProgress(
+                              currentPlan.id,
+                              step.id,
+                              nextProgress,
+                            );
+                          } catch {}
+                        },
+                      });
+                      if (postResult.kind === 'SKIP_EXHAUSTED') {
+                        currentPlan = await this.options.store.tasks.skipStepDirect(
+                          currentPlan.id,
+                          step.id,
+                          'RESOURCE_EXHAUSTED',
+                        );
+                      } else if (postResult.kind === 'FAIL_EXHAUSTED') {
+                        currentPlan = await this.options.store.tasks.failStepDirect(
+                          currentPlan.id,
+                          step.id,
+                          'RESOURCE_EXHAUSTED',
+                          'NOT_PUBLISHED',
+                        );
+                      } else {
+                        currentPlan = await this.options.store.tasks.completeStepDirect(
+                          currentPlan.id,
+                          step.id,
+                          { ...step.progress, published: postResult.published },
+                        );
+                      }
+                    } else {
+                      const browseResult = await executeBrowseStep(
+                        this.options.store,
+                        currentPlan,
+                        step,
+                        lease,
+                        sessionCtx,
+                      );
+                      if (browseResult.kind === 'SKIPPED') {
+                        currentPlan = await this.options.store.tasks.skipStepDirect(
+                          currentPlan.id,
+                          step.id,
+                          browseResult.reason,
+                        );
+                      } else {
+                        currentPlan = await this.options.store.tasks.completeStepDirect(
+                          currentPlan.id,
+                          step.id,
+                          browseResult.progress,
+                        );
+                      }
+                    }
+                    activePlan = currentPlan;
+                  } catch (stepError) {
+                    if (isWorkAbortError(stepError) || signal.aborted) throw stepError;
+                    const msg =
+                      stepError instanceof Error
+                        ? stepError.message
+                        : String(stepError ?? 'STEP_FAILED');
+                    let connFailureReason: string | null | undefined;
+                    try {
+                      connFailureReason = lease.connection.failureReason;
+                    } catch {
+                      connFailureReason = null;
+                    }
+                    if (
+                      isUserCanceledDebugger(lease.peer.epoch, connFailureReason) ||
+                      /KERNEL_DEBUGGER_CANCELED_BY_USER/.test(msg)
+                    ) {
+                      throw Error(KERNEL_DEBUGGER_CANCELED_ZH);
+                    }
+                    if (
+                      isAccountAbnormalError(stepError) ||
+                      isActiveSessionDisconnectError(msg) ||
+                      !lease.peer.online
+                    ) {
+                      throw stepError;
+                    }
+                    const businessResult =
+                      step.spec.type === 'post'
+                        ? /PUBLISH_RESULT_UNCONFIRMED|SUBMIT_DISPATCHED|OPERATION_RESULT_UNCONFIRMED|UNKNOWN/i.test(
+                            msg,
+                          )
+                          ? 'UNKNOWN'
+                          : 'NOT_PUBLISHED'
+                        : 'NOT_APPLICABLE';
+                    currentPlan = await this.options.store.tasks.failStepDirect(
+                      currentPlan.id,
+                      step.id,
+                      msg,
+                      businessResult,
+                    );
+                    activePlan = currentPlan;
+                  }
                 }
+              } catch (sessionError) {
+                if (isWorkAbortError(sessionError) || signal.aborted) throw sessionError;
+                let connFailureReason: string | null | undefined;
+                try {
+                  connFailureReason = lease.connection.failureReason;
+                } catch {
+                  connFailureReason = null;
+                }
+                if (isUserCanceledDebugger(lease.peer.epoch, connFailureReason)) {
+                  throw Error(KERNEL_DEBUGGER_CANCELED_ZH);
+                }
+                throw sessionError;
               }
             },
           );
@@ -386,7 +452,12 @@ export class ActiveAccountRuntime implements TaskExecutionPort {
               await this.options.store.tasks.stopPlanDirect(activePlan.id, abortReason);
             } catch {}
           } else {
-            const reason = err instanceof Error ? err.message : String(err ?? 'TASK_FAILED');
+            const rawReason = err instanceof Error ? err.message : String(err ?? 'TASK_FAILED');
+            const reason = formatActiveRuntimeFailureReason(
+              isUserCanceledDebugger(activePeerEpoch)
+                ? 'KERNEL_DEBUGGER_CANCELED_BY_USER'
+                : rawReason,
+            );
             try {
               await this.options.store.tasks.failPlanDirect(activePlan.id, reason);
             } catch {}

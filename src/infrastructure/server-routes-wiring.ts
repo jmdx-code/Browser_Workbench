@@ -10,6 +10,7 @@ import { GroupPosterService } from '../application/group-poster-service.js';
 import { AutoSchedulerService } from '../application/auto-scheduler-service.js';
 import { GoogleSheetsService } from '../application/google-sheets-service.js';
 import { GroupInviterService } from '../application/group-inviter-service.js';
+import { PluginHostService } from '../application/plugin-host-service.js';
 import { TaskService } from '../application/task-service.js';
 import { ResourceTableService } from '../application/resource-table-service.js';
 import { ResourceDownloadService } from '../application/resource-download-service.js';
@@ -55,6 +56,7 @@ import { GoogleOAuthManager } from './google-oauth.js';
 import { GoogleSheetsRestClient } from './google-sheets-client.js';
 import { SheetImageHostClient } from './sheet-image-host.js';
 import { GoogleSheetsAutomationBridge } from './google-sheets-automation-bridge.js';
+import { PluginHostRuntime } from './plugin-host-runtime.js';
 import {
   createBluestacksRuntime,
   openDesktopAiWorkspaceViaParent,
@@ -107,6 +109,8 @@ interface ServerRoutesContextRefs {
   getAutoSchedulerService: () => AutoSchedulerService | undefined;
   setGoogleSheetsService: (v: GoogleSheetsService) => void;
   getGoogleSheetsService: () => GoogleSheetsService | undefined;
+  setPluginHost: (v: PluginHostService) => void;
+  getPluginHost: () => PluginHostService | undefined;
   setAgentBrowserManager: (v: AgentBrowserManager) => void;
   setMcpHttpHandler: (
     h: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<boolean>,
@@ -542,6 +546,7 @@ export function buildServerAppRoutes({
     bluestacksService,
     getAutoSchedulerService: () => refs.getAutoSchedulerService(),
     getGoogleSheetsService: () => refs.getGoogleSheetsService(),
+    getPluginHost: () => refs.getPluginHost(),
     browserWindow,
     windowLayout: refs.getWindowLayout(),
     captureDiagnostics,
@@ -594,13 +599,33 @@ export function buildServerAppRoutes({
   });
   refs.setAutoSchedulerService(autoSchedulerService);
   const googleOAuthManager = new GoogleOAuthManager(repository.googleSheets);
+  const googleSheetsClient = new GoogleSheetsRestClient(googleOAuthManager);
+  const sheetImageHost = new SheetImageHostClient(repository.googleSheets, googleOAuthManager);
+  const pluginHost = new PluginHostService(
+    new PluginHostRuntime({
+      rootDir: root,
+      dataDir,
+      core,
+      getMainKernel: () => refs.getMainKernel(),
+      workboard,
+      featureExecution,
+      workspaceService,
+      profileLifecycle,
+      googleOAuth: googleOAuthManager,
+      googleSheetsApi: googleSheetsClient,
+      imageHost: sheetImageHost,
+    }),
+    featureExecution,
+    eventHub,
+  );
+  refs.setPluginHost(pluginHost);
   const googleSheetsService = new GoogleSheetsService(repository.googleSheets, {
     workspace: workspaceService,
     groupBumper: groupBumperService,
     bluestacks: bluestacksService,
     oauth: googleOAuthManager,
-    sheetsApi: new GoogleSheetsRestClient(googleOAuthManager),
-    imageHost: new SheetImageHostClient(repository.googleSheets, googleOAuthManager),
+    sheetsApi: googleSheetsClient,
+    imageHost: sheetImageHost,
     automation: new GoogleSheetsAutomationBridge(
       core,
       () => refs.getMainKernel() ?? null,
@@ -697,6 +722,7 @@ export function buildServerAppRoutes({
     eventHub,
     repository.activityStats,
     (id: string) => workboard.isCarrierBusy(id),
+    pluginHost,
   ] as const;
   return {
     apiArgs,

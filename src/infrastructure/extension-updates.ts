@@ -1,7 +1,7 @@
 import type { TaskRepository } from '../domain/tasks.js';
 import type { Core, Peer } from '../bridge/core.js';
 import type { Awaitable } from '../domain/persistence.js';
-import type { ReloadResult } from '../shared/software-update.js';
+import { semverCompare, type ReloadResult } from '../shared/software-update.js';
 export class ExtensionUpdates {
   readonly autoReloadAttempted = new Map<string, string>();
   private readonly checking = new Set<string>();
@@ -16,10 +16,19 @@ export class ExtensionUpdates {
     this.bundledVersion = version;
   }
   async automatic(peer: Peer) {
+    const requireAdoptCap = (() => {
+      try {
+        return semverCompare(this.bundledVersion, '0.3.92') >= 0;
+      } catch {
+        return false;
+      }
+    })();
     const missingRequiredCap =
       !peer.capabilities?.includes('browser-window-reveal-v1') ||
       !peer.capabilities?.includes('browser-window-close-v1') ||
-      !peer.capabilities?.includes('kernel-passive-page-reveal-v1');
+      !peer.capabilities?.includes('kernel-passive-page-reveal-v1') ||
+      !peer.capabilities?.includes('browser-tabs-list-v1') ||
+      (requireAdoptCap && !peer.capabilities?.includes('agent-browser-tab-adopt-v1'));
     if (peer.extensionVersion === this.bundledVersion && !missingRequiredCap) {
       this.autoReloadAttempted.delete(peer.profileId);
       return;

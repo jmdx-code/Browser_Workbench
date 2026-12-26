@@ -9,7 +9,14 @@ import {
   type ReactNode,
 } from 'react';
 import type { QuickScheduleSeed } from '../shared/auto-scheduler.js';
-import type { Combination, Profile, SavedCombination, Workspace } from '../shared/contracts.js';
+import { bluestacksDisplayTitle } from '../shared/bluestacks.js';
+import {
+  profileDisplayName,
+  type Combination,
+  type Profile,
+  type SavedCombination,
+  type Workspace,
+} from '../shared/contracts.js';
 import type { PostBumpStatusValue } from '../shared/post-bump-records.js';
 import type { Inspection } from '../shared/profile-inspection.js';
 import type { ResourceUsageSummaryValue } from '../shared/resource-table.js';
@@ -46,8 +53,20 @@ const GroupPosterPage = lz(() => import('./group-poster-page.js').then((m) => m.
 const GoogleSheetsPage = lz(() =>
   import('./modules/sheets/google-sheets-page.js').then((m) => m.GoogleSheetsPage),
 );
+const DailyRiskLimitModal = lz(() =>
+  import('./modules/daily-risk-limit-modal.js').then((m) => m.DailyRiskLimitModal),
+);
 const PostBumpRecordsPage = lz(() =>
   import('./modules/post-bump-records-page.js').then((m) => m.PostBumpRecordsPage),
+);
+const PluginManagerPage = lz(() =>
+  import('./modules/plugin-manager-page.js').then((m) => m.PluginManagerPage),
+);
+const PluginHostFrame = lz(() =>
+  import('./modules/plugin-host-frame.js').then((m) => m.PluginHostFrame),
+);
+const PluginToolboxHub = lz(() =>
+  import('./modules/toolbox/plugin-toolbox-hub.js').then((m) => m.PluginToolboxHub),
 );
 const Sidebar = lz(() => import('./sidebar.js').then((m) => m.Sidebar));
 const BluestacksSidebar = lz(() =>
@@ -118,7 +137,10 @@ export type View =
   | { kind: 'bluestacks-group-poster' }
   | { kind: 'bluestacks-group-bumper' }
   | { kind: 'bluestacks-page-bumper' }
-  | { kind: 'bluestacks-group-inviter' };
+  | { kind: 'bluestacks-group-inviter' }
+  | { kind: 'plugin-hub' }
+  | { kind: 'plugin-manager' }
+  | { kind: 'plugin'; pluginId: string };
 export interface LedgerFilterState {
   tab: RecordsTabId;
   status: 'all' | PostBumpStatusValue;
@@ -162,6 +184,15 @@ interface RouterCtx {
   onOpenMenuSection: (section: 'logs' | 'google-sheets') => void;
   onCarrierChange?: (carrier: 'browser' | 'bluestacks') => void;
   navigate: (next: View) => Promise<void>;
+  onlineProfilesCount?: number;
+  totalProfilesCount?: number;
+  pendingReviewCount?: number;
+  hostChromeVisible?: boolean;
+  onToggleHostChrome?: () => void;
+  onExitToolbox?: () => void;
+  onSelectToolboxHub?: () => void;
+  onSelectToolboxManager?: () => void;
+  onSelectToolboxPlugin?: (pluginId: string) => void;
 }
 export function WorkbenchViewRouter({
   shell: s,
@@ -241,6 +272,7 @@ export function WorkbenchViewRouter({
   const sheetKind = SHEET_KIND_BY_VIEW[v.kind];
   const activeCarrier = v.kind === 'bluestacks-active' ? 'bluestacks' : 'browser';
   const editCarrier = v.kind === 'edit' ? (v.carrier ?? r.carrier) : r.carrier;
+  const [riskLimitCarrier, setRiskLimitCarrier] = useState<'browser' | 'bluestacks' | null>(null);
   const openEditView = (row: SavedCombination | null, initialValue?: Combination) =>
     r.setView({
       kind: 'edit',
@@ -378,6 +410,7 @@ export function WorkbenchViewRouter({
               m.refreshPoster();
             }}
             onOpenRecords={() => r.openLedgerRecords({ tab: 'bumps' })}
+            onOpenRiskLimits={(c) => setRiskLimitCarrier(c)}
             {...bsCommon}
           />
         )}
@@ -390,8 +423,14 @@ export function WorkbenchViewRouter({
             profileGroups={s.workspace.groups}
             profiles={s.workspace.profiles}
             bluestacksState={m.bluestacks}
+            sharedGroups={m.groupPoster?.groups ?? m.groupBumper?.groups ?? []}
+            activeCarrier={r.carrier}
+            selectedProfileIds={s.selected}
+            selectedBluestacksIds={s.selectedBluestacks}
+            onRefreshSharedGroups={async () => syncShared(true, true, false)}
             onSelectKind={(nextKind) => void r.navigate({ kind: VIEW_BY_SHEET_KIND[nextKind] })}
             onOpenAuthMenu={() => r.onOpenMenuSection('google-sheets')}
+            onOpenRiskLimits={(c) => setRiskLimitCarrier(c)}
             onNotify={s.setMessage}
           />
         )}
@@ -486,6 +525,87 @@ export function WorkbenchViewRouter({
             notify={s.setMessage}
           />
         )}
+        {riskLimitCarrier && (
+          <DailyRiskLimitModal
+            carrier={riskLimitCarrier}
+            targets={
+              riskLimitCarrier === 'bluestacks'
+                ? (m.bluestacks?.instances ?? []).map((inst) => ({
+                    id: inst.id,
+                    title: bluestacksDisplayTitle(inst),
+                    subtitle: inst.accountName || inst.accountId || undefined,
+                  }))
+                : s.workspace.profiles.map((prof) => ({
+                    id: prof.id,
+                    title: profileDisplayName(prof),
+                    subtitle: prof.account.name || prof.account.id || undefined,
+                  }))
+            }
+            bluestacksState={m.bluestacks ?? undefined}
+            onBluestacksChange={m.setBluestacks}
+            onNotify={s.setMessage}
+            onClose={() => setRiskLimitCarrier(null)}
+          />
+        )}
+        {v.kind === 'plugin-hub' && (
+          <PluginToolboxHub
+            overview={m.pluginsOverview}
+            profiles={s.workspace.profiles}
+            onOpenPlugin={(pluginId) => void r.navigate({ kind: 'plugin', pluginId })}
+            onOpenManager={() => void r.navigate({ kind: 'plugin-manager' })}
+            onOpenExternalDir={async () => {
+              await api.pluginOpenDir();
+              s.setMessage('已打开外部插件目录');
+            }}
+          />
+        )}
+        {v.kind === 'plugin-manager' && (
+          <PluginManagerPage
+            overview={m.pluginsOverview}
+            onEnable={async (pluginId) => {
+              m.setPluginsOverview(await api.pluginEnable(pluginId));
+              s.setMessage('已启用插件');
+            }}
+            onDisable={async (pluginId) => {
+              m.setPluginsOverview(await api.pluginDisable(pluginId));
+              s.setMessage('已停用插件');
+            }}
+            onReload={async (pluginId) => {
+              m.setPluginsOverview(await api.pluginReload(pluginId));
+              s.setMessage('已热重载插件');
+            }}
+            onRescan={async () => {
+              m.setPluginsOverview(await api.pluginRescan());
+              s.setMessage('已完成插件目录扫描');
+            }}
+            onOpenDir={async () => {
+              await api.pluginOpenDir();
+              s.setMessage('已打开外部插件目录');
+            }}
+            onOpenPlugin={(pluginId) => void r.navigate({ kind: 'plugin', pluginId })}
+          />
+        )}
+        {v.kind === 'plugin' && (
+          <PluginHostFrame
+            plugin={m.pluginsOverview?.plugins.find((pl) => pl.id === v.pluginId) ?? null}
+            overview={m.pluginsOverview}
+            profiles={s.workspace.profiles}
+            selectedProfileIds={s.selected}
+            onlineProfilesCount={r.onlineProfilesCount}
+            totalProfilesCount={r.totalProfilesCount}
+            pendingReviewCount={r.pendingReviewCount}
+            hostChromeVisible={r.hostChromeVisible}
+            onToggleHostChrome={r.onToggleHostChrome}
+            onExitToolbox={r.onExitToolbox}
+            onSelectHub={r.onSelectToolboxHub}
+            onSelectManager={r.onSelectToolboxManager}
+            onSelectPlugin={r.onSelectToolboxPlugin}
+            onReload={async (pluginId) => {
+              m.setPluginsOverview(await api.pluginReload(pluginId));
+            }}
+            onNotify={s.setMessage}
+          />
+        )}
       </Suspense>
     </WorkbenchErrorBoundary>
   );
@@ -578,7 +698,7 @@ export function WorkbenchSidebarPane({
     forceRefreshWorkspace,
     setMessage,
   } = shell;
-  const { bluestacks, setBluestacks, groupBumper, groupInviter } = mods;
+  const { bluestacks, setBluestacks, groupBumper, groupInviter, googleSheets } = mods;
   const bsMode =
     viewKind === 'bluestacks-active' ||
     viewKind === 'bluestacks-group-poster' ||
@@ -601,6 +721,7 @@ export function WorkbenchSidebarPane({
           <BluestacksSidebar
             mode={bsMode}
             state={bluestacks}
+            googleSheetsActiveProfiles={googleSheets?.activeProfiles}
             onChange={setBluestacks}
             selected={selectedBluestacks}
             onSelect={setSelectedBluestacks}

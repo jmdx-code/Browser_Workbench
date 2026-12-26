@@ -5,7 +5,9 @@ import {
   BumperGroupTargetsInput,
   BumperPageTargetsInput,
   BumperSettings,
+  RecheckPendingOperationsInput,
   ResolvePendingOperationInput,
+  ResolvePendingOperationsBatchInput,
   StartPageBumper,
   isTargetIncomplete,
   type BumperComment,
@@ -17,6 +19,8 @@ import {
   type BumperState,
   type BumperTarget,
   type PendingOperationResolution,
+  type PendingRecheckItemResult,
+  type PendingRecheckResult,
 } from '../shared/group-bumper.js';
 import type { CheckDailyRiskLimitFn } from '../shared/daily-risk-limits.js';
 import type { PostBumpRecordsPort } from '../shared/post-bump-records.js';
@@ -96,6 +100,7 @@ export interface BumperRunner {
   hasControl?(id: string): boolean;
   isReadingProfile?(id: string): boolean;
   hasMetadataReads?(): boolean;
+  recheckPendingOperation?(op: BumperPendingOperation): Promise<PendingRecheckItemResult>;
 }
 export type BumperMode = 'group-bumper' | 'page-bumper';
 const RUNNING_ADD_STATUS = '已保存新增目标（运行中暂不抓取头像，停止后可点「读取资料」补齐）';
@@ -114,8 +119,20 @@ export const buildStaggeredBumperQueues = (
   profileIds: readonly string[],
   targets: readonly BumperTarget[],
 ) => buildStaggeredQueues(profileIds, targets);
+const DEFAULT_AUTO_RECONCILE_DELAY_MS = 40_000;
+function isValidAutoReconcilePostUrl(url: string | undefined): boolean {
+  const trimmed = url?.trim() ?? '';
+  return /^https:\/\/(?:www\.|m\.)?facebook\.com\//i.test(trimmed);
+}
 export class GroupBumperService {
   private readonly runtime: BumperRuntimeContext;
+  private readonly autoReconcileDelayMs: number;
+  private readonly autoReconcileAttemptedIds = new Set<string>();
+  private readonly autoReconcileTimers = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout>; profileId: string }
+  >();
+  private disposed = false;
   constructor(
     private readonly repo: CompatibleRepository<BumperRepository>,
     private readonly runner: BumperRunner,
@@ -128,7 +145,12 @@ export class GroupBumperService {
     ) => Promise<BumperRefreshResult | void>,
     staggerScale = 1,
     stopAvatarRefresh?: (kind?: 'groups' | 'pages') => void,
+    options?: { autoReconcileDelayMs?: number },
   ) {
+    this.autoReconcileDelayMs = Math.max(
+      1,
+      Math.round(options?.autoReconcileDelayMs ?? DEFAULT_AUTO_RECONCILE_DELAY_MS),
+    );
     this.runtime = createBumperRuntime({
       repo,
       runner,
@@ -137,8 +159,74 @@ export class GroupBumperService {
       refreshAvatars,
       staggerScale,
       stopAvatarRefresh,
+      onPendingIssue: () => {
+        void this.scanAndScheduleAutoReconcile();
+      },
     });
   }
+  private clearAutoReconcileTimers(profileIds?: readonly string[]): void {
+    const filterSet = profileIds?.length ? new Set(profileIds) : null;
+    for (const [opId, entry] of this.autoReconcileTimers.entries()) {
+      if (filterSet && !filterSet.has(entry.profileId)) continue;
+      clearTimeout(entry.timer);
+      this.autoReconcileTimers.delete(opId);
+    }
+  }
+  private async runAutoReconcileOnce(opId: string): Promise<void> {
+    this.autoReconcileTimers.delete(opId);
+    if (this.disposed || !this.runner.recheckPendingOperation) return;
+    try {
+      const pending = (await this.repo.pendingReviewOperations?.()) ?? [];
+      const liveOp = pending.find((item) => item.id === opId);
+      if (!liveOp) return;
+      if (!this.runner.ready(liveOp.profileId)) return;
+      if (
+        this.isProfileRunning(liveOp.profileId) ||
+        this.runner.hasControl?.(liveOp.profileId) === true ||
+        (await this.runner.busy(liveOp.profileId).catch(() => true))
+      ) {
+        return;
+      }
+      const res = await this.runner.recheckPendingOperation(liveOp);
+      if (this.disposed) return;
+      if (
+        (res.verdict === 'confirmed' || res.verdict === 'not_applied') &&
+        this.repo.resolvePendingOperation
+      ) {
+        await this.repo.resolvePendingOperation({
+          operationId: liveOp.id,
+          resolution: res.verdict,
+          reason: res.detail,
+        });
+      }
+    } catch {
+      // Leave operation cleanly in PENDING_REVIEW for manual inspection; never retry twice.
+    }
+  }
+  private scheduleAutoReconcile(ops: readonly BumperPendingOperation[]): void {
+    if (this.disposed || !this.runner.recheckPendingOperation) return;
+    for (const op of ops) {
+      if (this.autoReconcileAttemptedIds.has(op.id) || this.autoReconcileTimers.has(op.id))
+        continue;
+      if (op.actionKind === 'story_share') continue;
+      if (!isValidAutoReconcilePostUrl(op.postUrl)) continue;
+      if (op.actionKind === 'comment' && !op.commentText?.trim()) continue;
+      this.autoReconcileAttemptedIds.add(op.id);
+      const timer = setTimeout(() => {
+        void this.runAutoReconcileOnce(op.id);
+      }, this.autoReconcileDelayMs);
+      timer.unref?.();
+      this.autoReconcileTimers.set(op.id, { timer, profileId: op.profileId });
+    }
+  }
+  private async scanAndScheduleAutoReconcile(): Promise<void> {
+    if (this.disposed || !this.runner.recheckPendingOperation) return;
+    try {
+      const ops = (await this.repo.pendingReviewOperations?.()) ?? [];
+      this.scheduleAutoReconcile(ops);
+    } catch {}
+  }
+  getPendingAutoReconcileCount = (): number => this.autoReconcileTimers.size;
   setFeatureExecutionRegistry = (registry: FeatureExecutionRegistry) =>
     void (this.runtime.featureExecution = registry);
   setProfileLifecycle = (lifecycle: ProfileLifecyclePort) =>
@@ -149,6 +237,8 @@ export class GroupBumperService {
   setCheckDailyRiskLimit = (fn: CheckDailyRiskLimitFn) =>
     void (this.runtime.checkDailyRiskLimit = fn);
   async shutdown(): Promise<void> {
+    this.disposed = true;
+    this.clearAutoReconcileTimers();
     this.runtime.refreshAbort?.abort();
     if (this.hasActiveExecution()) await this.stop().catch(() => {});
   }
@@ -178,8 +268,6 @@ export class GroupBumperService {
       extra,
       groupCounts,
       pageCounts,
-      pageSettings,
-      pageComments,
       groupTotal,
       pageTotal,
       pendingReviewOperations,
@@ -190,12 +278,11 @@ export class GroupBumperService {
       this.runtime.summary(),
       this.repo.todayCounts('group'),
       this.repo.todayCounts('page'),
-      this.repo.pageSettings ? this.repo.pageSettings() : undefined,
-      this.repo.comments ? this.repo.comments('page') : [],
       this.repo.total ? this.repo.total('group') : undefined,
       this.repo.total ? this.repo.total('page') : 0,
       this.repo.pendingReviewOperations?.() ?? [],
     ]);
+    this.scheduleAutoReconcile(pendingReviewOperations);
     const makeIdle = (today: number): BumperProfileStat => ({
       today,
       session: 0,
@@ -208,9 +295,9 @@ export class GroupBumperService {
       groups,
       pages,
       settings,
-      pageSettings: pageSettings ?? this.runtime.fallbackPageSettings ?? settings,
+      pageSettings: settings,
       comments: extra.comments,
-      pageComments,
+      pageComments: extra.comments,
       total: groupTotal ?? extra.total,
       pageTotal,
       running: this.hasActiveExecutionInMode('group-bumper'),
@@ -319,16 +406,13 @@ export class GroupBumperService {
         }
       } else if (action === 'groups/delete' || action === 'pages/delete') {
         await this.repo.deleteTargets(kind, input);
-      } else if (action === 'settings') {
+      } else if (action === 'settings' || action === 'page-settings') {
         const saved = (await this.repo.saveSettings(input)) ?? BumperSettings.parse(input);
+        rt.fallbackPageSettings = saved;
         for (const live of rt.liveGroupSettings) Object.assign(live, saved);
-      } else if (action === 'page-settings') {
-        const saved = this.repo.savePageSettings
-          ? ((await this.repo.savePageSettings(input)) ?? BumperSettings.parse(input))
-          : (rt.fallbackPageSettings = BumperSettings.parse(input));
         for (const live of rt.livePageSettings) Object.assign(live, saved);
       } else if (action === 'comments' || action === 'page-comments') {
-        await this.repo.saveComments(input, action === 'comments' ? 'group' : 'page');
+        await this.repo.saveComments(input, 'group');
       } else if (action === 'logs/delete') {
         await this.repo.deleteLogs(input);
         const raw =
@@ -380,39 +464,95 @@ export class GroupBumperService {
       parsed.resolution === 'confirmed' ? '已确认待核对顶贴记录' : '已解锁待核对顶贴目标';
     return this.state();
   };
-  stop = (profileIds?: string[], mode?: BumperMode) =>
-    this.runAndState(() => stopBumperProfiles(this.runtime, profileIds, mode));
+  resolvePendingOperationsBatch = async (input: unknown): Promise<BumperState> => {
+    this.assertAllowed();
+    const parsed = ResolvePendingOperationsBatchInput.parse(input);
+    if (!this.repo.resolvePendingOperation)
+      throw new ProductError('BUMPER_RESOLVE_UNAVAILABLE', '当前存储不支持待核对操作处理', 501);
+    const uniqueIds = [...new Set(parsed.operationIds)];
+    for (const operationId of uniqueIds) {
+      await this.repo.resolvePendingOperation({
+        operationId,
+        resolution: parsed.resolution,
+        ...(parsed.note ? { note: parsed.note } : {}),
+        ...(parsed.reason ? { reason: parsed.reason } : {}),
+      });
+    }
+    this.runtime.statusText =
+      parsed.resolution === 'confirmed'
+        ? `已批量确认 ${uniqueIds.length} 条待核对顶贴记录`
+        : `已批量解锁 ${uniqueIds.length} 条待核对顶贴目标`;
+    return this.state();
+  };
+  recheckPendingOperations = async (input: unknown = {}): Promise<PendingRecheckResult> => {
+    this.assertAllowed();
+    const parsed = RecheckPendingOperationsInput.parse(input ?? {});
+    const allPending = (await this.repo.pendingReviewOperations?.()) ?? [];
+    const wanted = parsed.operationIds?.length ? new Set(parsed.operationIds) : null;
+    const targets = wanted ? allPending.filter((op) => wanted.has(op.id)) : allPending;
+    const results: PendingRecheckItemResult[] = [];
+    let confirmedCount = 0;
+    let notAppliedCount = 0;
+    let inconclusiveCount = 0;
+    for (const op of targets) {
+      this.autoReconcileAttemptedIds.add(op.id);
+      const pendingTimer = this.autoReconcileTimers.get(op.id);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer.timer);
+        this.autoReconcileTimers.delete(op.id);
+      }
+      const outcome: PendingRecheckItemResult = this.runner.recheckPendingOperation
+        ? await this.runner.recheckPendingOperation(op).catch((err) => ({
+            operationId: op.id,
+            verdict: 'inconclusive' as const,
+            detail: errMsg(err),
+          }))
+        : {
+            operationId: op.id,
+            verdict: 'inconclusive',
+            detail: '当前运行器不支持自动复查',
+          };
+      if (
+        (outcome.verdict === 'confirmed' || outcome.verdict === 'not_applied') &&
+        this.repo.resolvePendingOperation
+      ) {
+        await this.repo.resolvePendingOperation({
+          operationId: op.id,
+          resolution: outcome.verdict,
+          reason: outcome.detail,
+        });
+        if (outcome.verdict === 'confirmed') confirmedCount++;
+        else notAppliedCount++;
+      } else {
+        inconclusiveCount++;
+      }
+      results.push(outcome);
+    }
+    this.runtime.statusText = `自动复查完成：确认已发 ${confirmedCount} 条，解锁未发 ${notAppliedCount} 条，需人工核对 ${inconclusiveCount} 条`;
+    return {
+      results,
+      confirmedCount,
+      notAppliedCount,
+      inconclusiveCount,
+      state: await this.state(),
+    };
+  };
+  stop = (profileIds?: string[], mode?: BumperMode) => {
+    this.clearAutoReconcileTimers(profileIds);
+    return this.runAndState(() => stopBumperProfiles(this.runtime, profileIds, mode));
+  };
   runScheduledProfileStep = (input: Parameters<typeof runScheduledBumperProfileStep>[1]) =>
     runScheduledBumperProfileStep(this.runtime, input);
   async syncMaxConcurrency(maxConcurrentProfiles: number): Promise<void> {
     const capped = Math.max(1, Math.min(50, Math.round(maxConcurrentProfiles)));
     this.runtime.workboard.browserPermits.setLimit(capped);
-    const syncScope = async (
-      cur: BumperSettings,
-      save: (next: BumperSettings) => unknown,
-      liveSet: Set<BumperSettings>,
-    ) => {
-      if (cur.maxConcurrentProfiles === capped) return;
+    const cur = await this.repo.settings();
+    if (cur.maxConcurrentProfiles !== capped) {
       const next = BumperSettings.parse({ ...cur, maxConcurrentProfiles: capped });
-      const saved = (await save(next)) ?? next;
-      for (const live of liveSet) Object.assign(live, saved);
-    };
-    await syncScope(
-      await this.repo.settings(),
-      (v) => this.repo.saveSettings(v),
-      this.runtime.liveGroupSettings,
-    );
-    if (this.repo.pageSettings && this.repo.savePageSettings)
-      await syncScope(
-        await this.repo.pageSettings(),
-        (v) => this.repo.savePageSettings?.(v),
-        this.runtime.livePageSettings,
-      );
-    else if (this.runtime.fallbackPageSettings)
-      await syncScope(
-        this.runtime.fallbackPageSettings,
-        (v) => (this.runtime.fallbackPageSettings = v),
-        this.runtime.livePageSettings,
-      );
+      const saved = (await this.repo.saveSettings(next)) ?? next;
+      this.runtime.fallbackPageSettings = saved;
+      for (const live of this.runtime.liveGroupSettings) Object.assign(live, saved);
+      for (const live of this.runtime.livePageSettings) Object.assign(live, saved);
+    }
   }
 }

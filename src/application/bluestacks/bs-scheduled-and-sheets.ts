@@ -4,6 +4,7 @@ import {
   resolveEffectiveBsAccountId,
   type BluestacksInstance,
 } from '../../shared/bluestacks.js';
+import { isUncertainAutomationError } from '../../shared/automation-errors.js';
 import { inferBumperSourceMode } from '../../shared/google-sheets-metrics.js';
 import {
   PAGE_TIMELINE_SYNTHETIC_GROUP_ID,
@@ -375,17 +376,19 @@ export async function runDirectPostsForSheet(
     posts: ReadonlyArray<BsDirectPostInput>;
     settings: BumperSettings;
     commentPool: readonly string[];
-    pageSettings?: BumperSettings;
     groupBumpMode?: SheetGroupBumpMode;
     groupFallbackToDirect?: boolean;
     pageBumpMode?: SheetPageBumpMode;
     pageFallbackToDirect?: boolean;
-    pageCommentPool?: readonly string[];
-    useSeparatePageComments?: boolean;
     resolveLiveConfig?: () => Promise<BsLiveDirectBumpConfig | null>;
     signal?: AbortSignal;
     onProgress?: (status: string) => void;
     onPostDone?: (res: BsPostDone) => void | Promise<void>;
+    onPostSkipped?: (info: {
+      postCode: string;
+      postId?: string;
+      reason: string;
+    }) => Promise<void> | void;
   },
 ): Promise<{ bumped: number; attempted: number }> {
   if (!ctx.runner.runDirectPosts) return { bumped: 0, attempted: 0 };
@@ -396,7 +399,6 @@ export async function runDirectPostsForSheet(
   }
   const knownPages = await Promise.resolve(ctx.repo.targets('pages')).catch(() => []);
   const runnerOptions: BsDirectPostsOptions = {
-    ...(input.pageSettings ? { pageSettings: input.pageSettings } : {}),
     ...(input.groupBumpMode !== undefined ? { groupBumpMode: input.groupBumpMode } : {}),
     ...(input.groupFallbackToDirect !== undefined
       ? { groupFallbackToDirect: input.groupFallbackToDirect }
@@ -404,10 +406,6 @@ export async function runDirectPostsForSheet(
     ...(input.pageBumpMode !== undefined ? { pageBumpMode: input.pageBumpMode } : {}),
     ...(input.pageFallbackToDirect !== undefined
       ? { pageFallbackToDirect: input.pageFallbackToDirect }
-      : {}),
-    ...(input.pageCommentPool !== undefined ? { pageCommentPool: input.pageCommentPool } : {}),
-    ...(input.useSeparatePageComments !== undefined
-      ? { useSeparatePageComments: input.useSeparatePageComments }
       : {}),
     ...(knownPages.length > 0 ? { knownPages } : {}),
     ...(input.resolveLiveConfig ? { resolveLiveConfig: input.resolveLiveConfig } : {}),
@@ -429,7 +427,11 @@ export async function runDirectPostsForSheet(
               input.settings,
               input.commentPool,
               controller.signal,
-              { status: (text) => input.onProgress?.(text), onPostDone: input.onPostDone },
+              {
+                status: (text) => input.onProgress?.(text),
+                onPostDone: input.onPostDone,
+                onPostSkipped: input.onPostSkipped,
+              },
               runnerOptions,
             )) ?? { bumped: 0, attempted: 0 }
           );
@@ -472,7 +474,10 @@ export async function syncOnlineInstanceIdentityForSheet(
 ): Promise<BluestacksInstance | null> {
   const syncFn = ctx.devices.syncCurrentIdentityIfNeeded;
   if (!syncFn) return null;
-  if (isInstanceBusyInOtherWorker(ctx, instanceId) || (await isExternallyBusy(ctx, instanceId))) {
+  if (
+    isInstanceBusyInOtherWorker(ctx, instanceId) ||
+    (await isExternallyBusy(ctx, instanceId, ['google-sheets']))
+  ) {
     return null;
   }
   const { controller, abortedInitially, detach } = linkAbortSignal(signal);
@@ -481,7 +486,7 @@ export async function syncOnlineInstanceIdentityForSheet(
     return await withBsCarrierPermit(ctx, instanceId, controller.signal, async () => {
       if (
         isInstanceBusyInOtherWorker(ctx, instanceId) ||
-        (await isExternallyBusy(ctx, instanceId))
+        (await isExternallyBusy(ctx, instanceId, ['google-sheets']))
       ) {
         return null;
       }
@@ -504,30 +509,66 @@ export async function runDirectPosterForSheet(
     targetPageId?: string;
     targetPageName?: string;
     material: PosterMaterial;
+    materials?: readonly PosterMaterial[];
     targets: readonly BumperTarget[];
+    claimNextGroupJob?: () =>
+      | Promise<{ group: BumperTarget; material: PosterMaterial } | null>
+      | { group: BumperTarget; material: PosterMaterial }
+      | null;
+    releaseGroupJob?: (groupId: string, materialId: string, posted: boolean) => void;
     closeOnFinish?: boolean;
     signal?: AbortSignal;
     onStatus?: (text: string) => void;
     onPosted?: (log: PosterLog, isTimeline: boolean) => Promise<void> | void;
+    onTargetFailed?: (info: {
+      groupId: string;
+      groupName: string;
+      isTimeline: boolean;
+      material: PosterMaterial;
+      reason: string;
+    }) => Promise<void> | void;
   },
-): Promise<{ postedCount: number; timelinePosted: boolean; error?: string }> {
+): Promise<{
+  postedCount: number;
+  timelinePosted: boolean;
+  error?: string;
+  uncertainTargets?: Array<{
+    isTimeline: boolean;
+    groupId: string;
+    groupName: string;
+    reason: string;
+  }>;
+  failureRecorded?: boolean;
+}> {
   const posterRunner = ctx.extra?.posterRunner;
   if (!posterRunner)
-    return { postedCount: 0, timelinePosted: false, error: '蓝蝶发帖执行器未就绪' };
+    return {
+      postedCount: 0,
+      timelinePosted: false,
+      error: '蓝蝶发帖执行器未就绪',
+      failureRecorded: false,
+    };
   if (isProfileRunning(ctx, input.instanceId)) {
     const msg = '跳过：该蓝蝶窗口正在执行其他任务';
     input.onStatus?.(msg);
-    return { postedCount: 0, timelinePosted: false, error: msg };
+    return { postedCount: 0, timelinePosted: false, error: msg, failureRecorded: false };
   }
   const blockedMsg = await guardInstanceRiskQuota(ctx, input.instanceId, 'post');
   if (blockedMsg) {
     input.onStatus?.(blockedMsg);
-    return { postedCount: 0, timelinePosted: false, error: blockedMsg };
+    return { postedCount: 0, timelinePosted: false, error: blockedMsg, failureRecorded: false };
   }
   let postedCount = 0;
   let timelinePosted = false;
   let errorMsg: string | undefined;
   let shouldCloseOnExit = false;
+  let failureRecorded = false;
+  const uncertainTargets: Array<{
+    isTimeline: boolean;
+    groupId: string;
+    groupName: string;
+    reason: string;
+  }> = [];
   await runLinkedExtraWorker(
     ctx,
     input.instanceId,
@@ -557,6 +598,13 @@ export async function runDirectPosterForSheet(
               { openHomeIfNeeded: true, verifyMenuName: true, menuCheckMaxAgeMs: 120_000 },
             );
           }
+          if (inst.accountState !== 'logged-in') {
+            const abnMsg =
+              inst.lastStatus?.trim() || `蓝蝶账号处于异常状态 (${inst.accountState})，已跳过发帖`;
+            errorMsg = abnMsg;
+            input.onStatus?.(abnMsg);
+            return;
+          }
           const normId = (input.targetPageId ?? '').trim().toLowerCase();
           const normName = (input.targetPageName ?? '').trim().toLowerCase();
           const currentNumericId = resolveDisplayBsNumericId(inst).toLowerCase();
@@ -576,10 +624,14 @@ export async function runDirectPosterForSheet(
             input.onStatus?.(mismatchMsg);
             return;
           }
-          const preparedMaterial =
-            input.material.mediaSource.trim() && ctx.extra?.ensurePosterMaterialLocal
-              ? await ctx.extra.ensurePosterMaterialLocal(input.material)
-              : input.material;
+          const sourceMaterials = input.materials?.length ? input.materials : [input.material];
+          const preparedMaterials = await Promise.all(
+            sourceMaterials.map((mat) =>
+              mat.mediaSource.trim() && ctx.extra?.ensurePosterMaterialLocal
+                ? ctx.extra.ensurePosterMaterialLocal(mat)
+                : mat,
+            ),
+          );
           const postToTimeline = input.targets.some(
             (t) => t.id === PAGE_TIMELINE_SYNTHETIC_GROUP_ID,
           );
@@ -588,9 +640,16 @@ export async function runDirectPosterForSheet(
           );
           const outcome = await posterRunner.run(
             input.instanceId,
-            [preparedMaterial],
+            preparedMaterials,
             groupTargets,
-            { maxGroupsPerInstance: Math.max(groupTargets.length, 0), postToTimeline },
+            {
+              maxGroupsPerInstance: input.claimNextGroupJob
+                ? 500
+                : Math.max(groupTargets.length, 0),
+              postToTimeline: input.claimNextGroupJob ? false : postToTimeline,
+              ...(input.claimNextGroupJob ? { claimNextGroupJob: input.claimNextGroupJob } : {}),
+              ...(input.releaseGroupJob ? { releaseGroupJob: input.releaseGroupJob } : {}),
+            },
             controller.signal,
             {
               status: (text) => input.onStatus?.(text),
@@ -603,22 +662,49 @@ export async function runDirectPosterForSheet(
                 if (quotaMsg && !controller.signal.aborted)
                   controller.abort(new Error(`RISK_LIMIT_REACHED:${quotaMsg}`));
               },
-              onTargetFailed: (info) =>
+              onTargetFailed: async (info) => {
+                failureRecorded = true;
                 recordBsPosterTargetFailure(ctx, input.instanceId, info, {
                   accountId: resolveEffectiveBsAccountId(inst),
                   accountName: inst.accountName || bluestacksDisplayTitle(inst),
                   pageId: input.targetPageId ?? '',
                   pageName: input.targetPageName ?? '',
-                }),
+                });
+                await input.onTargetFailed?.(info);
+                if (
+                  isUncertainAutomationError(info.reason) ||
+                  /^UNKNOWN:|未检测到发布成功提示|主动回查.*未匹配|发布结果未确认|已记入待核对|结果待核对/i.test(
+                    info.reason,
+                  )
+                ) {
+                  uncertainTargets.push({
+                    isTimeline: info.isTimeline,
+                    groupId: info.groupId,
+                    groupName: info.groupName,
+                    reason: info.reason,
+                  });
+                }
+              },
             },
           );
-          if (postedCount === 0 && !timelinePosted && outcome.notes.length)
-            errorMsg = outcome.notes[0];
+          const incomplete =
+            (postToTimeline && !timelinePosted) || postedCount < groupTargets.length;
+          if (outcome.notes.length > 0 && incomplete) {
+            const failureNote =
+              outcome.notes.find(
+                (n) =>
+                  !/已自动跳过防重|已提交（等待小组管理员审核）|已提交发布，未提取到帖子链接/.test(
+                    n,
+                  ),
+              ) ?? outcome.notes.find((n) => !/已自动跳过防重/.test(n));
+            if (failureNote) errorMsg = failureNote;
+          }
         });
       } catch (err) {
         const { riskReason, rawMsg, stopped } = classifyBsWorkerError(controller, err);
         errorMsg = riskReason ?? (stopped ? '任务已手动停止' : rawMsg);
         if (!riskReason && !stopped) {
+          failureRecorded = true;
           recordBsFailure(ctx, {
             recordType: 'post',
             carrier: 'bluestacks',
@@ -642,5 +728,11 @@ export async function runDirectPosterForSheet(
     },
     () => void (errorMsg = '跳过：该蓝蝶窗口正在执行其他任务'),
   );
-  return { postedCount, timelinePosted, ...(errorMsg ? { error: errorMsg } : {}) };
+  return {
+    postedCount,
+    timelinePosted,
+    ...(errorMsg ? { error: errorMsg } : {}),
+    ...(uncertainTargets.length ? { uncertainTargets } : {}),
+    failureRecorded,
+  };
 }

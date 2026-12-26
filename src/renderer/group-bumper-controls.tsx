@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { profileDisplayName } from '../shared/contracts.js';
 import type { BumperPendingOperation, BumperSettings } from '../shared/group-bumper.js';
 import { ConfirmDialog } from './confirm-dialog.js';
 import type { DraftGroupEntry } from './group-inviter-grid.js';
@@ -17,11 +18,15 @@ import { REACTION_OPTIONS } from './modules/shared/step-settings-fields.js';
 import { PopoverMenu } from './popover-menu.js';
 import { UI_INPUT_SM, UI_SELECT_SM, UiSwitch } from './ui/primitives.js';
 export type BumperSettingsWithClose = BumperSettings & { closeBrowserOnFinish?: boolean };
-export const bumperCloseKey = (pageMode: boolean) =>
-  pageMode ? 'wb.pageBumper.closeBrowserOnFinish' : 'wb.groupBumper.closeBrowserOnFinish';
+export const bumperCloseKey = (_pageMode: boolean) => 'wb.groupBumper.closeBrowserOnFinish';
 export const readStoredBumperClose = (pageMode: boolean, s: BumperSettings | null): boolean => {
   const fromServer = (s as BumperSettingsWithClose | null)?.closeBrowserOnFinish;
-  return typeof fromServer === 'boolean' ? fromServer : readStoredFlag(bumperCloseKey(pageMode));
+  return typeof fromServer === 'boolean'
+    ? fromServer
+    : readStoredFlag('wb.groupBumper.closeBrowserOnFinish') ||
+        readStoredFlag(
+          pageMode ? 'wb.pageBumper.closeBrowserOnFinish' : 'wb.groupBumper.closeBrowserOnFinish',
+        );
 };
 export function mapBumperPendingItems(
   ops: readonly BumperPendingOperation[],
@@ -30,16 +35,14 @@ export function mapBumperPendingItems(
     name?: string | null;
     browserName?: string | null;
     alias?: string | null;
+    account?: { name?: string | null } | null;
   }>,
 ): PendingReviewDisplayItem[] {
   return ops.map((op) => {
     const prof = profiles?.find((pr) => pr.id === op.profileId);
-    const acct =
-      prof?.alias?.trim() ||
-      prof?.browserName?.trim() ||
-      prof?.name?.trim() ||
-      op.accountId ||
-      op.profileId;
+    const acct = prof
+      ? profileDisplayName(prof, prof.account?.name?.trim() || op.accountId || op.profileId)
+      : op.accountId || op.profileId;
     const actionLabel =
       op.actionKind === 'comment' ? '留言' : op.actionKind === 'story_share' ? '分享快拍' : '点赞';
     const targetParts = [
@@ -51,6 +54,10 @@ export function mapBumperPendingItems(
       actionLabel,
       targetLabel: targetParts.join(' · ') || op.postId,
       accountLabel: acct,
+      ...(op.postUrl ? { postUrl: op.postUrl } : {}),
+      ...(op.postId ? { postId: op.postId } : {}),
+      ...(op.commentText ? { commentText: op.commentText } : {}),
+      supportsRecheck: op.actionKind === 'like' || op.actionKind === 'comment',
       updatedAt: op.updatedAt,
       reviewReason: op.reason ?? '',
     };
@@ -60,7 +67,6 @@ export type NumberSettingKey =
   | 'maxPostAgeHours'
   | 'maxPostsPerGroupPage'
   | 'maxPostsPerPage'
-  | 'dailyMaxLikesPerAccount'
   | 'maxLikesPerPost'
   | 'likeProbability'
   | 'commentProbability'
@@ -197,8 +203,7 @@ export function BumperCommentsModal(p: {
           onClose={p.onClose}
         />
         <p className="m-0 text-xs leading-relaxed text-[var(--text-2)]">
-          每行一条留言（按当前行顺序保存，与{p.pageMode ? '小组顶贴' : '专页顶贴'}
-          话术完全隔离）；会优先选择同一帖子尚未使用的话术。
+          每行一条留言（按当前行顺序保存，小组顶贴与专页顶贴共用同一套留言话术）；会优先选择同一帖子尚未使用的话术。
         </p>
         <textarea
           className="h-[280px] w-full resize-y rounded-lg border border-[var(--line-strong)] bg-white p-2.5 text-xs leading-relaxed text-[var(--text)] focus:border-[var(--brand)] focus:outline-none"
@@ -224,7 +229,7 @@ export function BumperCommentsModal(p: {
       {confirmClearOpen && (
         <ConfirmDialog
           title="清空留言列表"
-          description={`确定要清空当前「${p.pageMode ? '专页顶贴' : '小组顶贴'}」的全部 ${validLines.length} 条留言话术吗？\n点击确认清空后仍需点击「保存」才会正式写入。`}
+          description={`确定要清空全部 ${validLines.length} 条通用留言话术（小组顶贴与专页顶贴共用）吗？\n点击确认清空后仍需点击「保存」才会正式写入。`}
           confirmText="确认清空"
           danger
           onConfirm={() => {
@@ -241,9 +246,9 @@ export function BumperAdvancedPopover(p: {
   bsMode: boolean;
   pageMode: boolean;
   onUpdate: (key: NumberSettingKey, clamped: number, commit: boolean) => void;
+  onOpenRiskLimits?: (() => void) | undefined;
 }) {
   const advFields: ReadonlyArray<[NumberSettingKey, string, string]> = [
-    ['dailyMaxLikesPerAccount', '单号每日上限', '次/天'],
     ['maxLikesPerPost', '单帖最高上限', '次/帖'],
     ['likeProbability', '点赞概率', '%'],
     ['commentProbability', '留言概率', '%'],
@@ -260,12 +265,12 @@ export function BumperAdvancedPopover(p: {
         </>
       }
     >
-      {() => (
-        <div className="bumper-advanced-panel flex w-[284px] flex-col gap-2.5 p-2">
+      {(close) => (
+        <div className="bumper-advanced-panel flex w-[288px] flex-col gap-2.5 p-2">
           <div className="bumper-advanced-head flex items-center justify-between border-b border-[var(--line)] pb-1.5 text-xs font-semibold text-[var(--text)]">
             <strong>高级顶贴参数</strong>
             <span className="topbar-concurrency-tag rounded-full bg-[var(--surface-3)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-3)]">
-              自动保存
+              小组/专页共用 · 自动保存
             </span>
           </div>
           <div className="bumper-advanced-group flex flex-col gap-2 [&_.bumper-policy-field]:justify-between">
@@ -291,6 +296,21 @@ export function BumperAdvancedPopover(p: {
               />
             </div>
           )}
+          <div className="flex items-center justify-between gap-2 border-t border-[var(--line)] pt-2 text-[11px] text-[var(--text-3)]">
+            <span>单号每日上限由全局「风控限额」控制</span>
+            {p.onOpenRiskLimits && (
+              <button
+                type="button"
+                className="shrink-0 font-semibold text-[var(--brand)] hover:underline"
+                onClick={() => {
+                  close();
+                  p.onOpenRiskLimits?.();
+                }}
+              >
+                去设置 →
+              </button>
+            )}
+          </div>
         </div>
       )}
     </PopoverMenu>

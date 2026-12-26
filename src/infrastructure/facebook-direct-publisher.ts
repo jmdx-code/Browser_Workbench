@@ -318,7 +318,8 @@ async function publishTimelinePost(
   if (mediaPaths.length > 0) await lease.reconnectWithFiles(mediaPaths);
 
   const caps =
-    sessionCtx?.capabilities ?? (await probeFacebookNavCapabilities(lease.page).catch(() => null));
+    sessionCtx?.capabilities ??
+    (await probeFacebookNavCapabilities(() => lease.page).catch(() => null));
   if (sessionCtx && caps) {
     sessionCtx.capabilities = caps;
     sessionCtx.isPageIdentity = caps.isPageIdentity;
@@ -333,16 +334,23 @@ async function publishTimelinePost(
           ? 'own_profile'
           : 'home';
 
-  await navigateViaFacebookUI(lease.execOp, lease.page, lease.guard, lease.signal, targetDest, {
-    fallbackUrl:
-      targetDest === 'own_profile'
-        ? (caps?.ownProfileHref ?? 'https://www.facebook.com/')
-        : 'https://www.facebook.com/',
-    capabilities: caps ?? undefined,
-    profileId: lease.profileId,
-    planId,
-    stepId: step.id,
-  });
+  await navigateViaFacebookUI(
+    lease.execOp,
+    () => lease.page,
+    lease.guard,
+    lease.signal,
+    targetDest,
+    {
+      fallbackUrl:
+        targetDest === 'own_profile'
+          ? (caps?.ownProfileHref ?? 'https://www.facebook.com/')
+          : 'https://www.facebook.com/',
+      capabilities: caps ?? undefined,
+      profileId: lease.profileId,
+      planId,
+      stepId: step.id,
+    },
+  );
   assertSafeUrl(lease.page.url());
 
   const onHomeUrl = () => {
@@ -372,13 +380,20 @@ async function publishTimelinePost(
       await sleepAbortable(800, lease.signal);
     }
     if (!openerSel) {
-      await navigateViaFacebookUI(lease.execOp, lease.page, lease.guard, lease.signal, 'home', {
-        fallbackUrl: 'https://www.facebook.com/',
-        capabilities: caps ?? undefined,
-        profileId: lease.profileId,
-        planId,
-        stepId: step.id,
-      });
+      await navigateViaFacebookUI(
+        lease.execOp,
+        () => lease.page,
+        lease.guard,
+        lease.signal,
+        'home',
+        {
+          fallbackUrl: 'https://www.facebook.com/',
+          capabilities: caps ?? undefined,
+          profileId: lease.profileId,
+          planId,
+          stepId: step.id,
+        },
+      );
       assertSafeUrl(lease.page.url());
     }
   }
@@ -398,7 +413,7 @@ async function publishTimelinePost(
   };
   const openViaHomeFallback = async () => {
     await safeCloseTopDialog(lease).catch(() => {});
-    await navigateViaFacebookUI(lease.execOp, lease.page, lease.guard, lease.signal, 'home', {
+    await navigateViaFacebookUI(lease.execOp, () => lease.page, lease.guard, lease.signal, 'home', {
       fallbackUrl: 'https://www.facebook.com/',
       capabilities: caps ?? undefined,
       profileId: lease.profileId,
@@ -629,7 +644,7 @@ async function publishTimelinePost(
     (body) => extractTimelinePostId(body),
   );
   if (!onHomeUrl()) {
-    await returnToHomeSmoothly(lease.execOp, lease.page, lease.guard, lease.signal, {
+    await returnToHomeSmoothly(lease.execOp, () => lease.page, lease.guard, lease.signal, {
       capabilities: sessionCtx?.capabilities ?? undefined,
       profileId: lease.profileId,
       planId,
@@ -679,7 +694,7 @@ async function publishStoryPost(
     if (uploadPath) await lease.reconnectWithFiles([uploadPath]);
     await navigateViaFacebookUI(
       lease.execOp,
-      lease.page,
+      () => lease.page,
       lease.guard,
       lease.signal,
       'story_create',

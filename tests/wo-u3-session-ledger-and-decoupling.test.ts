@@ -92,12 +92,12 @@ test('WO-U3: migrates fresh database (version = 0 -> v50) and upgrades v49 datab
     const upgradedStore = await WorkspaceStore.open(upgDbPath);
     upgradedStore.groupBumper.savePageSettings({
       maxPostsPerPage: 9,
-      dailyMaxLikesPerAccount: 33,
       enableSound: true,
     });
     assert.equal(upgradedStore.groupBumper.pageSettings().maxPostsPerPage, 9);
-    assert.equal(upgradedStore.groupBumper.pageSettings().dailyMaxLikesPerAccount, 33);
+    assert.equal(upgradedStore.groupBumper.settings().maxPostsPerPage, 9);
     assert.equal(upgradedStore.groupBumper.pageSettings().enableSound, true);
+    assert.equal(upgradedStore.groupBumper.settings().enableSound, true);
     const pageLogs = upgradedStore.groupBumper.logs(undefined, 10, undefined, undefined, 'page');
     assert.ok(pageLogs.some((l) => l.id === 'legacy-page-log-1'));
     assert.equal(upgradedStore.groupBumper.total('page'), 1);
@@ -108,7 +108,7 @@ test('WO-U3: migrates fresh database (version = 0 -> v50) and upgrades v49 datab
   }
 });
 
-test('WO-U3: enforces InFlightBumperCoordinator per-(accountId, postId) lock and atomic daily quota across concurrent browsers on the same Page identity', () => {
+test('WO-U3: enforces InFlightBumperCoordinator per-(accountId, postId) lock across concurrent browsers on the same Page identity', () => {
   const coord = new InFlightBumperCoordinator();
   const pageIdentity = '61550011122233';
   const postId = 'pfbid02xyz';
@@ -123,14 +123,6 @@ test('WO-U3: enforces InFlightBumperCoordinator per-(accountId, postId) lock and
   assert.equal(coord.tryAcquirePost(pageIdentity, postId), true);
   coord.releasePost(pageIdentity, postId);
   coord.releasePost(pageIdentity, 'pfbid02other');
-
-  // Atomic daily quota reservation: persistedCount = 19, dailyMax = 20
-  assert.equal(coord.tryReserveDailyQuota(pageIdentity, 'group', 19, 20), true);
-  // Second concurrent browser sees 19 + 1 in-flight = 20 >= 20 -> rejected immediately
-  assert.equal(coord.tryReserveDailyQuota(pageIdentity, 'group', 19, 20), false);
-  coord.releaseDailyQuota(pageIdentity, 'group');
-  assert.equal(coord.tryReserveDailyQuota(pageIdentity, 'group', 19, 20), true);
-  coord.releaseDailyQuota(pageIdentity, 'group');
 });
 
 test('WO-U3: decouples group_poster_operations kernel_settled from business status so PENDING_REVIEW releases browser without reposting', async () => {
@@ -385,12 +377,10 @@ test('WO-U3: completely decouples group-bumper and page-bumper settings, comment
     const initial = await service.state();
     await service.manage('settings', {
       ...initial.settings,
-      dailyMaxLikesPerAccount: 15,
       consumeCommentOnUse: false,
     });
     await service.manage('page-settings', {
       ...(initial.pageSettings ?? initial.settings),
-      dailyMaxLikesPerAccount: 45,
       maxPostsPerPage: 12,
       consumeCommentOnUse: true,
     });
@@ -405,21 +395,20 @@ test('WO-U3: completely decouples group-bumper and page-bumper settings, comment
     });
 
     const state = await service.state();
-    assert.equal(state.settings.dailyMaxLikesPerAccount, 15);
-    assert.equal(state.settings.consumeCommentOnUse, false);
-    assert.equal(state.pageSettings?.dailyMaxLikesPerAccount, 45);
+    assert.equal(state.settings.maxPostsPerPage, 12);
+    assert.equal(state.settings.consumeCommentOnUse, true);
     assert.equal(state.pageSettings?.maxPostsPerPage, 12);
     assert.equal(state.pageSettings?.consumeCommentOnUse, true);
-    assert.deepEqual(state.comments.map((c) => c.text).sort(), [
-      'Group Comment A',
-      'Group Comment B',
-    ]);
+    assert.deepEqual(
+      state.comments.map((c) => c.text),
+      ['Page Comment X'],
+    );
     assert.deepEqual(
       state.pageComments?.map((c) => c.text),
       ['Page Comment X'],
     );
 
-    // Record a page-bumper log with consumeCommentOnUse=true: only page comment should be consumed!
+    // Record a page-bumper log with consumeCommentOnUse=true using unified comment pool
     const pageComment = store.groupBumper.pickComment('9988776655', 0, [], 'page');
     assert.equal(pageComment?.text, 'Page Comment X');
     store.groupBumper.record(
@@ -443,7 +432,7 @@ test('WO-U3: completely decouples group-bumper and page-bumper settings, comment
 
     const afterRecord = await service.state();
     assert.equal(afterRecord.pageComments?.length, 0);
-    assert.equal(afterRecord.comments.length, 2);
+    assert.equal(afterRecord.comments.length, 0);
     assert.equal(afterRecord.pageTotal, 1);
     assert.equal(afterRecord.total, 0);
   } finally {

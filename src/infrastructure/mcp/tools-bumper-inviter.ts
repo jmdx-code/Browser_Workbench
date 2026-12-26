@@ -51,7 +51,7 @@ async function handleBumper(deps: M.WorkbenchMcpDependencies, args: Record<strin
     save_settings: async () => ({
       mode,
       settings: scopeOf(
-        await bumper.manage(isPage ? 'page-settings' : 'settings', {
+        await bumper.manage('settings', {
           ...scopeOf(await bumper.state()).settings,
           ...M.objArg(args.settings),
         }),
@@ -64,10 +64,10 @@ async function handleBumper(deps: M.WorkbenchMcpDependencies, args: Record<strin
       return {
         mode,
         commentsCount: scopeOf(
-          await bumper.manage(isPage ? 'page-comments' : 'comments', {
+          await bumper.manage('comments', {
             texts: M.strArrArg(args.comments),
             consumeCommentOnUse: consume,
-            scope: isPage ? 'page' : 'group',
+            scope: 'group',
           }),
         ).comments.length,
       };

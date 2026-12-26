@@ -1,11 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { ProductError } from '../../domain/workspace.js';
 import {
+  bluestacksDisplayTitle,
+  isSyntheticIpPortInstanceKey,
   normalizeLocalPathInput,
   type BluestacksInstance,
   type BluestacksRuntimeConfig,
 } from '../../shared/bluestacks.js';
-import type { DiscoveredInstanceRecord } from '../bluestacks-store.js';
 import {
   arrangeBlueStacksWindows,
   closeBlueStacksPids,
@@ -14,6 +15,7 @@ import {
   queryRunningBlueStacksWindows,
   type BlueStacksRunningWindow,
 } from '../bluestacks-win32.js';
+import { parseAdbDevicesOutput, runBluestacksDiscovery } from './device-discovery.js';
 import {
   abortableWait,
   isTcpPortOpen,
@@ -22,11 +24,14 @@ import {
 } from './runner-helpers.js';
 import {
   type DeviceRuntimeContext,
+  type RunningHdPlayerSnapshot,
   adb,
+  getLiveSerialMaps,
   hasFbLiteInstalled,
   isValidApkFile,
   lockPortraitOrientation,
   matchesInstanceSdk,
+  parseSerialAdbPort,
   probeFbLiteInstalled,
   readFbLiteVersion,
   readGuestSdkVersion,
@@ -41,16 +46,79 @@ function matchWinForInstance(
   wins: readonly BlueStacksRunningWindow[],
   inst: Pick<BluestacksInstance, 'displayName' | 'instanceKey' | 'adbPort'>,
   sharedPort: boolean,
+  pidHint?: { pids?: readonly number[]; otherInstancePids?: ReadonlySet<number> },
 ) {
   return matchBlueStacksWindow(wins, {
     displayName: inst.displayName,
     instanceKey: inst.instanceKey,
     adbPort: inst.adbPort,
     sharedPort,
+    ...(pidHint ? pidHint : {}),
   });
 }
-const hasSharedPort = async (ctx: DeviceRuntimeContext, adbPort: number) =>
-  adbPort > 0 && (await ctx.repo.listInstances()).filter((i) => i.adbPort === adbPort).length > 1;
+function buildPidHint(
+  proc: RunningHdPlayerSnapshot,
+  instanceKey: string,
+): { pids: readonly number[]; otherInstancePids: ReadonlySet<number> } {
+  const otherInstancePids = new Set<number>();
+  for (const [k, pidList] of proc.pidByKey.entries()) {
+    if (k === instanceKey) continue;
+    for (const pid of pidList) {
+      if (Number.isFinite(pid) && pid > 0) otherInstancePids.add(pid);
+    }
+  }
+  return {
+    pids: proc.pidByKey.get(instanceKey) ?? [],
+    otherInstancePids,
+  };
+}
+const emptyRunningProcSnapshot = (): RunningHdPlayerSnapshot => ({
+  queried: false,
+  keys: new Set<string>(),
+  pidByKey: new Map<string, number[]>(),
+  bareMasterRunning: false,
+});
+const readRunningProcSnapshot = (ctx: DeviceRuntimeContext): Promise<RunningHdPlayerSnapshot> =>
+  ctx.readRunningHdPlayerOverride
+    ? ctx.readRunningHdPlayerOverride()
+    : ctx.runProcOverride || process.platform !== 'win32'
+      ? Promise.resolve(emptyRunningProcSnapshot())
+      : readRunningHdPlayerInstances();
+const queryRunningWinsSnapshot = (ctx: DeviceRuntimeContext): Promise<BlueStacksRunningWindow[]> =>
+  ctx.queryRunningWindowsOverride
+    ? ctx.queryRunningWindowsOverride()
+    : ctx.runProcOverride || process.platform !== 'win32'
+      ? Promise.resolve([])
+      : queryRunningBlueStacksWindows();
+const matchesConfEntryPort = (
+  entry: { configuredPort: number; statusPort: number | null },
+  port: number,
+): boolean =>
+  entry.configuredPort === port ||
+  (entry.statusPort === port && (entry.statusPort !== 5555 || entry.configuredPort === 5555));
+const hasSharedPort = async (
+  ctx: DeviceRuntimeContext,
+  adbPort: number,
+  effectiveConfPath?: string | null,
+): Promise<boolean> => {
+  if (adbPort <= 0) return false;
+  const matchingKeys = new Set<string>();
+  for (const i of await ctx.repo.listInstances()) {
+    if (!isSyntheticIpPortInstanceKey(i.instanceKey) && i.adbPort === adbPort) {
+      matchingKeys.add(i.instanceKey);
+    }
+  }
+  if (effectiveConfPath && existsSync(effectiveConfPath)) {
+    try {
+      for (const entry of parseBluestacksConfContent(readFileSync(effectiveConfPath, 'utf8'))) {
+        if (matchesConfEntryPort(entry, adbPort)) {
+          matchingKeys.add(entry.instanceKey);
+        }
+      }
+    } catch {}
+  }
+  return matchingKeys.size > 1;
+};
 const errBs = (code: string, msg: string, status = 400) => new ProductError(code, msg, status);
 async function requireSavedInstance(
   ctx: DeviceRuntimeContext,
@@ -63,201 +131,58 @@ async function requireSavedInstance(
 export async function discoverInstances(
   ctx: DeviceRuntimeContext,
 ): Promise<{ instances: BluestacksInstance[]; config: BluestacksRuntimeConfig }> {
-  const { config, adbPath: resolvedAdbPath, effectiveConfPath } = await resolveRuntimeConfig(ctx);
-  const adbPath = ctx.adbPathOverride ?? resolvedAdbPath;
-  const execProc = ctx.runProcOverride ?? runProcess;
-  let confEntries: ReturnType<typeof parseBluestacksConfContent> = [];
-  if (effectiveConfPath) {
-    try {
-      confEntries = parseBluestacksConfContent(readFileSync(effectiveConfPath, 'utf8'));
-    } catch {
-      confEntries = [];
-    }
-  }
-  if (!adbPath) {
-    const offlineItems: DiscoveredInstanceRecord[] = confEntries.map((e) => ({
-      instanceKey: e.instanceKey,
-      displayName: e.displayName,
-      adbPort: e.configuredPort,
-      fbWidth: e.fbWidth,
-      fbHeight: e.fbHeight,
-      online: false,
-      fbLiteInstalled: null,
-    }));
-    ctx.onlineInstanceKeys = new Set();
-    const instances =
-      offlineItems.length > 0
-        ? await ctx.repo.upsertDiscoveredInstances(offlineItems)
-        : await ctx.repo.listInstances([]);
-    return { instances, config };
-  }
-  const resolvedEntries = confEntries.map((entry) => ({
-    ...entry,
-    adbPort:
-      entry.statusPort &&
-      entry.statusPort > 0 &&
-      (entry.statusPort !== 5555 || entry.configuredPort === 5555)
-        ? entry.statusPort
-        : entry.configuredPort,
-  }));
-  const candidatePorts = [...new Set(resolvedEntries.map((e) => e.adbPort).filter((p) => p > 0))];
-  const portChecks = await Promise.all(
-    candidatePorts.map(async (port) => ({ port, open: await isTcpPortOpen(port) })),
-  );
-  const openPorts = new Set(portChecks.filter((c) => c.open).map((c) => c.port));
-  await Promise.all(
-    [...openPorts].map((port) =>
-      execProc(adbPath, ['connect', `127.0.0.1:${port}`], { timeoutMs: 6000 }).catch(() => null),
-    ),
-  );
-  const onlineSerials = new Set<string>();
-  try {
-    for (const line of (await execProc(adbPath, ['devices'], { timeoutMs: 6000 }))
-      .toString('utf8')
-      .split(/\r?\n/)) {
-      const m = /^(\S+)\s+device$/.exec(line.trim());
-      if (m?.[1] && !m[1].startsWith('emulator-')) onlineSerials.add(m[1]);
-    }
-  } catch {}
-  const portEntryCounts = new Map<number, number>();
-  for (const e of resolvedEntries)
-    portEntryCounts.set(e.adbPort, (portEntryCounts.get(e.adbPort) ?? 0) + 1);
-  const installChecks = new Map<string, boolean | null>();
-  const sizeChecks = new Map<string, { width: number; height: number }>();
-  const sdkChecks = new Map<string, number | null>();
-  const versionChecks = new Map<string, string | null>();
-  await Promise.all(
-    [...onlineSerials].map(async (serial) => {
-      const confEntry = resolvedEntries.find((e) => `127.0.0.1:${e.adbPort}` === serial);
-      const [installed, size, sdk] = await Promise.all([
-        probeFbLiteInstalled(ctx, serial),
-        readLiveScreenSize(ctx, serial, confEntry?.fbWidth ?? 900, confEntry?.fbHeight ?? 1600),
-        readGuestSdkVersion(ctx, serial),
-      ]);
-      installChecks.set(serial, installed);
-      sizeChecks.set(serial, size);
-      sdkChecks.set(serial, sdk);
-      versionChecks.set(serial, installed === true ? await readFbLiteVersion(ctx, serial) : null);
-    }),
-  );
-  const sharedPortWinner = new Map<number, string>();
-  const sharedOpenPorts = [...openPorts].filter((p) => (portEntryCounts.get(p) ?? 0) > 1);
-  if (sharedOpenPorts.length > 0) {
-    const [runningWins, runningProc] = await Promise.all([
-      queryRunningBlueStacksWindows(),
-      readRunningHdPlayerInstances(),
-    ]);
-    for (const port of sharedOpenPorts) {
-      const serial = `127.0.0.1:${port}`;
-      if (!onlineSerials.has(serial)) continue;
-      const contenders = resolvedEntries.filter((e) => e.adbPort === port);
-      const titleMatched = contenders.find((e) => {
-        const normName = e.displayName.trim().toLowerCase();
-        return (
-          normName.length > 0 &&
-          runningWins.some(
-            (w) =>
-              w.title.trim().toLowerCase() === normName &&
-              (w.listeningPorts.length === 0 || w.listeningPorts.includes(port)),
-          )
-        );
-      });
-      if (titleMatched) {
-        sharedPortWinner.set(port, titleMatched.instanceKey);
-        continue;
-      }
-      const cmdMatch = contenders.find((e) => runningProc.keys.has(e.instanceKey));
-      if (cmdMatch) {
-        sharedPortWinner.set(port, cmdMatch.instanceKey);
-        continue;
-      }
-      const liveSdk = sdkChecks.get(serial) ?? null;
-      const liveSize = sizeChecks.get(serial);
-      const sdkFiltered = contenders.filter((e) => matchesInstanceSdk(e.instanceKey, liveSdk));
-      const pool = sdkFiltered.length > 0 ? sdkFiltered : contenders;
-      const winner =
-        (liveSize
-          ? pool.find((e) => e.fbWidth === liveSize.width && e.fbHeight === liveSize.height)
-          : undefined) ?? pool[0];
-      if (winner) sharedPortWinner.set(port, winner.instanceKey);
-    }
-  }
-  const items: DiscoveredInstanceRecord[] = [];
-  const onlineKeys = new Set<string>();
-  for (const entry of resolvedEntries) {
-    const serial = `127.0.0.1:${entry.adbPort}`;
-    const isSharedPort = (portEntryCounts.get(entry.adbPort) ?? 0) > 1;
-    const online =
-      (!isSharedPort || sharedPortWinner.get(entry.adbPort) === entry.instanceKey) &&
-      openPorts.has(entry.adbPort) &&
-      onlineSerials.has(serial);
-    if (online) onlineKeys.add(entry.instanceKey);
-    const liveSize = online ? sizeChecks.get(serial) : undefined;
-    items.push({
-      instanceKey: entry.instanceKey,
-      displayName: entry.displayName,
-      adbPort: entry.adbPort,
-      fbWidth: liveSize?.width ?? entry.fbWidth,
-      fbHeight: liveSize?.height ?? entry.fbHeight,
-      online,
-      fbLiteInstalled: online ? (installChecks.get(serial) ?? null) : null,
-      androidSdk: online ? (sdkChecks.get(serial) ?? null) : null,
-      fbLiteVersion: online ? (versionChecks.get(serial) ?? null) : null,
-    });
-  }
-  for (const serial of onlineSerials) {
-    if (items.some((i) => `127.0.0.1:${i.adbPort}` === serial && i.online)) continue;
-    const port = Number(/:(\d+)$/.exec(serial)?.[1] ?? 5555);
-    const liveSize = sizeChecks.get(serial) ?? { width: 900, height: 1600 };
-    onlineKeys.add(serial);
-    items.push({
-      instanceKey: serial,
-      displayName: serial,
-      adbPort: port,
-      fbWidth: liveSize.width,
-      fbHeight: liveSize.height,
-      online: true,
-      fbLiteInstalled: installChecks.get(serial) ?? false,
-      androidSdk: sdkChecks.get(serial) ?? null,
-      fbLiteVersion: versionChecks.get(serial) ?? null,
-    });
-  }
-  ctx.onlineInstanceKeys = onlineKeys;
-  const instances =
-    items.length > 0
-      ? await ctx.repo.upsertDiscoveredInstances(items)
-      : await ctx.repo.listInstances([...onlineKeys]);
-  return { instances, config };
+  return runBluestacksDiscovery(ctx);
 }
 async function refreshSingleOnlineInstance(
   ctx: DeviceRuntimeContext,
   existing: BluestacksInstance,
   adbPort: number,
   signal?: AbortSignal,
+  serialOverride?: string,
 ): Promise<BluestacksInstance | null> {
-  const serial = `127.0.0.1:${adbPort}`;
+  const serialMaps = getLiveSerialMaps(ctx);
+  const serial =
+    serialOverride ??
+    serialMaps.byKey.get(existing.instanceKey) ??
+    serialMaps.byPort.get(adbPort) ??
+    `127.0.0.1:${adbPort}`;
   const [installed, size, sdk] = await Promise.all([
     probeFbLiteInstalled(ctx, serial, true, signal),
     readLiveScreenSize(ctx, serial, existing.fbWidth, existing.fbHeight, true, signal),
     readGuestSdkVersion(ctx, serial, signal),
   ]);
+  if (installed === null && sdk === null) return null;
   const fbLiteVersion = installed === true ? await readFbLiteVersion(ctx, serial, signal) : null;
   ctx.onlineInstanceKeys.add(existing.instanceKey);
-  await ctx.repo.upsertDiscoveredInstances([
-    {
-      instanceKey: existing.instanceKey,
-      displayName: existing.displayName,
-      adbPort,
-      fbWidth: size.width,
-      fbHeight: size.height,
-      online: true,
-      fbLiteInstalled: installed,
-      androidSdk: sdk,
-      fbLiteVersion,
-    },
-  ]);
+  serialMaps.byPort.set(adbPort, serial);
+  serialMaps.byKey.set(existing.instanceKey, serial);
+  ctx.recentOnlinePreservations ??= new Map();
+  ctx.recentOnlinePreservations.set(existing.instanceKey, {
+    instanceKey: existing.instanceKey,
+    displayName: existing.displayName,
+    port: adbPort,
+    serial,
+    at: Date.now(),
+  });
+  await ctx.repo.upsertDiscoveredInstances(
+    [
+      {
+        instanceKey: existing.instanceKey,
+        displayName: existing.displayName,
+        adbPort,
+        fbWidth: size.width,
+        fbHeight: size.height,
+        online: true,
+        fbLiteInstalled: installed,
+        androidSdk: sdk,
+        fbLiteVersion,
+      },
+    ],
+    { prunePhantoms: false },
+  );
   const list = await ctx.repo.listInstances([...ctx.onlineInstanceKeys]);
-  return list.find((i) => i.id === existing.id) ?? null;
+  const hit = list.find((i) => i.id === existing.id) ?? null;
+  return hit ? { ...hit, serial } : null;
 }
 export async function launchInstance(
   ctx: DeviceRuntimeContext,
@@ -266,6 +191,13 @@ export async function launchInstance(
   options?: { onSpawned?: () => void },
 ): Promise<BluestacksInstance> {
   const existing = await requireSavedInstance(ctx, instanceId);
+  if (isSyntheticIpPortInstanceKey(existing.instanceKey)) {
+    throw errBs(
+      'BLUESTACKS_SYNTHETIC_INSTANCE_UNLAUNCHABLE',
+      '该记录为旧版临时 IP 端口项，无法直接启动。请先在蓝蝶路径设置中确认 bluestacks.conf 并刷新列表。',
+      400,
+    );
+  }
   const {
     playerPath,
     adbPath: resolvedAdbPath,
@@ -282,86 +214,293 @@ export async function launchInstance(
       'BLUESTACKS_ADB_NOT_FOUND',
       '未找到 HD-Adb.exe，请在设置中指定 BlueStacks 安装目录',
     );
-  const safeKey = existing.instanceKey.replace(/[^A-Za-z0-9_.-]/g, ''),
-    sharedPort = await hasSharedPort(ctx, existing.adbPort);
-  const alreadyOpen = sharedPort
-    ? Boolean(matchWinForInstance(await queryRunningBlueStacksWindows(), existing, true))
-    : await isTcpPortOpen(existing.adbPort);
+  const queryWins = () => queryRunningWinsSnapshot(ctx);
+  const checkPort = ctx.isTcpPortOpenOverride ?? isTcpPortOpen;
   const execProc = ctx.runProcOverride ?? runProcess;
+  const safeKey = existing.instanceKey.replace(/[^A-Za-z0-9_.-]/g, '');
+  let initialTargetPort = existing.adbPort;
+  if (effectiveConfPath && existsSync(effectiveConfPath)) {
+    try {
+      const match = parseBluestacksConfContent(readFileSync(effectiveConfPath, 'utf8')).find(
+        (p) => p.instanceKey === existing.instanceKey,
+      );
+      if (match?.statusPort && (match.statusPort !== 5555 || match.configuredPort === 5555))
+        initialTargetPort = match.statusPort;
+      else if (match?.configuredPort && match.configuredPort > 0)
+        initialTargetPort = match.configuredPort;
+    } catch {}
+  }
+  const initialShared = await hasSharedPort(ctx, initialTargetPort, effectiveConfPath);
+  const [initialWins, initialProc] = await Promise.all([queryWins(), readRunningProcSnapshot(ctx)]);
+  const initialWin = matchWinForInstance(
+    initialWins,
+    { ...existing, adbPort: initialTargetPort },
+    initialShared,
+    buildPidHint(initialProc, existing.instanceKey),
+  );
+  const hasLiveEmuForPort = async (port: number): Promise<boolean> => {
+    if (port <= 0) return false;
+    const devsRaw = await execProc(adbPath, ['devices'], { timeoutMs: 3500, signal })
+      .then((b) => b.toString('utf8'))
+      .catch(() => '');
+    return parseAdbDevicesOutput(devsRaw).some(
+      (d) => !d.isLoopback && d.port === port && d.state === 'device',
+    );
+  };
+  const alreadyOpen = initialShared
+    ? Boolean(initialWin)
+    : Boolean(initialWin) ||
+      (await checkPort(initialTargetPort)) ||
+      (await hasLiveEmuForPort(initialTargetPort));
   if (!alreadyOpen) options?.onSpawned?.();
   let spawnMonitor = alreadyOpen
     ? null
     : await runSerializedPlayerSpawn(ctx, playerPath, safeKey, signal);
   const deadline = Date.now() + 120_000;
-  let activePort = existing.adbPort;
+  let activePort = initialTargetPort;
   let respawnRetries = 0;
   let consecutiveAdbFails = 0;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw new Error('TASK_STOPPED');
+    const [currentWins, currentProc] = await Promise.all([
+      queryWins(),
+      readRunningProcSnapshot(ctx),
+    ]);
+    const earlyActiveShared = await hasSharedPort(ctx, activePort, effectiveConfPath);
+    const earlyCheckWin = matchWinForInstance(
+      currentWins,
+      { ...existing, adbPort: activePort },
+      earlyActiveShared,
+      buildPidHint(currentProc, existing.instanceKey),
+    );
     if (
       spawnMonitor &&
       spawnMonitor.exitedEarly() !== null &&
       respawnRetries < 2 &&
-      !(await isTcpPortOpen(activePort))
+      !earlyCheckWin &&
+      (earlyActiveShared ||
+        (!(await checkPort(activePort)) && !(await hasLiveEmuForPort(activePort))))
     ) {
       respawnRetries++;
       await abortableWait(2200, signal);
       options?.onSpawned?.();
       spawnMonitor = await runSerializedPlayerSpawn(ctx, playerPath, safeKey, signal);
     }
+    let confEntriesForCheck: ReturnType<typeof parseBluestacksConfContent> = [];
+    let confConfiguredPort = 0;
     if (effectiveConfPath && existsSync(effectiveConfPath)) {
       try {
-        const match = parseBluestacksConfContent(readFileSync(effectiveConfPath, 'utf8')).find(
-          (p) => p.instanceKey === existing.instanceKey,
-        );
+        confEntriesForCheck = parseBluestacksConfContent(readFileSync(effectiveConfPath, 'utf8'));
+        const match = confEntriesForCheck.find((p) => p.instanceKey === existing.instanceKey);
+        if (match?.configuredPort && match.configuredPort > 0)
+          confConfiguredPort = match.configuredPort;
         if (match?.statusPort && (match.statusPort !== 5555 || match.configuredPort === 5555))
           activePort = match.statusPort;
+        else if (match?.configuredPort && match.configuredPort > 0)
+          activePort = match.configuredPort;
       } catch {}
     }
-    if (await isTcpPortOpen(activePort)) {
-      const serial = `127.0.0.1:${activePort}`;
-      try {
-        if (sharedPort && activePort === existing.adbPort) {
+    const activeShared = await hasSharedPort(ctx, activePort, effectiveConfPath);
+    const winOnLaunch = matchWinForInstance(
+      currentWins,
+      { ...existing, adbPort: activePort },
+      activeShared,
+      buildPidHint(currentProc, existing.instanceKey),
+    );
+    const derivedSuffixMatch = /_(\d+)$/.exec(existing.instanceKey);
+    const derivedSuffixPort = derivedSuffixMatch?.[1]
+      ? 5555 + Number(derivedSuffixMatch[1]) * 10
+      : 0;
+    const validDerivedPort =
+      Number.isInteger(derivedSuffixPort) &&
+      derivedSuffixPort >= 5000 &&
+      derivedSuffixPort <= 65535 &&
+      derivedSuffixPort !== 5037 &&
+      derivedSuffixPort !== 18767
+        ? derivedSuffixPort
+        : 0;
+    const allSaved = await ctx.repo.listInstances();
+    const confPeersSharingActivePort = activeShared
+      ? confEntriesForCheck.filter(
+          (c) => c.instanceKey !== existing.instanceKey && matchesConfEntryPort(c, activePort),
+        )
+      : [];
+    const allSavedByKey = new Map(allSaved.map((s) => [s.instanceKey, s]));
+    const peerWindowOnActivePort =
+      activeShared &&
+      currentWins.some(
+        (w) =>
+          w.listeningPorts.includes(activePort) &&
+          w.pid !== winOnLaunch?.pid &&
+          !buildPidHint(currentProc, existing.instanceKey).pids.includes(w.pid),
+      );
+    const peerOnlineOnActivePort =
+      activeShared &&
+      (peerWindowOnActivePort ||
+        allSaved.some((other) => {
           if (
-            !matchWinForInstance(
-              await queryRunningBlueStacksWindows(),
-              { ...existing, adbPort: activePort },
-              true,
-            )
+            isSyntheticIpPortInstanceKey(other.instanceKey) ||
+            other.instanceKey === existing.instanceKey ||
+            other.adbPort !== activePort
           ) {
-            await abortableWait(1400, signal);
-            continue;
+            return false;
+          }
+          if (ctx.onlineInstanceKeys.has(other.instanceKey)) return true;
+          const peerWin = matchWinForInstance(
+            currentWins,
+            other,
+            true,
+            buildPidHint(currentProc, other.instanceKey),
+          );
+          return Boolean(
+            peerWin &&
+            peerWin.pid !== winOnLaunch?.pid &&
+            (peerWin.listeningPorts.length === 0 || peerWin.listeningPorts.includes(activePort)),
+          );
+        }) ||
+        confPeersSharingActivePort.some((peer) => {
+          const savedPeer = allSavedByKey.get(peer.instanceKey);
+          const peerWin = matchWinForInstance(
+            currentWins,
+            {
+              displayName: peer.displayName,
+              instanceKey: peer.instanceKey,
+              adbPort: activePort,
+            },
+            true,
+            buildPidHint(currentProc, peer.instanceKey),
+          );
+          if (
+            peerWin &&
+            peerWin.pid !== winOnLaunch?.pid &&
+            peerWin.listeningPorts.includes(activePort)
+          ) {
+            return true;
+          }
+          if (savedPeer && savedPeer.adbPort !== activePort) return false;
+          const liveSerial = getLiveSerialMaps(ctx).byKey.get(peer.instanceKey);
+          if (liveSerial) {
+            const livePort = parseSerialAdbPort(liveSerial);
+            if (livePort > 0 && livePort !== activePort) return false;
+          }
+          if (ctx.onlineInstanceKeys.has(peer.instanceKey)) return true;
+          return Boolean(
+            peerWin && peerWin.pid !== winOnLaunch?.pid && peerWin.listeningPorts.length === 0,
+          );
+        }));
+    const validWinPorts = (winOnLaunch?.listeningPorts ?? []).filter(
+      (p) => p >= 5000 && p <= 65535 && p !== 5037 && p !== 18767,
+    );
+    const isPortOwnedOrSharedByPeer = (p: number): boolean => {
+      if (p <= 0) return true;
+      if (
+        allSaved.some(
+          (other) =>
+            !isSyntheticIpPortInstanceKey(other.instanceKey) &&
+            other.instanceKey !== existing.instanceKey &&
+            other.adbPort === p,
+        )
+      ) {
+        return true;
+      }
+      return confEntriesForCheck.some(
+        (c) => c.instanceKey !== existing.instanceKey && matchesConfEntryPort(c, p),
+      );
+    };
+    const confPortSafe =
+      confConfiguredPort > 0 &&
+      confConfiguredPort !== activePort &&
+      !isPortOwnedOrSharedByPeer(confConfiguredPort)
+        ? [confConfiguredPort]
+        : [];
+    const existingPortSafe =
+      existing.adbPort > 0 &&
+      existing.adbPort !== activePort &&
+      !isPortOwnedOrSharedByPeer(existing.adbPort)
+        ? [existing.adbPort]
+        : [];
+    const derivedPortSafe =
+      validDerivedPort > 0 &&
+      validDerivedPort !== activePort &&
+      !isPortOwnedOrSharedByPeer(validDerivedPort)
+        ? [validDerivedPort]
+        : [];
+    const probePorts = (
+      activeShared
+        ? [
+            ...new Set([
+              ...validWinPorts,
+              ...derivedPortSafe,
+              ...confPortSafe,
+              ...existingPortSafe,
+              ...(!peerOnlineOnActivePort ? [activePort] : []),
+            ]),
+          ]
+        : [
+            ...new Set([
+              activePort,
+              ...confPortSafe,
+              ...existingPortSafe,
+              ...derivedPortSafe,
+              ...validWinPorts,
+            ]),
+          ]
+    ).filter((p) => p >= 5000 && p <= 65535 && p !== 5037 && p !== 18767);
+    let anyOpenPort = false;
+    let cachedDevicesRaw: string | null = null;
+    const readCachedDevices = async (): Promise<string> => {
+      if (cachedDevicesRaw !== null) return cachedDevicesRaw;
+      cachedDevicesRaw = await execProc(adbPath, ['devices'], { timeoutMs: 4000, signal })
+        .then((b) => b.toString('utf8'))
+        .catch(() => '');
+      return cachedDevicesRaw;
+    };
+    const reachableProbePorts: number[] = [];
+    let readySerialFound = false;
+    for (const candidatePort of probePorts) {
+      if (activeShared && !winOnLaunch) break;
+      const tcpOpen = await checkPort(candidatePort);
+      let emuHitSerial: string | null = null;
+      if (!tcpOpen) {
+        const emuHit = parseAdbDevicesOutput(await readCachedDevices()).find(
+          (d) => !d.isLoopback && d.port === candidatePort && d.state === 'device',
+        );
+        if (!emuHit) continue;
+        emuHitSerial = emuHit.serial;
+      }
+      anyOpenPort = true;
+      reachableProbePorts.push(candidatePort);
+      const loopbackSerial = `127.0.0.1:${candidatePort}`;
+      let readySerial: string | null = emuHitSerial;
+      try {
+        if (!readySerial && tcpOpen) {
+          const connOut = (
+            await execProc(adbPath, ['connect', loopbackSerial], { timeoutMs: 5000, signal })
+          )
+            .toString('utf8')
+            .toLowerCase();
+          if (!connOut.includes('offline') && !connOut.includes('cannot connect')) {
+            const stateOut = await execProc(adbPath, ['-s', loopbackSerial, 'get-state'], {
+              timeoutMs: 3500,
+              signal,
+            })
+              .then((b) => b.toString('utf8').trim().toLowerCase())
+              .catch(() => '');
+            if (stateOut === 'device') {
+              readySerial = loopbackSerial;
+            }
+          }
+          if (!readySerial) {
+            const emuHit = parseAdbDevicesOutput(await readCachedDevices()).find(
+              (d) => !d.isLoopback && d.port === candidatePort && d.state === 'device',
+            );
+            if (emuHit) readySerial = emuHit.serial;
           }
         }
-        const connOut = (await execProc(adbPath, ['connect', serial], { timeoutMs: 5000, signal }))
-          .toString('utf8')
-          .toLowerCase();
-        if (connOut.includes('offline') || connOut.includes('cannot connect')) {
-          consecutiveAdbFails++;
-          if (consecutiveAdbFails >= 2) {
-            consecutiveAdbFails = 0;
-            await recoverAdbSerial(ctx, adbPath, serial, signal);
-          }
-          await abortableWait(1400, signal);
-          continue;
-        }
-        const stateOut = await execProc(adbPath, ['-s', serial, 'get-state'], {
-          timeoutMs: 3500,
-          signal,
-        })
-          .then((b) => b.toString('utf8').trim().toLowerCase())
-          .catch(() => '');
-        if (stateOut !== 'device') {
-          consecutiveAdbFails++;
-          if (consecutiveAdbFails >= 2 || stateOut === 'offline') {
-            consecutiveAdbFails = 0;
-            await recoverAdbSerial(ctx, adbPath, serial, signal);
-          }
-          await abortableWait(1400, signal);
-          continue;
-        }
+        if (!readySerial) continue;
+        readySerialFound = true;
         const bootOut = (
-          await execProc(adbPath, ['-s', serial, 'shell', 'getprop', 'sys.boot_completed'], {
+          await execProc(adbPath, ['-s', readySerial, 'shell', 'getprop', 'sys.boot_completed'], {
             timeoutMs: 4000,
             signal,
           })
@@ -370,27 +509,66 @@ export async function launchInstance(
           .trim();
         consecutiveAdbFails = 0;
         if (bootOut === '1') {
+          if (activeShared || candidatePort !== activePort) {
+            const guestSdk = await readGuestSdkVersion(ctx, readySerial, signal).catch(() => null);
+            if (guestSdk !== null && !matchesInstanceSdk(existing.instanceKey, guestSdk)) {
+              continue;
+            }
+          }
+          activePort = candidatePort;
+          const serialMaps = getLiveSerialMaps(ctx);
+          serialMaps.byPort.set(candidatePort, readySerial);
+          serialMaps.byKey.set(existing.instanceKey, readySerial);
           await abortableWait(800, signal);
-          await lockPortraitOrientation(ctx, serial, signal);
+          await lockPortraitOrientation(ctx, readySerial, signal);
           const refreshed =
-            (await refreshSingleOnlineInstance(ctx, existing, activePort, signal).catch(
-              () => null,
-            )) ?? (await discoverInstances(ctx)).instances.find((i) => i.id === instanceId);
+            (await refreshSingleOnlineInstance(
+              ctx,
+              existing,
+              candidatePort,
+              signal,
+              readySerial,
+            ).catch(() => null)) ??
+            (await discoverInstances(ctx)).instances.find((i) => i.id === instanceId);
           if (refreshed?.online) return refreshed;
         }
       } catch {
         consecutiveAdbFails++;
         if (consecutiveAdbFails >= 3) {
           consecutiveAdbFails = 0;
-          await recoverAdbSerial(ctx, adbPath, serial, signal).catch(() => null);
+          const serialMaps = getLiveSerialMaps(ctx);
+          if (!readySerial) serialMaps.byPort.delete(candidatePort);
+          await recoverAdbSerial(ctx, adbPath, readySerial ?? loopbackSerial, signal).catch(
+            () => null,
+          );
         }
       }
+    }
+    if (!readySerialFound && reachableProbePorts.length > 0) {
+      const recoverPort =
+        reachableProbePorts.includes(activePort) && (!activeShared || !peerOnlineOnActivePort)
+          ? activePort
+          : reachableProbePorts[0];
+      if (recoverPort && (!activeShared || !peerOnlineOnActivePort || recoverPort !== activePort)) {
+        consecutiveAdbFails++;
+        if (consecutiveAdbFails >= 2) {
+          consecutiveAdbFails = 0;
+          getLiveSerialMaps(ctx).byPort.delete(recoverPort);
+          await recoverAdbSerial(ctx, adbPath, `127.0.0.1:${recoverPort}`, signal).catch(
+            () => null,
+          );
+        }
+      }
+    }
+    if (anyOpenPort && activeShared && !winOnLaunch) {
+      await abortableWait(1400, signal);
+      continue;
     }
     await abortableWait(1400, signal);
   }
   throw errBs(
     'BLUESTACKS_LAUNCH_TIMEOUT',
-    `蓝蝶窗口 ${existing.displayName} 启动等待超时（120s），请检查多开器状态`,
+    `蓝蝶窗口 ${bluestacksDisplayTitle(existing)} 启动等待超时（120s），请检查多开器状态`,
     504,
   );
 }
@@ -398,22 +576,33 @@ export async function closeInstance(ctx: DeviceRuntimeContext, instanceId: strin
   const existing = await requireSavedInstance(ctx, instanceId),
     safeKey = existing.instanceKey.replace(/[^A-Za-z0-9_.-]/g, '');
   if (!safeKey) return;
-  const [{ adbPath }, sharedPort, runningWins, runningProc] = await Promise.all([
-    resolveRuntimeConfig(ctx),
-    hasSharedPort(ctx, existing.adbPort),
-    queryRunningBlueStacksWindows(),
-    process.platform === 'win32'
-      ? readRunningHdPlayerInstances()
-      : Promise.resolve({
-          queried: false,
-          keys: new Set<string>(),
-          pidByKey: new Map<string, number[]>(),
-          bareMasterRunning: false,
-        }),
+  const queryWins = () => queryRunningWinsSnapshot(ctx);
+  const checkPort = ctx.isTcpPortOpenOverride ?? isTcpPortOpen;
+  const execProc = ctx.runProcOverride ?? runProcess;
+  const runtimeCfg = await resolveRuntimeConfig(ctx);
+  const adbPath = ctx.adbPathOverride ?? runtimeCfg.adbPath;
+  const serialMaps = getLiveSerialMaps(ctx);
+  const liveSerial = serialMaps.byKey.get(existing.instanceKey) ?? existing.serial;
+  const parsedLivePort = parseSerialAdbPort(liveSerial);
+  const livePort = parsedLivePort > 0 ? parsedLivePort : existing.adbPort;
+  const [sharedSavedPort, sharedLivePort, runningWins, runningProc] = await Promise.all([
+    hasSharedPort(ctx, existing.adbPort, runtimeCfg.effectiveConfPath),
+    livePort !== existing.adbPort
+      ? hasSharedPort(ctx, livePort, runtimeCfg.effectiveConfPath)
+      : Promise.resolve(false),
+    queryWins(),
+    readRunningProcSnapshot(ctx),
   ]);
-  const matchedWin = matchWinForInstance(runningWins, existing, sharedPort);
+  const sharedPort = sharedSavedPort || sharedLivePort;
+  const closePidHint = buildPidHint(runningProc, existing.instanceKey);
+  const matchedWin = matchWinForInstance(
+    runningWins,
+    { ...existing, adbPort: livePort },
+    sharedPort,
+    closePidHint,
+  );
   const ownsLivePort =
-    (await isTcpPortOpen(existing.adbPort)) &&
+    (await checkPort(livePort)) &&
     (!sharedPort || matchedWin !== null || ctx.onlineInstanceKeys.has(existing.instanceKey));
   if (process.platform === 'win32') {
     const closeTargets: Array<{ pid: number; hwnd?: string | undefined }> = [];
@@ -426,32 +615,51 @@ export async function closeInstance(ctx: DeviceRuntimeContext, instanceId: strin
     };
     if (matchedWin) addTarget({ pid: matchedWin.pid, hwnd: matchedWin.hwnd });
     for (const pid of runningProc.pidByKey.get(safeKey) ?? []) addTarget({ pid });
-    if (closeTargets.length === 0 && !sharedPort && existing.adbPort > 0) {
-      const portWin = runningWins.find((w) => w.listeningPorts.includes(existing.adbPort));
+    if (closeTargets.length === 0 && !sharedPort && livePort > 0) {
+      const portWin = runningWins.find(
+        (w) => !closePidHint.otherInstancePids.has(w.pid) && w.listeningPorts.includes(livePort),
+      );
       if (portWin) addTarget({ pid: portWin.pid, hwnd: portWin.hwnd });
     }
     if (closeTargets.length > 0) await closeBlueStacksPids(undefined, closeTargets);
   }
-  if (adbPath && ownsLivePort)
-    await runProcess(adbPath, ['disconnect', existing.serial], { timeoutMs: 1500 }).catch(
-      () => null,
-    );
+  if (adbPath && ownsLivePort && /^(?:127\.0\.0\.1|localhost):\d+$/i.test(liveSerial))
+    await execProc(adbPath, ['disconnect', liveSerial], { timeoutMs: 1500 }).catch(() => null);
+  const wasHyperVEmu = /^emulator-/i.test(liveSerial);
+  if (
+    livePort > 0 &&
+    (ownsLivePort ||
+      (wasHyperVEmu &&
+        (!sharedPort || matchedWin !== null || ctx.onlineInstanceKeys.has(existing.instanceKey))))
+  ) {
+    serialMaps.byPort.delete(livePort);
+  }
   ctx.onlineInstanceKeys.delete(existing.instanceKey);
+  ctx.recentOnlinePreservations?.delete(existing.instanceKey);
+  serialMaps.byKey.delete(existing.instanceKey);
 }
 export async function showInstance(
   ctx: DeviceRuntimeContext,
   instanceId: string,
 ): Promise<boolean> {
-  const existing = await requireSavedInstance(ctx, instanceId),
-    matched = matchWinForInstance(
-      await queryRunningBlueStacksWindows(),
-      existing,
-      await hasSharedPort(ctx, existing.adbPort),
-    );
+  const existing = await requireSavedInstance(ctx, instanceId);
+  const queryWins = () => queryRunningWinsSnapshot(ctx);
+  const runtimeCfg = await resolveRuntimeConfig(ctx);
+  const [sharedPort, runningWins, runningProc] = await Promise.all([
+    hasSharedPort(ctx, existing.adbPort, runtimeCfg.effectiveConfPath),
+    queryWins(),
+    readRunningProcSnapshot(ctx),
+  ]);
+  const matched = matchWinForInstance(
+    runningWins,
+    existing,
+    sharedPort,
+    buildPidHint(runningProc, existing.instanceKey),
+  );
   if (!matched)
     throw errBs(
       'BLUESTACKS_WINDOW_NOT_FOUND',
-      `未找到运行中的蓝蝶窗口 ${existing.displayName}，请先启动模拟器`,
+      `未找到运行中的蓝蝶窗口 ${bluestacksDisplayTitle(existing)}，请先启动模拟器`,
       404,
     );
   return focusBlueStacksWindow(undefined, matched.hwnd, matched.pid);
@@ -465,17 +673,27 @@ export async function arrangeWindows(
     monitorBounds?: { left: number; top: number; width: number; height: number };
   } = {},
 ): Promise<number> {
-  const allInstances = await ctx.repo.listInstances([...ctx.onlineInstanceKeys]);
+  const queryWins = () => queryRunningWinsSnapshot(ctx);
+  const [allInstances, runtimeCfg, wins, runningProc] = await Promise.all([
+    ctx.repo.listInstances([...ctx.onlineInstanceKeys]),
+    resolveRuntimeConfig(ctx),
+    queryWins(),
+    readRunningProcSnapshot(ctx),
+  ]);
   const targetInstances =
     instanceIds && instanceIds.length > 0
       ? allInstances.filter((i) => instanceIds.includes(i.id))
       : allInstances.filter((i) => i.online);
-  const wins = await queryRunningBlueStacksWindows();
   const matchedItems: Array<{ hwnd: string; pid: number }> = [];
   const usedPids = new Set<number>();
   for (const inst of targetInstances) {
-    const sharedPort = allInstances.filter((x) => x.adbPort === inst.adbPort).length > 1;
-    const m = matchWinForInstance(wins, inst, sharedPort);
+    const sharedPort = await hasSharedPort(ctx, inst.adbPort, runtimeCfg.effectiveConfPath);
+    const m = matchWinForInstance(
+      wins,
+      inst,
+      sharedPort,
+      buildPidHint(runningProc, inst.instanceKey),
+    );
     if (m && !usedPids.has(m.pid)) {
       usedPids.add(m.pid);
       matchedItems.push({ hwnd: m.hwnd, pid: m.pid });
@@ -510,17 +728,7 @@ export async function installFbLiteApk(
         : '未找到 FB Lite APK 安装包，请在蓝蝶路径设置中指定 .apk 文件路径',
     );
   }
-  const saved = await ctx.repo.getInstance(instanceId);
-  let inst: BluestacksInstance | null = null;
-  if (saved) {
-    const port = saved.adbPort > 0 ? saved.adbPort : 5555;
-    if (await isTcpPortOpen(port)) {
-      inst = await refreshSingleOnlineInstance(ctx, saved, port, signal).catch(() => null);
-    }
-  }
-  if (!inst || !inst.online) {
-    inst = (await discoverInstances(ctx)).instances.find((i) => i.id === instanceId) ?? null;
-  }
+  const inst = (await discoverInstances(ctx)).instances.find((i) => i.id === instanceId) ?? null;
   if (!inst || !inst.online) throw errBs('BLUESTACKS_OFFLINE', '模拟器未在线，请先启动蓝蝶窗口');
   const runInstall = () => adb(ctx, inst.serial, ['install', '-r', '-g', apkPath], 120_000, signal);
   try {

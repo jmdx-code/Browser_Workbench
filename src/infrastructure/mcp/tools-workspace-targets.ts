@@ -106,7 +106,7 @@ async function handleOverview(deps: M.WorkbenchMcpDependencies) {
       playerReady: Boolean(bsSt.config?.playerReady),
       ...M.pick(bsSt, 'running statusText pageBumperRunning pageBumperStatusText'),
       groupEnableSound: Boolean(bsSt.bumperSettings?.enableSound),
-      pageEnableSound: Boolean(bsSt.pageBumperSettings?.enableSound),
+      pageEnableSound: Boolean(bsSt.bumperSettings?.enableSound),
       totalInstances: bsSt.instances.length,
       onlineInstances: cnt(bsSt.instances, (i) => i.online),
       portraitReadyInstances: cnt(

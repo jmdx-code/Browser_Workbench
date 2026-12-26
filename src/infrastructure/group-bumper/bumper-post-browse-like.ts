@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import type { Request } from 'playwright-core';
 import { devDiag } from '../../shared/dev-diagnostics.js';
 import type { BumperTarget } from '../../shared/group-bumper.js';
 import { readBumperReactionFromServer } from '../bumper-reaction-read.js';
@@ -7,9 +9,11 @@ import { type BumperPost, readGroupBumper } from '../group-bumper-effects.js';
 import {
   BumperFatalError,
   BumperPostReadIncomplete,
+  digest,
   observeBumperGraphql,
   pollWithGuard,
   type ResumablePostState,
+  sameBumperFeedbackId,
   trackBumperSubmissionOp,
   wait,
 } from './bumper-core.js';
@@ -281,6 +285,8 @@ export async function runBumperPostLike(
     activePostState.likeProgress === 'NOT_SENT' &&
     !hydratedPost.liked &&
     !!hydratedPost.likeCSS;
+  const expectedFeedbackId = hydratedPost.feedbackId ?? post.feedbackId ?? '';
+  let likeNotAppliedNoRequest = false;
   if (doLike) {
     const reactionPool = settings.reactionTypes?.length
         ? settings.reactionTypes
@@ -290,176 +296,295 @@ export async function runBumperPostLike(
         : 'like',
       likePressBefore = session.getConn().submissionCalls?.mousePress;
     let activeReactionId = BUMPER_REACTION_IDS[selectedReaction];
-    const native = observeBumperGraphql(session.getPage(), {
+    const observedPage = session.getPage();
+    let observedReactionRequests = 0;
+    const onReactionRequest = (r: Request) => {
+      if (r.method() !== 'POST') return;
+      let pathname = '';
+      try {
+        pathname = new URL(r.url()).pathname;
+      } catch {
+        return;
+      }
+      if (!pathname.startsWith('/api/graphql')) return;
+      try {
+        const params = new URLSearchParams(r.postData() ?? '');
+        const friendlyName = params.get('fb_api_req_friendly_name') ?? '';
+        const varsRaw = params.get('variables') ?? '';
+        if (!/ReactMutation/.test(friendlyName) && !/"feedback_reaction_id"\s*:/.test(varsRaw))
+          return;
+        if (varsRaw) {
+          const parsed: unknown = JSON.parse(varsRaw);
+          const root =
+            parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+          const vars =
+            root.input && typeof root.input === 'object'
+              ? (root.input as Record<string, unknown>)
+              : root;
+          const actorId = vars.actor_id ?? vars.actorId;
+          if (typeof actorId === 'string' && actorId && actorId !== session.accountId) return;
+          const fbObj =
+            vars.feedback && typeof vars.feedback === 'object'
+              ? (vars.feedback as Record<string, unknown>)
+              : null;
+          const varFeedbackId = vars.feedback_id ?? vars.feedbackId ?? fbObj?.id;
+          if (
+            expectedFeedbackId &&
+            typeof varFeedbackId === 'string' &&
+            varFeedbackId &&
+            !sameBumperFeedbackId(varFeedbackId, expectedFeedbackId)
+          )
+            return;
+        }
+        observedReactionRequests++;
+      } catch {}
+    };
+    const canObserveRequests = typeof observedPage.on === 'function';
+    if (canObserveRequests) observedPage.on('request', onReactionRequest);
+    const native = observeBumperGraphql(observedPage, {
       actorId: session.accountId,
-      feedbackId: hydratedPost.feedbackId ?? post.feedbackId ?? '',
+      feedbackId: expectedFeedbackId,
       kind: 'like',
       profileId,
       postId: post.postId,
       expectedReactionId: activeReactionId,
     });
-    await trackBumperSubmissionOp({
-      session,
-      callKind: 'mousePress',
-      native,
-      onErrorProgress: (progress) => {
-        activePostState.likeProgress = progress;
-      },
-      run: async (onBind) => {
-        await session.op(
-          '点赞',
-          async () => {
-            const activePage = session.getPage();
-            const activeConn = session.getConn();
-            const current = await readReactionPost();
-            if (current.liked) return false;
-            if (current.reactionState === 'unknown') throw Error('点赞状态暂未读清，未点击当前帖');
-            if (!current.likeCSS) throw Error('点赞入口未找到');
-            const performLikeOrReaction = async (likeSelector: string) => {
-              let activeLikeSelector = likeSelector;
-              const scrolled = await revealBumperControlIfNeeded(
-                activePage.locator(activeLikeSelector).first(),
-                paceScale,
-              );
-              if (scrolled) {
-                if (paceScale > 0) await wait(Math.max(1, Math.round(180 * paceScale)));
-                const afterScroll = await checkPost().catch(() => null);
-                if (afterScroll?.liked) return;
-                if (afterScroll?.likeCSS) activeLikeSelector = afterScroll.likeCSS;
-              }
-              let clickSelector = activeLikeSelector;
-              if (selectedReaction !== 'like') {
-                const hover = async () => {
-                  session.guard();
-                  await activePage.locator(activeLikeSelector).first().hover({ timeout: 3000 });
-                };
-                await hover();
-                const deadline = Date.now() + Math.max(80, Math.round(1800 * (paceScale || 1)));
-                let targetBtn: string | null = null,
-                  rehovered = false;
-                do {
-                  session.guard();
-                  targetBtn = await activePage.evaluate(projectBumperReactionTarget, {
-                    postId: post.postId,
-                    feedbackId: current.feedbackId ?? '',
-                    reactionId: activeReactionId,
-                  });
-                  if (targetBtn || paceScale === 0) break;
-                  if (!rehovered && Date.now() > deadline - 800) {
-                    rehovered = true;
-                    await hover();
-                  }
-                  await wait(180);
-                } while (Date.now() < deadline);
-                if (!targetBtn) {
-                  const dockOpen = await activePage
-                    .evaluate(() =>
-                      Array.from(document.querySelectorAll('[role="toolbar"]')).some((el) => {
-                        const r = el.getBoundingClientRect();
-                        if (r.width <= 0 || r.height <= 0) return false;
-                        const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
-                        let cur = key
-                          ? (Reflect.get(el, key) as
-                              | { type?: { displayName?: string; name?: string }; return?: unknown }
-                              | undefined)
-                          : undefined;
-                        for (let i = 0; cur && i < 20; i++) {
-                          const n = cur.type?.displayName ?? cur.type?.name ?? '';
-                          if (/CometUFIReactionsMenuDock/.test(n)) return true;
-                          cur = cur.return as typeof cur;
-                        }
-                        return false;
-                      }),
-                    )
-                    .catch(() => false);
-                  if (dockOpen) throw Error('所选反应按钮未就绪，未改用其他反应');
-                  activeReactionId = BUMPER_REACTION_IDS.like;
-                  native.setExpectedReactionId(activeReactionId);
-                  clickSelector = activeLikeSelector;
-                  devDiag.emit('INFO', 'GROUP_BUMPER', 'BUMPER_REACTION_FALLBACK_TO_LIKE', {
-                    profileId,
-                    data: { postId: post.postId, configuredReaction: selectedReaction },
-                  });
-                } else clickSelector = targetBtn;
-              }
-              const beforePress = await readReactionPost();
-              if (beforePress.liked) return;
-              if (beforePress.reactionState === 'unknown')
+    try {
+      await trackBumperSubmissionOp({
+        session,
+        callKind: 'mousePress',
+        native,
+        onErrorProgress: (progress) => {
+          activePostState.likeProgress = progress;
+        },
+        run: async (onBind) => {
+          await session.op(
+            '点赞',
+            async () => {
+              const activePage = session.getPage();
+              const activeConn = session.getConn();
+              const current = await readReactionPost();
+              if (current.liked) return false;
+              if (current.reactionState === 'unknown')
                 throw Error('点赞状态暂未读清，未点击当前帖');
-              await activePage.locator(clickSelector).first().click({ timeout: 4000 });
-            };
-            try {
-              await performLikeOrReaction(current.likeCSS);
-            } catch (error) {
-              if (activeConn.submissionCalls?.mousePress !== likePressBefore) throw error;
-              session.guard();
-              const retried = await checkPost();
-              if (retried.liked) return false;
-              if (!retried.likeCSS) throw Error('点赞入口未找到');
-              await performLikeOrReaction(retried.likeCSS);
-            }
-            return (
-              likePressBefore === undefined ||
-              activeConn.submissionCalls.mousePress > likePressBefore
-            );
-          },
-          async (clicked) => {
-            if (!clicked) return true;
-            const checkNative = () => {
-              if (native.restricted())
-                throw new BumperFatalError('受限 · 账号点赞或评论被 Facebook 限制');
-              if (native.failed()) throw Error(native.failureReason());
-            };
-            const confirmLiked = () => (
-              (activePostState.record.liked = true),
-              (stats.consecutiveUnconfirmed = 0),
-              true
-            );
-            if (
-              await pollWithGuard(
-                8000,
-                session.guard,
-                async () => (checkNative(), native.confirmed() ? confirmLiked() : null),
+              if (!current.likeCSS) throw Error('点赞入口未找到');
+              const dismissReactionDockIfOpen = async () => {
+                if (selectedReaction === 'like') return;
+                await activePage.mouse?.move?.(2, 2).catch(() => {});
+                await activePage
+                  .evaluate(() => {
+                    for (const el of Array.from(document.querySelectorAll('[role="toolbar"]'))) {
+                      const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+                      let cur = key
+                        ? (Reflect.get(el, key) as
+                            | { type?: { displayName?: string; name?: string }; return?: unknown }
+                            | undefined)
+                        : undefined;
+                      for (let i = 0; cur && i < 20; i++) {
+                        const n = cur.type?.displayName ?? cur.type?.name ?? '';
+                        if (/CometUFIReactionsMenuDock/.test(n)) {
+                          el.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
+                          el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+                          break;
+                        }
+                        cur = cur.return as typeof cur;
+                      }
+                    }
+                  })
+                  .catch(() => {});
+                if (paceScale > 0) await wait(Math.max(1, Math.round(180 * paceScale)));
+              };
+              const performLikeOrReaction = async (likeSelector: string): Promise<boolean> => {
+                let activeLikeSelector = likeSelector;
+                const scrolled = await revealBumperControlIfNeeded(
+                  activePage.locator(activeLikeSelector).first(),
+                  paceScale,
+                );
+                if (scrolled) {
+                  if (paceScale > 0) await wait(Math.max(1, Math.round(180 * paceScale)));
+                  const afterScroll = await checkPost().catch(() => null);
+                  if (afterScroll?.liked) return false;
+                  if (afterScroll?.likeCSS) activeLikeSelector = afterScroll.likeCSS;
+                }
+                const beforePress = await readReactionPost();
+                if (beforePress.liked) return false;
+                if (beforePress.reactionState === 'unknown')
+                  throw Error('点赞状态暂未读清，未点击当前帖');
+                if (beforePress.likeCSS) activeLikeSelector = beforePress.likeCSS;
+                let clickSelector = activeLikeSelector;
+                if (selectedReaction !== 'like') {
+                  const hover = async () => {
+                    session.guard();
+                    await activePage.locator(activeLikeSelector).first().hover({ timeout: 3000 });
+                  };
+                  await hover();
+                  const deadline = Date.now() + Math.max(80, Math.round(1800 * (paceScale || 1)));
+                  let targetBtn: string | null = null,
+                    rehovered = false;
+                  do {
+                    session.guard();
+                    targetBtn = await activePage.evaluate(projectBumperReactionTarget, {
+                      postId: post.postId,
+                      feedbackId: beforePress.feedbackId ?? current.feedbackId ?? '',
+                      reactionId: activeReactionId,
+                    });
+                    if (targetBtn || paceScale === 0) break;
+                    if (!rehovered && Date.now() > deadline - 800) {
+                      rehovered = true;
+                      await hover();
+                    }
+                    await wait(180);
+                  } while (Date.now() < deadline);
+                  if (!targetBtn) {
+                    const dockOpen = await activePage
+                      .evaluate(() =>
+                        Array.from(document.querySelectorAll('[role="toolbar"]')).some((el) => {
+                          const r = el.getBoundingClientRect();
+                          if (r.width <= 0 || r.height <= 0) return false;
+                          const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+                          let cur = key
+                            ? (Reflect.get(el, key) as
+                                | {
+                                    type?: { displayName?: string; name?: string };
+                                    return?: unknown;
+                                  }
+                                | undefined)
+                            : undefined;
+                          for (let i = 0; cur && i < 20; i++) {
+                            const n = cur.type?.displayName ?? cur.type?.name ?? '';
+                            if (/CometUFIReactionsMenuDock/.test(n)) return true;
+                            cur = cur.return as typeof cur;
+                          }
+                          return false;
+                        }),
+                      )
+                      .catch(() => false);
+                    if (dockOpen) {
+                      await dismissReactionDockIfOpen();
+                      throw Error('所选反应按钮未就绪，未改用其他反应');
+                    }
+                    activeReactionId = BUMPER_REACTION_IDS.like;
+                    native.setExpectedReactionId(activeReactionId);
+                    clickSelector = activeLikeSelector;
+                    devDiag.emit('INFO', 'GROUP_BUMPER', 'BUMPER_REACTION_FALLBACK_TO_LIKE', {
+                      profileId,
+                      data: { postId: post.postId, configuredReaction: selectedReaction },
+                    });
+                  } else clickSelector = targetBtn;
+                }
+                await activePage.locator(clickSelector).first().click({ timeout: 4000 });
+                return true;
+              };
+              let clicked = false;
+              try {
+                clicked = await performLikeOrReaction(current.likeCSS);
+              } catch (error) {
+                if (activeConn.submissionCalls?.mousePress !== likePressBefore) throw error;
+                await dismissReactionDockIfOpen();
+                session.guard();
+                const retried = await checkPost();
+                if (retried.liked) return false;
+                if (!retried.likeCSS) throw Error('点赞入口未找到');
+                clicked = await performLikeOrReaction(retried.likeCSS);
+              }
+              return (
+                clicked &&
+                (likePressBefore === undefined ||
+                  activeConn.submissionCalls.mousePress > likePressBefore)
+              );
+            },
+            async (clicked) => {
+              likeNotAppliedNoRequest = false;
+              if (!clicked) return true;
+              const checkNative = () => {
+                if (native.restricted())
+                  throw new BumperFatalError('受限 · 账号点赞或评论被 Facebook 限制');
+                if (native.failed()) throw Error(native.failureReason());
+              };
+              const confirmLiked = () => (
+                (activePostState.record.liked = true),
+                (stats.consecutiveUnconfirmed = 0),
+                true
+              );
+              if (
+                await pollWithGuard(
+                  8000,
+                  session.guard,
+                  async () => (checkNative(), native.confirmed() ? confirmLiked() : null),
+                )
               )
-            )
-              return true;
-            await native.waitForEvidence(2000, session.guard);
-            checkNative();
-            if (native.confirmed()) return confirmLiked();
-            const fresh = await readBumperReactionFromServer(session.getPage(), {
-              actorId: session.accountId,
-              postId: post.postId,
-              feedbackId: hydratedPost.feedbackId ?? post.feedbackId ?? '',
-            });
-            session.guard();
-            checkNative();
-            if (
-              native.confirmed() ||
-              (fresh.state === 'active' && fresh.reactionId === activeReactionId)
-            ) {
-              devDiag.emit('INFO', 'GROUP_BUMPER', 'BUMPER_LIKE_READBACK', {
-                profileId,
-                data: {
-                  postId: post.postId,
-                  feedbackId: fresh.feedbackId,
-                  reactionId: fresh.reactionId,
-                  state: fresh.state,
-                },
+                return true;
+              await native.waitForEvidence(2000, session.guard);
+              checkNative();
+              if (native.confirmed()) return confirmLiked();
+              const fresh = await readBumperReactionFromServer(session.getPage(), {
+                actorId: session.accountId,
+                postId: post.postId,
+                feedbackId: expectedFeedbackId,
               });
-              return confirmLiked();
-            }
-            stats.consecutiveUnconfirmed++;
-            return false;
-          },
-          async (value, binding, resolution) => {
-            if (activePostState.record.liked) return persist(value, binding, resolution);
-          },
-          (binding) => onBind(binding.operationId),
-        );
-        activePostState.likeProgress = 'VERIFIED';
-      },
-    });
+              session.guard();
+              checkNative();
+              if (native.confirmed() || fresh.state === 'active') {
+                devDiag.emit('INFO', 'GROUP_BUMPER', 'BUMPER_LIKE_READBACK', {
+                  profileId,
+                  data: {
+                    postId: post.postId,
+                    feedbackId: fresh.feedbackId,
+                    reactionId: fresh.reactionId,
+                    expectedReactionId: activeReactionId,
+                    state: fresh.state,
+                  },
+                });
+                return confirmLiked();
+              }
+              if (
+                fresh.state === 'none' &&
+                canObserveRequests &&
+                observedReactionRequests === 0 &&
+                !native.confirmed() &&
+                !native.failed() &&
+                !native.restricted()
+              ) {
+                likeNotAppliedNoRequest = true;
+                devDiag.emit('INFO', 'GROUP_BUMPER', 'BUMPER_LIKE_NOT_APPLIED_NO_REQUEST', {
+                  profileId,
+                  data: {
+                    postId: post.postId,
+                    feedbackId: fresh.feedbackId ?? expectedFeedbackId,
+                    expectedReactionId: activeReactionId,
+                    mousePressBefore: likePressBefore ?? null,
+                    mousePressAfter: session.getConn().submissionCalls?.mousePress ?? null,
+                  },
+                });
+                return true;
+              }
+              stats.consecutiveUnconfirmed++;
+              return false;
+            },
+            async (value, binding, resolution) => {
+              if (likeNotAppliedNoRequest && !activePostState.record.liked) {
+                return {
+                  id: randomUUID(),
+                  outcome: 'NOT_APPLIED',
+                  evidenceDigest: digest({
+                    binding,
+                    label: '点赞',
+                    notAppliedNoGraphqlRequest: true,
+                  }),
+                };
+              }
+              if (activePostState.record.liked) return persist(value, binding, resolution);
+            },
+            (binding) => onBind(binding.operationId),
+          );
+          activePostState.likeProgress = likeNotAppliedNoRequest ? 'NOT_SENT' : 'VERIFIED';
+        },
+      });
+    } finally {
+      if (canObserveRequests && typeof observedPage.off === 'function')
+        observedPage.off('request', onReactionRequest);
+    }
     await groupHelpers.dismissWelcomeDialogIfNeeded();
   }
-  return { doLike, hydratedPost };
+  return { doLike: doLike && !likeNotAppliedNoRequest, hydratedPost };
 }

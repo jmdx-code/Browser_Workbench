@@ -8,12 +8,13 @@ Browser Workbench 采用分层桌面架构：Electron 桌面壳承载本地 Reac
 
 - `src/shared`：跨进程契约、Zod Schema、纯数据格式化与状态归类规则，不依赖平台 API。
 - `src/domain`：纯领域逻辑（窗口露边几何、素材表校验、结算语义、浏览策略），仅依赖 `shared`。
-- `src/application`：任务看板（`Workboard`）、定时排班、蓝蝶调度、Google 表格协同、SSE 事件中心（`WorkspaceEventHub`）及模块应用服务，仅依赖 `domain` 与 `shared`。
-- `src/infrastructure`：单所有者 SQLite Worker（`persistence-worker.ts` / `workspace.sqlite` / `journal.sqlite`）、Chrome CDP 桥接（`kernel-bridge`）、各模块执行器（Reader / Actuator / Runner）、蓝蝶 ADB 设备管理、热更新校验与 MCP 服务。
-- `src/http`：鉴权后的本地 REST API 与 `/api/workspace/events` SSE 增量推送端点。
+- `src/application`：任务看板（`Workboard`）、定时排班、蓝蝶调度、Google 表格协同、插件宿主服务（`PluginHostService`）、SSE 事件中心（`WorkspaceEventHub`）及模块应用服务，仅依赖 `domain` 与 `shared`。
+- `src/infrastructure`：单所有者 SQLite Worker（`persistence-worker.ts` / `workspace.sqlite` / `journal.sqlite`）、Chrome CDP 桥接（`kernel-bridge`）、非 CDP 轻量标签集群（`tab-worker-cluster.ts`）、插件运行时（`plugin-host-runtime.ts`）、各模块执行器（Reader / Actuator / Runner）、蓝蝶 ADB 设备管理、热更新校验与 MCP 服务。
+- `src/http`：鉴权后的本地 REST API、`/api/plugins/*` 插件路由与 `/api/workspace/events` SSE 增量推送端点。
 - `src/bridge`：静态资源网关（`http-gateway.ts`）、WebSocket 扩展连接网关（`ws-peer-gateway.ts`）、无状态 `Core` 租约调度与 `journal.sqlite` 操作流水存储。
 - `src/desktop`：Electron 主进程、Preload 桥与受控热更新 `runtime` 加载器。
-- `src/renderer`：Tailwind v4 + 模块化 CSS + React 19 路由懒加载控制台，通过 SSE 增量失效与精准刷新协同工作。
+- `src/renderer`：Tailwind v4 + 模块化 CSS + React 19 路由懒加载控制台（含工具箱与插件宿主框架），通过 SSE 增量失效与精准刷新协同工作。
+- `plugins/`：内置插件集群（全平台贴文库、AI Studio 文案工作台、AI Studio 画面分类、NotebookLM 转录工作台、Colab 视频抽帧、Chrome OCR & 翻译），由 `scripts/build-plugins.mjs` 编译至 `dist/src/builtin-plugins/` 与 `web/plugins/`，遵循「单页执行归插件浏览器端、扩展做无状态薄代理、宿主做并发集群总管」分工。
 
 ## 核心工程不变量
 

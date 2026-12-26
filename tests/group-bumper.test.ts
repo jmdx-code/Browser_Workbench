@@ -160,7 +160,10 @@ for (const scope of ['group', 'page'] as const) {
       );
       assert.ok(readded.some((c) => c.text === 'consumed'));
       const otherScope = scope === 'group' ? 'page' : 'group';
-      assert.equal(r.comments(otherScope).length, 0);
+      assert.deepEqual(
+        r.comments(otherScope).map((c) => c.text),
+        readded.map((c) => c.text),
+      );
     }));
 }
 
@@ -208,10 +211,10 @@ test('parallel comment selection rechecks claims after real persistence reads, r
   }
 });
 
-test('same account OR profile cannot repeat a post; per-post and local-day limits are distinct', async () =>
+test('same account OR profile cannot repeat a post; per-post cap and local-day counts work independently', async () =>
   fixture((store) => {
     const r = store.groupBumper;
-    r.saveSettings({ ...r.settings(), dailyMaxLikesPerAccount: 2, maxLikesPerPost: 2 });
+    r.saveSettings({ ...r.settings(), maxLikesPerPost: 2 });
     assert.equal(r.record(log('30001')), true);
     assert.equal(r.record(log('30001')), false);
     assert.equal(r.eligibility('10001', randomUUID(), '30001').duplicate, true);
@@ -219,7 +222,8 @@ test('same account OR profile cannot repeat a post; per-post and local-day limit
     r.record(log('30001', '10002', { profileId: randomUUID() }));
     assert.equal(r.eligibility('10003', randomUUID(), '30001').allowed, false);
     r.record(log('30002'));
-    assert.equal(r.eligibility('10001', profileId, '30003').allowed, false);
+    assert.equal(r.eligibility('10001', profileId, '30003').today, 2);
+    assert.equal(r.eligibility('10001', profileId, '30003').allowed, true);
     const tomorrow = new Date();
     tomorrow.setDate(tomorrow.getDate() + 1);
     tomorrow.setHours(1, 0, 0, 0);
@@ -974,7 +978,7 @@ test('W3 P0-2/P1/P2: resolvePendingOperation, graceful daily-limit completion, a
     const repo = store.groupBumper;
     repo.upsertTargets('groups', { items: [{ id: '12345', name: 'g' }] });
     repo.upsertTargets('pages', { items: [{ id: '20001', name: 'p' }] });
-    repo.saveSettings({ dailyMaxLikesPerAccount: 1, closeBrowserOnFinish: true });
+    repo.saveSettings({ closeBrowserOnFinish: true });
 
     const opId1 = randomUUID();
     const opId2 = randomUUID();
@@ -1010,6 +1014,7 @@ test('W3 P0-2/P1/P2: resolvePendingOperation, graceful daily-limit completion, a
     const closedProfiles: string[] = [];
     let cancelledDuringPost = true;
     let stopAfterCalled = false;
+    let addedCount = 0;
     const service = new GroupBumperService(
       repo,
       {
@@ -1017,7 +1022,8 @@ test('W3 P0-2/P1/P2: resolvePendingOperation, graceful daily-limit completion, a
         busy: async () => false,
         stop: async () => {},
         run: async (_id, _g, _p, _s, cb) => {
-          cb.added(1);
+          addedCount += 1;
+          cb.added(addedCount);
           cancelledDuringPost = cb.cancelled();
           stopAfterCalled = cb.shouldStopAfterCurrentPost?.() === true;
         },
@@ -1026,6 +1032,11 @@ test('W3 P0-2/P1/P2: resolvePendingOperation, graceful daily-limit completion, a
       () => {},
       undefined,
       0,
+    );
+    service.setCheckDailyRiskLimit(() =>
+      addedCount >= 1
+        ? { allowed: false, reason: '今日顶贴已达全局日上限' }
+        : { allowed: true, reason: null },
     );
     service.setProfileLifecycle({
       isLaunching: () => false,

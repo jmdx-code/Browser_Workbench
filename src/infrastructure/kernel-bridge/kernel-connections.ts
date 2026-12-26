@@ -469,7 +469,14 @@ export async function connectAgentBrowserImpl(
   host: KernelSessionHost,
   releaseIdleForExtension: (peer: Peer) => Promise<void>,
   peer: Peer,
-  options: { initialUrl: string; files?: readonly string[]; foreground?: boolean },
+  options: {
+    initialUrl: string;
+    files?: readonly string[];
+    foreground?: boolean;
+    keepTabOpen?: boolean;
+    reuseTabId?: number;
+    reuseUrlMatch?: string;
+  },
 ) {
   const rejectUrl = () => {
     failError(
@@ -505,18 +512,96 @@ export async function connectAgentBrowserImpl(
   session.access = 'agent-browser';
   session.boundInputRequired = false;
   let initialProof: TabProof | null = null;
+  let adoptedExisting = false;
   try {
-    const { persistent, ownershipId, tab, proof, executor } = await openSessionBackendTab(
-      host,
-      peer,
-      session,
-      'agent-browser',
-      files,
-      undefined,
-      options.initialUrl,
-      options.foreground ?? false,
-    );
-    if (proof) initialProof = proof;
+    const supportsAdoptCap = Boolean(peer.capabilities?.includes('agent-browser-tab-adopt-v1'));
+    const canAdopt =
+      supportsAdoptCap &&
+      (options.reuseTabId !== undefined || Boolean(options.reuseUrlMatch?.trim()));
+    const persistent = peer.capabilities?.includes('kernel-journal-v1') ?? false;
+    const requestedOwnershipId = randomUUID();
+
+    const finalizeKernelTab = async (
+      backend: ReturnType<KernelRpcSession['backend']>,
+      ownershipId: string,
+      tabId: number,
+    ) => {
+      let proof: TabProof | null = null;
+      if (persistent) {
+        const inventory = KernelPersistentState.parse(await session.request({ kind: 'inventory' }));
+        proof =
+          inventory.tabs.find((row) => row.ownershipId === ownershipId && row.state === 'READY')
+            ?.proof ?? null;
+        if (!proof || proof.tabId !== tabId) throw Error('KERNEL_TAB_PERSISTENCE_UNCONFIRMED');
+      }
+      const executor = new KernelExecutor(
+        session.lease,
+        backend,
+        [tabId],
+        new Set(files),
+        'agent-browser',
+      );
+      executor.grant(session.stamp);
+      session.executor = executor;
+      return { ownershipId, tab: { tabId }, proof, executor };
+    };
+
+    const resolvedSession =
+      canAdopt || (supportsAdoptCap && options.keepTabOpen)
+        ? await (async () => {
+            await session.request({
+              kind: 'open',
+              stamp: { ...session.stamp },
+              files: [...files],
+              access: 'agent-browser',
+            });
+            const backend = session.backend();
+            if (persistent && peer.capabilities?.includes('kernel-journal-collection-v1')) {
+              await maintainJournal(host.core, peer, session);
+            }
+            let resolvedTabId: number | undefined;
+            if (canAdopt) {
+              const adoptedRes = await session
+                .request({
+                  kind: 'adoptBrowserTab',
+                  ...(options.reuseTabId !== undefined ? { tabId: options.reuseTabId } : {}),
+                  ...(options.reuseUrlMatch?.trim()
+                    ? { urlMatch: options.reuseUrlMatch.trim() }
+                    : {}),
+                  ownershipId: requestedOwnershipId,
+                  ...(options.foreground !== undefined ? { foreground: options.foreground } : {}),
+                })
+                .catch(() => null);
+              const adoptedTabId = Number(adoptedRes?.tabId);
+              if (Number.isSafeInteger(adoptedTabId) && adoptedTabId > 0) {
+                adoptedExisting = true;
+                resolvedTabId = adoptedTabId;
+              }
+            }
+            if (resolvedTabId === undefined) {
+              const created = await session.request({
+                kind: 'create',
+                url: options.initialUrl,
+                ownershipId: requestedOwnershipId,
+                ...(options.foreground !== undefined ? { foreground: options.foreground } : {}),
+                ...(supportsAdoptCap && options.keepTabOpen ? { keepTabOpen: true } : {}),
+              });
+              resolvedTabId = Number(created.tabId);
+            }
+            return finalizeKernelTab(backend, requestedOwnershipId, resolvedTabId);
+          })()
+        : await openSessionBackendTab(
+            host,
+            peer,
+            session,
+            'agent-browser',
+            files,
+            undefined,
+            options.initialUrl,
+            options.foreground ?? false,
+          );
+    const { ownershipId, tab, proof, executor } = resolvedSession;
+    if (proof && !adoptedExisting) initialProof = proof;
     await attachTabWithRetry(
       executor,
       tab.tabId,
@@ -558,6 +643,14 @@ export async function connectAgentBrowserImpl(
       );
       closedPageState = res.state === 'READY' ? null : res.state;
     };
+    const keepTabOpen = adoptedExisting || Boolean(options.keepTabOpen);
+    const releaseAdoptedOrKeptPage = async () => {
+      if (!persistent || !proof) return;
+      if (peer.capabilities?.includes('agent-browser-tab-adopt-v1')) {
+        await session.request({ kind: 'releaseTab', tabId: tab.tabId }).catch(() => {});
+        closedPageState = 'LOST';
+      }
+    };
     const { close, retryClose, getClosingId } = createOwnedRelayCloser({
       host,
       peer,
@@ -566,8 +659,12 @@ export async function connectAgentBrowserImpl(
       executor,
       endpoint,
       browser,
-      beforeLocalClose: () => removeOwnedAgentPage(true),
-      beforeRetryClose: () => removeOwnedAgentPage(closedPageState === null),
+      beforeLocalClose: keepTabOpen ? releaseAdoptedOrKeptPage : () => removeOwnedAgentPage(true),
+      beforeRetryClose: keepTabOpen
+        ? async () => {
+            if (closedPageState === null) await releaseAdoptedOrKeptPage();
+          }
+        : () => removeOwnedAgentPage(closedPageState === null),
     });
     const page = browser.contexts()[0]?.pages()[0];
     if (!page) {
@@ -613,6 +710,7 @@ export async function connectAgentBrowserImpl(
       browser,
       page,
       tabId: tab.tabId,
+      adopted: adoptedExisting,
       proof,
       captureScreenshot,
       get stopRequestId() {
@@ -629,6 +727,7 @@ export async function connectAgentBrowserImpl(
     const originalFailure = session.failureReason;
     let released = false;
     if (
+      !adoptedExisting &&
       initialProof &&
       error instanceof Error &&
       !error.message.includes('_UNKNOWN') &&

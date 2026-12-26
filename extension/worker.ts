@@ -26,11 +26,17 @@ import {
   getLastUserFocusedAt,
   inspectBrowserWindow,
   isProgrammaticWindowMoveActive,
+  neutralizeTabBeforeUnload,
   positionBrowserWindow,
   recordUserWindowFocus,
   revealBrowserWindow,
 } from './reveal-browser-window.js';
-import { consolidateOpenWorkbenchGroups, withBoundedWait } from './workspace-page-group.js';
+import {
+  consolidateOpenWorkbenchGroups,
+  withBoundedWait,
+  WorkspacePageGroup,
+} from './workspace-page-group.js';
+import { callTabWorker, ensureTabWorker } from './tab-worker-host.js';
 export interface OutgoingMessageDiagnostic {
   observed: boolean;
   utf8Bytes: number;
@@ -319,6 +325,106 @@ function handleLifecycleSocketMessage(
   }
   return false;
 }
+async function listBrowserTabs(): Promise<{
+  tabs: Array<{
+    tabId: number;
+    windowId: number;
+    groupId?: number;
+    groupTitle?: string;
+    url: string;
+    title: string;
+    active: boolean;
+  }>;
+}> {
+  const [targets, chromeTabs, tabGroups] = await Promise.all([
+    chrome.debugger.getTargets().catch(() => [] as chrome.debugger.TargetInfo[]),
+    chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]),
+    typeof chrome.tabGroups?.query === 'function'
+      ? chrome.tabGroups.query({}).catch(() => [] as chrome.tabGroups.TabGroup[])
+      : Promise.resolve([] as chrome.tabGroups.TabGroup[]),
+  ]);
+  const groupTitleById = new Map<number, string>();
+  for (const g of tabGroups) {
+    if (typeof g.id === 'number' && g.id >= 0 && typeof g.title === 'string' && g.title.trim()) {
+      groupTitleById.set(g.id, g.title.trim().slice(0, 80));
+    }
+  }
+  const tabMeta = new Map<number, chrome.tabs.Tab>();
+  for (const tab of chromeTabs) {
+    if (typeof tab.id === 'number') tabMeta.set(tab.id, tab);
+  }
+  const tabs: Array<{
+    tabId: number;
+    windowId: number;
+    groupId?: number;
+    groupTitle?: string;
+    url: string;
+    title: string;
+    active: boolean;
+  }> = [];
+  const seenTabIds = new Set<number>();
+  for (const target of targets) {
+    if (target.type !== 'page' || typeof target.tabId !== 'number') continue;
+    if (seenTabIds.has(target.tabId)) continue;
+    seenTabIds.add(target.tabId);
+    const meta = tabMeta.get(target.tabId);
+    const rawWinId = typeof meta?.windowId === 'number' ? meta.windowId : 0;
+    const rawGroupId = typeof meta?.groupId === 'number' ? meta.groupId : -1;
+    const groupTitle = rawGroupId >= 0 ? groupTitleById.get(rawGroupId) : undefined;
+    tabs.push({
+      tabId: target.tabId,
+      windowId: rawWinId >= 0 ? rawWinId : 0,
+      ...(rawGroupId >= 0 ? { groupId: rawGroupId } : {}),
+      ...(groupTitle ? { groupTitle } : {}),
+      url: String(target.url || meta?.url || '').slice(0, 2000),
+      title: String(target.title || meta?.title || '').slice(0, 300),
+      active: Boolean(meta?.active),
+    });
+    if (tabs.length >= 200) break;
+  }
+  if (tabs.length < 200) {
+    for (const tab of chromeTabs) {
+      if (typeof tab.id !== 'number' || seenTabIds.has(tab.id)) continue;
+      seenTabIds.add(tab.id);
+      const rawWinId = typeof tab.windowId === 'number' ? tab.windowId : 0;
+      const rawGroupId = typeof tab.groupId === 'number' ? tab.groupId : -1;
+      const groupTitle = rawGroupId >= 0 ? groupTitleById.get(rawGroupId) : undefined;
+      tabs.push({
+        tabId: tab.id,
+        windowId: rawWinId >= 0 ? rawWinId : 0,
+        ...(rawGroupId >= 0 ? { groupId: rawGroupId } : {}),
+        ...(groupTitle ? { groupTitle } : {}),
+        url: String(tab.url || '').slice(0, 2000),
+        title: String(tab.title || '').slice(0, 300),
+        active: Boolean(tab.active),
+      });
+      if (tabs.length >= 200) break;
+    }
+  }
+  return { tabs };
+}
+async function closeBrowserTab(rawTabId: number): Promise<{ closed: boolean; reason?: string }> {
+  const tabId = Math.floor(rawTabId);
+  if (!Number.isSafeInteger(tabId) || tabId <= 0) {
+    throw Error('CLOSE_TAB_ID_INVALID');
+  }
+  const main = chrome.storage?.local
+    ? await new WorkspacePageGroup().read(() => {}).catch(() => null)
+    : null;
+  if (main?.proof.tabId === tabId || kernel.backend?.owns(tabId)) {
+    throw Error('CLOSE_TAB_PROTECTED');
+  }
+  try {
+    await neutralizeTabBeforeUnload(tabId);
+    await chrome.tabs.remove(tabId);
+    return { closed: true };
+  } catch (err) {
+    if (err instanceof Error && /No tab with id/i.test(err.message)) {
+      return { closed: true, reason: 'ALREADY_CLOSED' };
+    }
+    throw err;
+  }
+}
 function dispatchSocketWindowMessage(m: Record<string, unknown>): boolean {
   const replyRpc = (type: string, run: () => Promise<Record<string, unknown>>) => {
     void run().then(
@@ -335,6 +441,10 @@ function dispatchSocketWindowMessage(m: Record<string, unknown>): boolean {
   };
   const map: Record<string, [string, () => Promise<Record<string, unknown>>]> = {
     REVEAL_BROWSER_WINDOW: ['BROWSER_WINDOW_REVEALED', () => revealBrowserWindow()],
+    LIST_BROWSER_TABS: ['BROWSER_TABS_LISTED', () => listBrowserTabs()],
+    CLOSE_BROWSER_TAB: ['BROWSER_TAB_CLOSED', () => closeBrowserTab(Number(m.tabId))],
+    TAB_WORKER_ENSURE: ['TAB_WORKER_ENSURED', () => ensureTabWorker(m)],
+    TAB_WORKER_CALL: ['TAB_WORKER_RESULT', () => callTabWorker(m)],
     CLEANUP_EXTRA_TABS: [
       'EXTRA_TABS_CLEANED',
       () => cleanupExtraTabs(Boolean(m.preferActiveTab), new Set()),

@@ -392,11 +392,23 @@ export async function resolveSharePostUrl(
   rawUrl: string,
   fallbackGroupId: string,
   mode: 'group' | 'page' = 'group',
-): Promise<{ postId: string; postUrl: string }> {
+): Promise<{ postId: string; postUrl: string; pendingApproval?: boolean }> {
   const cleaned = rawUrl.trim();
-  const extractFromUrl = (uStr: string): { postId: string; postUrl: string } | null => {
+  const extractFromUrl = (
+    uStr: string,
+  ): { postId: string; postUrl: string; pendingApproval?: boolean } | null => {
     try {
       const u = new URL(uStr);
+      const pending = /^\/groups\/([^/]+)\/pending_posts\/(\d+)/i.exec(u.pathname);
+      if (pending?.[1] && pending[2]) {
+        const gid = pending[1];
+        const pid = pending[2];
+        return {
+          postId: `pending-${pid}`,
+          postUrl: `https://www.facebook.com/groups/${encodeURIComponent(gid)}/pending_posts/${pid}/`,
+          pendingApproval: true,
+        };
+      }
       if (mode === 'page') {
         const reel = /^\/reel\/(\d+)/i.exec(u.pathname)?.[1];
         if (reel) return { postId: reel, postUrl: `https://www.facebook.com/reel/${reel}/` };
@@ -466,31 +478,30 @@ export async function resolveSharePostUrl(
   const direct = extractFromUrl(cleaned);
   if (direct) return direct;
   if (/^https?:\/\//i.test(cleaned)) {
-    if (!isFacebookShareUrl(cleaned)) return { postId: '', postUrl: '' };
-    try {
-      const loc = await fetchRedirectLocation(cleaned);
-      if (loc) {
-        const nextHref = new URL(loc, cleaned).href;
-        if (!isFacebookShareUrl(nextHref)) return { postId: '', postUrl: '' };
+    if (!isFacebookShareUrl(cleaned)) return { postId: '', postUrl: '', pendingApproval: false };
+    let current = cleaned;
+    for (let hop = 0; hop < 3 && isFacebookShareUrl(current); hop++) {
+      try {
+        const loc = await fetchRedirectLocation(current);
+        if (!loc) break;
+        const nextHref = new URL(loc, current).href;
+        if (!isFacebookShareUrl(nextHref)) {
+          return { postId: '', postUrl: '', pendingApproval: false };
+        }
         const resolved = extractFromUrl(nextHref);
         if (resolved) return resolved;
+        current = nextHref;
+      } catch {
+        break;
       }
-    } catch {}
+    }
+    return { postId: '', postUrl: '', pendingApproval: false };
   }
   const hashDigits = hashToNumericPostId(cleaned);
-  let cleanFallbackUrl = cleaned;
-  if (cleaned.startsWith('http')) {
-    try {
-      const u = new URL(cleaned);
-      for (const k of ['app', 'mibextid', 'rdid', 'share_url']) u.searchParams.delete(k);
-      cleanFallbackUrl = u.toString();
-    } catch {}
-  }
   return {
     postId: hashDigits,
-    postUrl: cleaned.startsWith('http')
-      ? cleanFallbackUrl
-      : mode === 'page'
+    postUrl:
+      mode === 'page'
         ? `https://www.facebook.com/${encodeURIComponent(fallbackGroupId)}/posts/${hashDigits}/`
         : `https://www.facebook.com/groups/${encodeURIComponent(fallbackGroupId)}/posts/${hashDigits}/`,
   };

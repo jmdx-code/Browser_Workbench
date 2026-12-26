@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { flexRender } from '@tanstack/react-table';
 import {
   getCoreRowModel,
@@ -11,14 +11,23 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   extractImageUrlFromCell,
   isScientificNotationCell,
+  resolveScheduleColumns,
   type SheetGridRow,
   type SheetGridSnapshot,
 } from '../../../shared/google-sheets.js';
 import { copyTextToClipboard } from '../../clipboard.js';
 import { IconRefresh } from '../../icons.js';
-import { UI_CARD, UI_INPUT_SM, UI_MUTED, UI_ROW } from '../../ui/primitives.js';
-import { BackdropModal, Btn, Chk, FilterChip } from '../shared/module-ui.js';
-export type SheetRowStatusFilter = 'all' | 'pending' | 'running' | 'failed' | 'completed';
+import {
+  startHorizontalDrag,
+  UI_CARD,
+  UI_CHECKBOX,
+  UI_INPUT_SM,
+  UI_MUTED,
+  UI_ROW,
+} from '../../ui/primitives.js';
+import { BackdropModal, Btn, Chk, FilterChip, ModalHeading } from '../shared/module-ui.js';
+export type SheetRowStatusFilter =
+  'all' | 'pending' | 'review' | 'running' | 'partial' | 'failed' | 'completed';
 type RowStatusBucket = Exclude<SheetRowStatusFilter, 'all'>;
 interface GridDataRow {
   rowNumber: number;
@@ -26,13 +35,85 @@ interface GridDataRow {
   values: string[];
   displayValues: string[];
 }
+interface RowStatusDetail {
+  rowNumber: number;
+  statusText: string;
+  postTimeline: string;
+  postedGroupsCount: string;
+  groupsSpec: string;
+  resourceCode: string;
+  pageId: string;
+  scheduleTime: string;
+}
+function buildStatusGuidance(statusText: string): string {
+  const t = statusText.trim();
+  if (/待人工核对|待核對|待核对|manual_review|review/i.test(t)) {
+    return '该行部分或全部发布回执未能自动确认。请先到对应专页或小组核对是否已真实发出；确认未发或需重发时，可点上方「重置卡死行」解锁或修改表格状态。';
+  }
+  if (/部分完成|待续跑|待續跑|partial/i.test(t)) {
+    return '部分目标已发布成功，未完成部分会在后续排期中自动续跑；如需立即重跑剩余目标，可点「重置卡死行」或使用手动发帖。';
+  }
+  if (/失败|失敗|受限|错误|錯誤|异常|異常|failed/i.test(t)) {
+    return '执行过程中遇到账号受限或报错，请先核对上方完整报错详情以及对应设备在线/登录状态，排除问题后可修改表格状态重新触发。';
+  }
+  if (/发布中|發佈中|进行中|進行中|运行中|運行中|running/i.test(t)) {
+    return '该行正在执行中；若长时间停留在此状态，可点击上方「重置卡死行」恢复为待续跑状态。';
+  }
+  if (/已完成|完成|已发布|已發佈|completed/i.test(t)) {
+    return '该行排期任务已完成，可在发帖记录表中核对具体贴文链接与互动数据。';
+  }
+  return '该行处于等待调度状态，到达预定时间后将由可用设备自动领取执行。';
+}
 const STATUS_FILTER_CHIPS: ReadonlyArray<{ id: SheetRowStatusFilter; label: string }> = [
   { id: 'all', label: '全部' },
   { id: 'pending', label: '待发' },
+  { id: 'review', label: '待核对' },
   { id: 'running', label: '发布中' },
+  { id: 'partial', label: '部分完成' },
   { id: 'failed', label: '失败' },
   { id: 'completed', label: '已完成' },
 ];
+const COL_WIDTH_STORAGE_PREFIX = 'wb.sheet-grid.col-widths.v1.';
+const MIN_COL_WIDTH = 56;
+const MAX_COL_WIDTH = 720;
+
+function clampColWidth(w: number): number {
+  return Math.max(MIN_COL_WIDTH, Math.min(MAX_COL_WIDTH, Math.round(w)));
+}
+
+function buildColWidthKeys(headers: readonly string[]): string[] {
+  const counts = new Map<string, number>();
+  const labels = headers.map((h, idx) => h.trim() || `列 ${idx + 1}`);
+  for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
+  return labels.map((label, idx) => ((counts.get(label) ?? 0) > 1 ? `${label}#${idx}` : label));
+}
+
+function loadColWidths(linkId: string | undefined): Record<string, number> {
+  if (!linkId) return {};
+  try {
+    const raw = window.localStorage.getItem(COL_WIDTH_STORAGE_PREFIX + linkId);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v)) out[k] = clampColWidth(v);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveColWidths(linkId: string | undefined, widths: Record<string, number>): void {
+  if (!linkId) return;
+  try {
+    const entries = Object.entries(widths);
+    if (entries.length === 0) window.localStorage.removeItem(COL_WIDTH_STORAGE_PREFIX + linkId);
+    else window.localStorage.setItem(COL_WIDTH_STORAGE_PREFIX + linkId, JSON.stringify(widths));
+  } catch {}
+}
+
 const estimateWidth = (h: string) =>
   /头像|缩略图|点赞|留言|AI|时间线|电脑/i.test(h)
     ? 108
@@ -44,6 +125,7 @@ const estimateWidth = (h: string) =>
           ? 164
           : 136;
 const STATUS_PILLS: ReadonlyArray<[RegExp, string]> = [
+  [/待人工核对|待核对/i, 'bg-orange-50 text-orange-700'],
   [/部分完成|已过期|跳过|等待|待/i, 'bg-amber-50 text-amber-700'],
   [/失败|受限|错误/i, 'bg-rose-50 text-rose-700'],
   [/发布中|进行中|运行中/i, 'bg-[var(--brand-soft)] text-[var(--brand)]'],
@@ -52,9 +134,10 @@ const STATUS_PILLS: ReadonlyArray<[RegExp, string]> = [
 function classifyRowStatus(row: SheetGridRow, statusColIdx: number): RowStatusBucket | null {
   if (statusColIdx < 0) return null;
   const t = (row.displayValues[statusColIdx] ?? row.values[statusColIdx] ?? '').trim();
+  if (/待人工核对|待核對|待核对|manual_review|review/i.test(t)) return 'review';
   if (/发布中|發佈中|进行中|進行中|运行中|運行中|running/i.test(t)) return 'running';
-  if (/部分完成|失败|失敗|受限|错误|錯誤|异常|異常|已过期|已過期|跳过|跳過|failed|partial/i.test(t))
-    return 'failed';
+  if (/部分完成|partial/i.test(t)) return 'partial';
+  if (/失败|失敗|受限|错误|錯誤|异常|異常|已过期|已過期|跳过|跳過|failed/i.test(t)) return 'failed';
   if (/已完成|完成|已发布|已發佈|completed/i.test(t)) return 'completed';
   if (!t || /待|等待|重试|重試|pending|retry/i.test(t)) return 'pending';
   return null;
@@ -78,6 +161,10 @@ export function SheetDataGrid(p: {
   emptyHint: string;
   showToolbar?: boolean;
   enableStatusFilter?: boolean;
+  selectable?: boolean;
+  selectedRowNumbers?: ReadonlySet<number>;
+  onSelectedRowNumbersChange?: (next: Set<number>) => void;
+  isRowSelectable?: (row: SheetGridRow) => boolean;
   onResetStuckRows?: () => void;
   resettingStuck?: boolean;
   onRefresh?: () => void;
@@ -89,6 +176,10 @@ export function SheetDataGrid(p: {
     loading,
     showToolbar = true,
     enableStatusFilter = false,
+    selectable = false,
+    selectedRowNumbers,
+    onSelectedRowNumbersChange,
+    isRowSelectable,
     onResetStuckRows,
     resettingStuck = false,
     onRefresh,
@@ -98,7 +189,28 @@ export function SheetDataGrid(p: {
   const [search, setSearch] = useState(''),
     [statusFilter, setStatusFilter] = useState<SheetRowStatusFilter>('all'),
     [hideHintRows, setHideHintRows] = useState(false),
-    [previewImage, setPreviewImage] = useState<string | null>(null);
+    [previewImage, setPreviewImage] = useState<string | null>(null),
+    [statusDetail, setStatusDetail] = useState<RowStatusDetail | null>(null);
+  const scheduleCols = useMemo(
+    () => resolveScheduleColumns(snapshot?.headers ?? []),
+    [snapshot?.headers],
+  );
+  const readRowCell = (row: GridDataRow, colIdx: number) =>
+    colIdx >= 0 ? (row.displayValues[colIdx] ?? row.values[colIdx] ?? '').trim() : '';
+  const loadedLinkIdRef = useRef<string | undefined>(snapshot?.linkId);
+  const [colWidths, setColWidths] = useState<Record<string, number>>(() =>
+    loadColWidths(snapshot?.linkId),
+  );
+  useEffect(() => {
+    const nextId = snapshot?.linkId;
+    if (loadedLinkIdRef.current !== nextId) {
+      loadedLinkIdRef.current = nextId;
+      setColWidths(loadColWidths(nextId));
+      return;
+    }
+    saveColWidths(nextId, colWidths);
+  }, [snapshot?.linkId, colWidths]);
+  const suppressSortUntilRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const statusColIdx = useMemo(
     () =>
@@ -111,7 +223,9 @@ export function SheetDataGrid(p: {
     const counts: Record<SheetRowStatusFilter, number> = {
       all: 0,
       pending: 0,
+      review: 0,
       running: 0,
+      partial: 0,
       failed: 0,
       completed: 0,
     };
@@ -142,9 +256,117 @@ export function SheetDataGrid(p: {
       return true;
     });
   }, [snapshot, search, hideHintRows, enableStatusFilter, statusFilter, statusColIdx]);
+  const checkRowSelectable = (r: GridDataRow) =>
+    isRowSelectable ? isRowSelectable(r) : !r.isHintRow;
+  const selectableVisibleRowNumbers = useMemo(
+    () => (selectable ? filteredData.filter(checkRowSelectable).map((r) => r.rowNumber) : []),
+    [selectable, filteredData, isRowSelectable],
+  );
+  const allVisibleSelected =
+    selectable &&
+    selectableVisibleRowNumbers.length > 0 &&
+    selectableVisibleRowNumbers.every((n) => Boolean(selectedRowNumbers?.has(n)));
+  const someVisibleSelected =
+    selectable && selectableVisibleRowNumbers.some((n) => Boolean(selectedRowNumbers?.has(n)));
+  const selectionCtxRef = useRef<{
+    selectedRowNumbers: ReadonlySet<number> | undefined;
+    onSelectedRowNumbersChange: ((next: Set<number>) => void) | undefined;
+    checkRowSelectable: (r: GridDataRow) => boolean;
+    selectableVisibleRowNumbers: number[];
+    allVisibleSelected: boolean;
+    someVisibleSelected: boolean;
+  }>({
+    selectedRowNumbers,
+    onSelectedRowNumbersChange,
+    checkRowSelectable,
+    selectableVisibleRowNumbers,
+    allVisibleSelected,
+    someVisibleSelected,
+  });
+  selectionCtxRef.current = {
+    selectedRowNumbers,
+    onSelectedRowNumbersChange,
+    checkRowSelectable,
+    selectableVisibleRowNumbers,
+    allVisibleSelected,
+    someVisibleSelected,
+  };
+  const widthKeys = useMemo(() => buildColWidthKeys(snapshot?.headers ?? []), [snapshot?.headers]);
+  const colWidthKeyById = useMemo(() => {
+    const map = new Map<string, string>();
+    widthKeys.forEach((key, idx) => map.set(`col_${idx}`, key));
+    return map;
+  }, [widthKeys]);
+  const getColumnWidth = (
+    colId: string,
+    defaultSize: number,
+  ): { size: number; custom: boolean } => {
+    const widthKey = colWidthKeyById.get(colId);
+    const customWidth = widthKey ? colWidths[widthKey] : undefined;
+    if (customWidth !== undefined) return { size: customWidth, custom: true };
+    return { size: defaultSize, custom: false };
+  };
   const columns = useMemo<LegacyColumnDef<GridDataRow>[]>(() => {
     const headers = snapshot?.headers ?? [];
-    return [
+    const baseCols: LegacyColumnDef<GridDataRow>[] = [
+      ...(selectable
+        ? [
+            {
+              id: '__select',
+              header: () => {
+                const ctx = selectionCtxRef.current;
+                return (
+                  <input
+                    type="checkbox"
+                    className={UI_CHECKBOX}
+                    aria-label="全选当前可见贴文行"
+                    title="全选或取消全选当前可见贴文行"
+                    disabled={ctx.selectableVisibleRowNumbers.length === 0}
+                    checked={ctx.allVisibleSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = ctx.someVisibleSelected && !ctx.allVisibleSelected;
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => {
+                      const cur = selectionCtxRef.current;
+                      const next = new Set(cur.selectedRowNumbers);
+                      if (cur.allVisibleSelected) {
+                        for (const n of cur.selectableVisibleRowNumbers) next.delete(n);
+                      } else {
+                        for (const n of cur.selectableVisibleRowNumbers) next.add(n);
+                      }
+                      cur.onSelectedRowNumbersChange?.(next);
+                    }}
+                  />
+                );
+              },
+              size: 40,
+              enableSorting: false,
+              cell: (info) => {
+                const cur = selectionCtxRef.current;
+                const orig = info.row.original;
+                if (!cur.checkRowSelectable(orig)) return null;
+                const checked = Boolean(cur.selectedRowNumbers?.has(orig.rowNumber));
+                return (
+                  <input
+                    type="checkbox"
+                    className={UI_CHECKBOX}
+                    aria-label={`选择第 ${orig.rowNumber} 行`}
+                    checked={checked}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => {
+                      const latest = selectionCtxRef.current;
+                      const next = new Set(latest.selectedRowNumbers);
+                      if (next.has(orig.rowNumber)) next.delete(orig.rowNumber);
+                      else next.add(orig.rowNumber);
+                      latest.onSelectedRowNumbersChange?.(next);
+                    }}
+                  />
+                );
+              },
+            } satisfies LegacyColumnDef<GridDataRow>,
+          ]
+        : []),
       {
         id: '__rowNumber',
         header: '#',
@@ -212,7 +434,33 @@ export function SheetDataGrid(p: {
                   />
                 </button>
               );
-            if (isStatusCol && effective.trim()) return renderStatusPill(effective);
+            if (isStatusCol && effective.trim()) {
+              return (
+                <button
+                  type="button"
+                  className="inline-flex max-w-full cursor-pointer items-center rounded-full border-0 bg-transparent p-0 text-left transition-opacity hover:opacity-85 focus:ring-2 focus:ring-[var(--brand)]/40 focus:outline-none"
+                  aria-label={`查看第 ${row.rowNumber} 行完整发布状态`}
+                  title={`${effective}（点击查看完整状态与说明）`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const dateStr = readRowCell(row, scheduleCols.date);
+                    const timeStr = readRowCell(row, scheduleCols.time);
+                    setStatusDetail({
+                      rowNumber: row.rowNumber,
+                      statusText: effective.trim(),
+                      postTimeline: readRowCell(row, scheduleCols.postTimeline),
+                      postedGroupsCount: readRowCell(row, scheduleCols.postedGroupsCount),
+                      groupsSpec: readRowCell(row, scheduleCols.groupsSpec),
+                      resourceCode: readRowCell(row, scheduleCols.resourceCode),
+                      pageId: readRowCell(row, scheduleCols.pageId),
+                      scheduleTime: [dateStr, timeStr].filter(Boolean).join(' '),
+                    });
+                  }}
+                >
+                  {renderStatusPill(effective)}
+                </button>
+              );
+            }
             if (/^https?:\/\/\S+$/i.test(effective.trim())) {
               const url = effective.trim();
               return (
@@ -250,7 +498,8 @@ export function SheetDataGrid(p: {
         };
       }),
     ];
-  }, [snapshot?.headers, onNotify]);
+    return baseCols;
+  }, [snapshot?.headers, onNotify, selectable, scheduleCols]);
   const table = useLegacyTable({
     data: filteredData,
     columns,
@@ -271,11 +520,14 @@ export function SheetDataGrid(p: {
       ? virtualItems
       : rows.slice(0, 30).map((r, index) => ({ key: r.id, index, start: index * 44, size: 44 }));
   const totalWidth = useMemo(
-    () => table.getVisibleLeafColumns().reduce((acc, col) => acc + col.getSize(), 0),
-    [table, snapshot?.headers],
+    () =>
+      table
+        .getVisibleLeafColumns()
+        .reduce((acc, col) => acc + getColumnWidth(col.id, col.getSize()).size, 0),
+    [table, snapshot?.headers, colWidths, selectable],
   );
   const growColumnId = useMemo(() => {
-    const dataCols = columns.filter((c) => c.id && c.id !== '__rowNumber');
+    const dataCols = columns.filter((c) => c.id && c.id !== '__rowNumber' && c.id !== '__select');
     return (
       dataCols.find((c) =>
         /名字|名称|文案|标题/i.test(typeof c.header === 'string' ? c.header : ''),
@@ -319,11 +571,15 @@ export function SheetDataGrid(p: {
     );
   const hintRowCount = snapshot.rows.filter((r) => r.isHintRow).length;
   const hasFilter = Boolean(search.trim()) || (enableStatusFilter && statusFilter !== 'all');
-  const colStyle = (size: number, isGrow: boolean) => ({
-    minWidth: `${size}px`,
-    width: isGrow ? undefined : `${size}px`,
-    flex: isGrow ? `1 0 ${size}px` : `0 0 ${size}px`,
-  });
+  const hasCustomColWidths = Object.keys(colWidths).length > 0;
+  const colStyle = (size: number, isGrow: boolean, hasCustomWidth: boolean) => {
+    const grow = isGrow && !hasCustomWidth;
+    return {
+      minWidth: `${size}px`,
+      width: grow ? undefined : `${size}px`,
+      flex: grow ? `1 0 ${size}px` : `0 0 ${size}px`,
+    };
+  };
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--line)] bg-white">
       {showToolbar && (
@@ -356,6 +612,14 @@ export function SheetDataGrid(p: {
             )}
           </div>
           <div className={UI_ROW}>
+            {selectable && selectedRowNumbers && selectedRowNumbers.size > 0 && (
+              <>
+                <span className="inline-flex items-center rounded-full bg-[var(--brand-soft)] px-2 py-0.5 font-semibold text-[var(--brand)]">
+                  已选 {selectedRowNumbers.size} 条
+                </span>
+                <Btn onClick={() => onSelectedRowNumbersChange?.(new Set())}>清空已选</Btn>
+              </>
+            )}
             {onResetStuckRows && (
               <Btn
                 disabled={resettingStuck || loading}
@@ -363,6 +627,11 @@ export function SheetDataGrid(p: {
                 onClick={onResetStuckRows}
               >
                 {resettingStuck ? '重置中…' : '重置卡死行'}
+              </Btn>
+            )}
+            {hasCustomColWidths && (
+              <Btn title="恢复所有列到默认宽度" onClick={() => setColWidths({})}>
+                重置列宽
               </Btn>
             )}
             <span>
@@ -389,20 +658,83 @@ export function SheetDataGrid(p: {
               <div key={hg.id} className="flex items-stretch" role="row">
                 {hg.headers.map((header) => {
                   const canSort = header.column.getCanSort(),
-                    sorted = header.column.getIsSorted();
+                    sorted = header.column.getIsSorted(),
+                    widthInfo = getColumnWidth(header.column.id, header.getSize()),
+                    widthKey = colWidthKeyById.get(header.column.id),
+                    colLabel =
+                      typeof header.column.columnDef.header === 'string'
+                        ? header.column.columnDef.header
+                        : header.column.id,
+                    toggleSorting = canSort ? header.column.getToggleSortingHandler() : undefined;
                   return (
                     <div
                       key={header.id}
                       role="columnheader"
-                      className={`flex h-9 items-center gap-1 border-r border-slate-100 px-2.5 text-xs font-semibold text-slate-700 ${canSort ? 'cursor-pointer select-none hover:bg-slate-100' : ''}`}
-                      style={colStyle(header.getSize(), header.column.id === growColumnId)}
-                      onClick={canSort ? header.column.getToggleSortingHandler() : undefined}
+                      className={`relative flex h-9 items-center border-r border-slate-100 text-xs font-semibold text-slate-700 ${header.column.id === '__select' ? 'justify-center px-1' : 'gap-1 px-2.5'} ${canSort ? 'cursor-pointer select-none hover:bg-slate-100' : ''}`}
+                      style={colStyle(
+                        widthInfo.size,
+                        header.column.id === growColumnId,
+                        widthInfo.custom,
+                      )}
+                      onClick={(e) => {
+                        if (!toggleSorting) return;
+                        if (Date.now() < suppressSortUntilRef.current) return;
+                        toggleSorting(e);
+                      }}
                     >
-                      <span className="truncate">
-                        {flexRender(header.column.columnDef.header, header.getContext())}
-                      </span>
-                      {sorted === 'asc' && <span className="text-[10px]">▲</span>}
-                      {sorted === 'desc' && <span className="text-[10px]">▼</span>}
+                      {header.column.id === '__select' ? (
+                        flexRender(header.column.columnDef.header, header.getContext())
+                      ) : (
+                        <>
+                          <span className="truncate">
+                            {flexRender(header.column.columnDef.header, header.getContext())}
+                          </span>
+                          {sorted === 'asc' && <span className="text-[10px]">▲</span>}
+                          {sorted === 'desc' && <span className="text-[10px]">▼</span>}
+                        </>
+                      )}
+                      {widthKey && (
+                        <div
+                          role="separator"
+                          aria-orientation="vertical"
+                          aria-label={`调整 ${colLabel} 列宽`}
+                          title="拖拽调整列宽，双击恢复默认"
+                          className="absolute top-0 right-0 z-10 h-full w-2 cursor-col-resize select-none transition-colors hover:bg-[var(--brand)]/50 active:bg-[var(--brand)]"
+                          onClick={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => {
+                            if (e.button !== 0) return;
+                            e.stopPropagation();
+                            e.preventDefault();
+                            const headerEl = e.currentTarget.parentElement;
+                            const rendered = headerEl
+                              ? Math.round(headerEl.getBoundingClientRect().width)
+                              : 0;
+                            const startWidth = rendered > 0 ? rendered : widthInfo.size;
+                            let moved = false;
+                            startHorizontalDrag(e.clientX, (dx) => {
+                              if (Math.abs(dx) > 2) moved = true;
+                              const next = clampColWidth(startWidth + dx);
+                              setColWidths((prev) =>
+                                prev[widthKey] === next ? prev : { ...prev, [widthKey]: next },
+                              );
+                            });
+                            const onUp = () => {
+                              window.removeEventListener('mouseup', onUp);
+                              if (moved) suppressSortUntilRef.current = Date.now() + 180;
+                            };
+                            window.addEventListener('mouseup', onUp);
+                          }}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            setColWidths((prev) => {
+                              if (!(widthKey in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[widthKey];
+                              return next;
+                            });
+                          }}
+                        />
+                      )}
                     </div>
                   );
                 })}
@@ -422,23 +754,39 @@ export function SheetDataGrid(p: {
               visibleVirtualRows.map((vRow) => {
                 const row = rows[vRow.index];
                 if (!row) return null;
+                const isSelected = Boolean(
+                  selectable && selectedRowNumbers?.has(row.original.rowNumber),
+                );
                 return (
                   <div
                     key={row.id}
                     role="row"
-                    className={`absolute top-0 left-0 flex w-full items-stretch border-b border-slate-100 text-xs ${row.original.isHintRow ? 'bg-amber-50/40' : 'hover:bg-slate-50'}`}
+                    className={`absolute top-0 left-0 flex w-full items-stretch border-b border-slate-100 text-xs ${
+                      row.original.isHintRow
+                        ? 'bg-amber-50/40'
+                        : isSelected
+                          ? 'bg-[var(--brand-soft)]/45 hover:bg-[var(--brand-soft)]/65'
+                          : 'hover:bg-slate-50'
+                    }`}
                     style={{ transform: `translateY(${vRow.start}px)`, height: `${vRow.size}px` }}
                   >
-                    {row.getVisibleCells().map((cell) => (
-                      <div
-                        key={cell.id}
-                        role="cell"
-                        className="flex min-w-0 items-center border-r border-slate-100 px-2.5"
-                        style={colStyle(cell.column.getSize(), cell.column.id === growColumnId)}
-                      >
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                      </div>
-                    ))}
+                    {row.getVisibleCells().map((cell) => {
+                      const widthInfo = getColumnWidth(cell.column.id, cell.column.getSize());
+                      return (
+                        <div
+                          key={cell.id}
+                          role="cell"
+                          className={`flex min-w-0 items-center border-r border-slate-100 ${cell.column.id === '__select' ? 'justify-center px-1' : 'px-2.5'}`}
+                          style={colStyle(
+                            widthInfo.size,
+                            cell.column.id === growColumnId,
+                            widthInfo.custom,
+                          )}
+                        >
+                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                        </div>
+                      );
+                    })}
                   </div>
                 );
               })
@@ -459,6 +807,92 @@ export function SheetDataGrid(p: {
                 {previewImage}
               </code>
               <Btn onClick={() => setPreviewImage(null)}>关闭</Btn>
+            </div>
+          </div>
+        </BackdropModal>
+      )}
+      {statusDetail && (
+        <BackdropModal
+          label={`第 ${statusDetail.rowNumber} 行发布状态详情`}
+          modalClass="!gap-0 !p-0 flex max-h-[84vh] w-[min(560px,94vw)] flex-col overflow-hidden"
+          onClose={() => setStatusDetail(null)}
+        >
+          <ModalHeading
+            title={`第 ${statusDetail.rowNumber} 行 · 发布状态详情`}
+            subtitle={
+              statusDetail.scheduleTime ? `排期时间：${statusDetail.scheduleTime}` : undefined
+            }
+            closeText="×"
+            onClose={() => setStatusDetail(null)}
+          />
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 text-xs">
+            <div className="flex flex-col gap-1.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-slate-700">当前发布状态</span>
+                {renderStatusPill(statusDetail.statusText)}
+              </div>
+              <div className="rounded-lg border border-slate-200/80 bg-white px-2.5 py-2 leading-relaxed break-words whitespace-pre-wrap text-slate-900">
+                {statusDetail.statusText}
+              </div>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="rounded-lg border border-[var(--line)] bg-white px-3 py-2">
+                <div className="text-[11px] text-[var(--text-3)]">是否发时间线</div>
+                <div className="mt-0.5 font-medium text-slate-900">
+                  {statusDetail.postTimeline || '—'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--line)] bg-white px-3 py-2">
+                <div className="text-[11px] text-[var(--text-3)]">已发小组数量</div>
+                <div className="mt-0.5 font-medium text-slate-900">
+                  {statusDetail.postedGroupsCount || '0'}
+                  {statusDetail.groupsSpec ? `（目标：${statusDetail.groupsSpec}）` : ''}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--line)] bg-white px-3 py-2">
+                <div className="text-[11px] text-[var(--text-3)]">资源编号</div>
+                <div className="mt-0.5 flex items-center justify-between gap-2">
+                  <span className="min-w-0 font-mono text-[11px] break-all text-slate-900">
+                    {statusDetail.resourceCode || '—'}
+                  </span>
+                  {statusDetail.resourceCode && (
+                    <Btn
+                      className="h-5 shrink-0 px-1.5 text-[10px]"
+                      onClick={() =>
+                        void copyTextToClipboard(statusDetail.resourceCode)
+                          .then(() => onNotify?.('已复制资源编号'))
+                          .catch(() => {})
+                      }
+                    >
+                      复制
+                    </Btn>
+                  )}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--line)] bg-white px-3 py-2">
+                <div className="text-[11px] text-[var(--text-3)]">发帖专页</div>
+                <div className="mt-0.5 font-mono text-[11px] break-all text-slate-900">
+                  {statusDetail.pageId || '—'}
+                </div>
+              </div>
+            </div>
+            <div className="rounded-xl border border-amber-200 bg-amber-50/50 px-3 py-2.5 text-[11px] leading-relaxed text-amber-950">
+              <strong className="block font-semibold text-amber-900">处理建议</strong>
+              {buildStatusGuidance(statusDetail.statusText)}
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Btn
+                onClick={() =>
+                  void copyTextToClipboard(statusDetail.statusText)
+                    .then(() => onNotify?.('已复制完整发布状态'))
+                    .catch(() => {})
+                }
+              >
+                复制状态说明
+              </Btn>
+              <Btn v="primary" onClick={() => setStatusDetail(null)}>
+                关闭
+              </Btn>
             </div>
           </div>
         </BackdropModal>

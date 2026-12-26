@@ -451,7 +451,7 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
       },
       async (lease) => {
         const conn = lease.connection;
-        const page = lease.page;
+        const getPage = () => lease.page;
         const sessionGuard = lease.guard;
         boundAccountId = lease.accountId;
         const proof = lease.identityProof ?? lease.proof;
@@ -459,7 +459,7 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
         const stopRequestId = conn.stopRequestId ?? fallbackStopRequestId;
         try {
           await kernel
-            .observeExternalPageAccount?.(profileId, page, lease.actor ?? null)
+            .observeExternalPageAccount?.(profileId, getPage(), lease.actor ?? null)
             ?.catch(() => {});
           const scopeRef: InviterScope = {
             guard: sessionGuard,
@@ -472,7 +472,9 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
             backgroundAllowed:
               peer.capabilities?.includes('kernel-background-presentation-v1') === true ||
               conn.taskRendering === true,
-            page,
+            get page() {
+              return getPage();
+            },
             groupId: effectiveGroupId,
             jobId,
             stepId,
@@ -480,7 +482,8 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
             pendingSetup: new Map(),
           };
           this.scopes.set(conn, scopeRef);
-          const atGroup = () => isGroupRouteUrl(page.url(), effectiveGroupId, scopeRef.groupId);
+          const atGroup = () =>
+            isGroupRouteUrl(getPage().url(), effectiveGroupId, scopeRef.groupId);
           if (callbacks.isCancelled(profileId)) return;
           if (!atGroup()) {
             await callbacks.setProfileStatus(
@@ -506,7 +509,7 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
               return false;
             };
             await this.execBoundOp(conn, boundAccountId, 'enter-group', async () => {
-              const caps = await probeFacebookNavCapabilities(page).catch(() => null);
+              const caps = await probeFacebookNavCapabilities(getPage).catch(() => null);
               if (caps?.onFacebook) {
                 const ac = new AbortController();
                 const spaGuard = () => {
@@ -526,15 +529,16 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
                   scope: 'left_nav' | 'main',
                 ): Promise<boolean> => {
                   if (Date.now() >= spaDeadline) return false;
+                  const curPage = getPage();
                   const matched = await markGroupRootLinkInScope(
-                    page,
+                    curPage,
                     [group.groupId],
                     targetName,
                     scope,
                   );
                   if (!matched || Date.now() >= spaDeadline) return false;
                   try {
-                    const loc = page.locator(`[${FACEBOOK_SPA_NAV_ATTR}="1"]`).first();
+                    const loc = curPage.locator(`[${FACEBOOK_SPA_NAV_ATTR}="1"]`).first();
                     await loc.scrollIntoViewIfNeeded({ timeout: 2_000 }).catch(() => {});
                     await loc.click({ timeout: 3_500 });
                   } catch {
@@ -542,18 +546,18 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
                     return false;
                   }
                   const waitMs = Math.min(3_500, Math.max(250, spaDeadline - Date.now()));
-                  return page
+                  return getPage()
                     .waitForURL((u) => isTargetGroupUrl(u.href) || isFacebookGroupRootUrl(u), {
                       timeout: waitMs,
                     })
-                    .then(() => isTargetGroupUrl(page.url()))
-                    .catch(() => isTargetGroupUrl(page.url()));
+                    .then(() => isTargetGroupUrl(getPage().url()))
+                    .catch(() => isTargetGroupUrl(getPage().url()));
                 };
                 let enteredViaSpa = await tryClickMarkedGroup('left_nav');
                 if (!enteredViaSpa && targetName && Date.now() + 1_500 < spaDeadline) {
                   const currentPath = (() => {
                     try {
-                      return new URL(page.url()).pathname;
+                      return new URL(getPage().url()).pathname;
                     } catch {
                       return '';
                     }
@@ -564,7 +568,7 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
                   const searched = await Promise.race([
                     performNaturalSearch(
                       spaExecOp,
-                      page,
+                      getPage,
                       spaGuard,
                       ac.signal,
                       searchScope,
@@ -593,15 +597,15 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
                   }
                 }
               }
-              if (!isTargetGroupUrl(page.url())) {
-                await page.goto(directGroupUrl, {
+              if (!isTargetGroupUrl(getPage().url())) {
+                await getPage().goto(directGroupUrl, {
                   waitUntil: 'commit',
                   timeout: 30000,
                 });
               }
             });
           }
-          const pageMeta = await readGroupCoverAndTitle(page);
+          const pageMeta = await readGroupCoverAndTitle(getPage());
           const coverSrc =
             typeof pageMeta === 'string'
               ? pageMeta
@@ -617,7 +621,7 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
                 rawAvatarCandidate)
             : null;
           const redirectResolution = await FacebookGroupSessionHelper.syncCanonicalGroupRedirect({
-            currentUrl: page.url(),
+            currentUrl: getPage().url(),
             rawGroupId: group.groupId,
             groupName: groupTitle,
             avatarUrl: localizedCover,
@@ -629,14 +633,15 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
           effectiveGroupId = redirectResolution.effectiveGroupId;
           scopeRef.groupId = effectiveGroupId;
           if (callbacks.isCancelled(profileId)) return;
-          const readVerified = () => readVerifiedInviteState(page, guard, true);
+          const readVerified = () => readVerifiedInviteState(getPage(), guard, true);
           const inviteButton = async () => {
             const state = await readVerified();
-            const marked = page.locator('[data-wb-group-invite-btn="1"]').first();
+            const curPage = getPage();
+            const marked = curPage.locator('[data-wb-group-invite-btn="1"]').first();
             if (await marked.count()) return marked;
             return state.inviteButtonIndex === undefined
               ? null
-              : page.locator('[role="button"],button').nth(state.inviteButtonIndex);
+              : curPage.locator('[role="button"],button').nth(state.inviteButtonIndex);
           };
           const clickControl = async (button: Locator, validate?: () => Promise<boolean>) => {
             guard();
@@ -653,7 +658,9 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
           const flowCtx: InviterFlowCtx = {
             profileId,
             group,
-            page,
+            get page() {
+              return getPage();
+            },
             conn,
             boundAccountId,
             guard,
@@ -704,7 +711,7 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
                 };
                 const homeFence = async () => {
                   spaGuard();
-                  const st = await readVerifiedInviteState(page, spaGuard, true);
+                  const st = await readVerifiedInviteState(getPage(), spaGuard, true);
                   if (st.accountId !== boundAccountId)
                     failError(
                       'GROUP_INVITER_ACCOUNT_CHANGED',
@@ -736,7 +743,7 @@ export class GroupInviterBrowserAdapter implements GroupInviterBrowserRunner {
                 });
                 return execRes.value;
               };
-              await returnToHomeSmoothly(homeExecOp, page, spaGuard, ac.signal, {
+              await returnToHomeSmoothly(homeExecOp, getPage, spaGuard, ac.signal, {
                 fallbackUrl: 'https://www.facebook.com/',
               });
             } catch {

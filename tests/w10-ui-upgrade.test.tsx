@@ -322,15 +322,9 @@ describe('W10 UI upgrade suite', () => {
         bumperSettings: BumperSettings.parse({ maxLikesPerPost: 5, shareToStoryProbability: 0 }),
         groupBumpMode: 'time_sort',
         groupFallbackToDirect: true,
-        pageBumperSettings: BumperSettings.parse({
-          maxLikesPerPost: 3,
-          shareToStoryProbability: 10,
-        }),
         pageBumpMode: 'page_timeline',
         pageFallbackToDirect: true,
         commentPool: ['GroupOne'],
-        useSeparatePageComments: false,
-        pageCommentPool: [],
         collectMetricsOnThisPc: false,
         activePollMinutes: 2,
         semiActivePollMinutes: 10,
@@ -363,12 +357,6 @@ describe('W10 UI upgrade suite', () => {
                   ...(rcPatch.bumperSettings as Partial<BumperSettings>),
                 }
               : liveLink.recordsConfig.bumperSettings,
-            pageBumperSettings: rcPatch.pageBumperSettings
-              ? {
-                  ...liveLink.recordsConfig.pageBumperSettings,
-                  ...(rcPatch.pageBumperSettings as Partial<BumperSettings>),
-                }
-              : liveLink.recordsConfig.pageBumperSettings,
           },
         };
       }
@@ -410,8 +398,10 @@ describe('W10 UI upgrade suite', () => {
       Array.from(dlg.querySelectorAll('button')).some((b) => b.textContent?.trim() === '保存'),
     ).toBe(false);
 
-    // Group tab: mode selector + maxLikesPerPost + shareToStoryProbability
-    const modeSelect = dlg.querySelector('select[aria-label="顶贴方式"]') as HTMLSelectElement;
+    // Unified modal: group/page lookup mode selectors side-by-side + maxLikesPerPost + shareToStoryProbability
+    const modeSelect = dlg.querySelector(
+      'select[aria-label="小组贴查找方式"]',
+    ) as HTMLSelectElement;
     expect(modeSelect).toBeTruthy();
     await act(async () => {
       modeSelect.value = 'page_group_feed';
@@ -423,9 +413,7 @@ describe('W10 UI upgrade suite', () => {
       recordsConfig: { groupBumpMode: 'page_group_feed' },
     });
 
-    const maxLikesInput = dlg.querySelector(
-      'input[aria-label="每个贴文顶几次"]',
-    ) as HTMLInputElement;
+    const maxLikesInput = dlg.querySelector('input[aria-label="单帖顶贴上限"]') as HTMLInputElement;
     expect(maxLikesInput.value).toBe('5');
     await act(async () => {
       maxLikesInput.focus();
@@ -444,38 +432,16 @@ describe('W10 UI upgrade suite', () => {
     expect(storyProbInput).toBeTruthy();
     expect(storyProbInput.value).toBe('0');
 
-    // Switch to Page tab -> verify page_timeline / direct + pageBumperSettings auto-save + separate comments
-    const pageTab = Array.from(dlg.querySelectorAll('[role="tab"]')).find((t) =>
-      t.textContent?.includes('专页贴参数'),
-    ) as HTMLButtonElement;
-    expect(pageTab).toBeTruthy();
-    await act(async () => {
-      pageTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-      pageTab.click();
-    });
-    await flush();
-
-    const pageModeSelect = dlg.querySelector('select[aria-label="顶贴方式"]') as HTMLSelectElement;
+    // Page lookup selector sits side-by-side without separate Group/Page parameter tabs
+    expect(dlg.querySelector('[role="tab"]')).toBeNull();
+    const pageModeSelect = dlg.querySelector(
+      'select[aria-label="专页贴查找方式"]',
+    ) as HTMLSelectElement;
     expect(Array.from(pageModeSelect.options).map((o) => o.value)).toEqual([
       'page_timeline',
       'direct',
     ]);
-    const pageStoryInput = dlg.querySelector(
-      'input[aria-label="分享快拍概率（%）"]',
-    ) as HTMLInputElement;
-    expect(pageStoryInput.value).toBe('10');
-
-    const sepSwitch = dlg.querySelector(
-      'button[role="switch"][aria-label="使用独立专页话术"]',
-    ) as HTMLButtonElement;
-    await act(async () => {
-      sepSwitch.click();
-    });
-    await flush();
-    expect(api.googleSheetsUpdateLink).toHaveBeenCalledWith({
-      id: 'rec-w10',
-      recordsConfig: { useSeparatePageComments: true },
-    });
+    expect(dlg.querySelector('button[role="switch"][aria-label="使用独立专页话术"]')).toBeNull();
   });
 
   it('4. PostBumpRecordsPage (发帖记录 & 顶贴记录) renders exact 8 leading headers + standalone 时间', async () => {

@@ -323,7 +323,7 @@ test('MCP Streamable HTTP handler serves initialize, notifications, tools/list, 
     });
     assert.equal(notifRes.status, 202);
 
-    // 4. tools/list exposes all 23 operational tools (including wb_active_accounts_control, wb_scheduler_control & wb_google_sheets_control)
+    // 4. tools/list exposes all 25 operational tools (including plugin host, active accounts, scheduler & Google Sheets controls)
     const listRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -332,7 +332,7 @@ test('MCP Streamable HTTP handler serves initialize, notifications, tools/list, 
     const listJson = (await listRes.json()) as {
       result: { tools: Array<{ name: string }> };
     };
-    assert.equal(listJson.result.tools.length, 23);
+    assert.equal(listJson.result.tools.length, 25);
     assert.ok(listJson.result.tools.some((t) => t.name === 'wb_get_overview'));
     assert.ok(listJson.result.tools.some((t) => t.name === 'wb_active_accounts_control'));
     assert.ok(listJson.result.tools.some((t) => t.name === 'wb_scheduler_control'));
@@ -340,6 +340,8 @@ test('MCP Streamable HTTP handler serves initialize, notifications, tools/list, 
     assert.ok(listJson.result.tools.some((t) => t.name === 'wb_poster_dispatch'));
     assert.ok(listJson.result.tools.some((t) => t.name === 'wb_browser_open'));
     assert.ok(listJson.result.tools.some((t) => t.name === 'wb_browser_lifecycle'));
+    assert.ok(listJson.result.tools.some((t) => t.name === 'wb_plugin_list'));
+    assert.ok(listJson.result.tools.some((t) => t.name === 'wb_plugin_invoke'));
 
     // 5. tools/call wb_get_overview returns structured ground truth
     const callRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
@@ -839,7 +841,12 @@ test('MCP cross-module parity: wb_bluestacks_control settings/sound/URL auto-add
     state: async () => ({
       groups: addedSharedGroups.map((id) => ({ id, name: id })),
       pages: addedSharedPages.map((id) => ({ id, name: id })),
-      comments: [],
+      comments: pageCommentsSaved.map((text, idx) => ({
+        id: `c-${idx}`,
+        text,
+        usedCount: 0,
+        createdAt: 1,
+      })),
       pageComments: pageCommentsSaved.map((text, idx) => ({
         id: `c-${idx}`,
         text,
@@ -869,7 +876,7 @@ test('MCP cross-module parity: wb_bluestacks_control settings/sound/URL auto-add
           if (!addedSharedGroups.includes(item.id)) addedSharedGroups.push(item.id);
         }
       }
-      if (route === 'page-comments' && Array.isArray(input.texts)) {
+      if ((route === 'page-comments' || route === 'comments') && Array.isArray(input.texts)) {
         pageCommentsSaved = (input.texts as string[]).slice();
       }
       return mockBumperService.state();

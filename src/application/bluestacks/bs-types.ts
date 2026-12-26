@@ -322,24 +322,18 @@ export type BsDirectPostInput = {
 export type BsLiveDirectBumpConfig = {
   enabled: boolean;
   settings: BumperSettings;
-  pageSettings: BumperSettings;
   groupBumpMode: SheetGroupBumpMode;
   groupFallbackToDirect: boolean;
   pageBumpMode: SheetPageBumpMode;
   pageFallbackToDirect: boolean;
   commentPool: string[];
-  pageCommentPool: string[];
-  useSeparatePageComments: boolean;
   isPostStillNeeded?: (postCode: string, postKind: 'group' | 'page') => Promise<boolean> | boolean;
 };
 export type BsDirectPostsOptions = {
-  pageSettings?: BumperSettings;
   groupBumpMode?: SheetGroupBumpMode;
   groupFallbackToDirect?: boolean;
   pageBumpMode?: SheetPageBumpMode;
   pageFallbackToDirect?: boolean;
-  pageCommentPool?: readonly string[];
-  useSeparatePageComments?: boolean;
   knownPages?: readonly BumperTarget[];
   resolveLiveConfig?: () => Promise<BsLiveDirectBumpConfig | null>;
 };
@@ -363,6 +357,11 @@ export interface BluestacksBumperRunnerPort {
     callbacks: {
       status(text: string): void;
       onPostDone?: (res: BsPostDone) => void | Promise<void>;
+      onPostSkipped?: (info: {
+        postCode: string;
+        postId?: string;
+        reason: string;
+      }) => Promise<void> | void;
     },
     options?: BsDirectPostsOptions,
   ): Promise<{ bumped: number; attempted: number }>;

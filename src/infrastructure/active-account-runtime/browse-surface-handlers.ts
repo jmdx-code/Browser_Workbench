@@ -181,7 +181,7 @@ export async function handleFeedDetour(
           detour.detourDurationMs = undefined;
           const searched = await performNaturalSearch(
             lease.execOp,
-            lease.page,
+            () => lease.page,
             lease.guard,
             lease.signal,
             'global',

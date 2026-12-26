@@ -49,13 +49,26 @@ function pruneHistoricalTabs(next: KernelState): void {
     ...keepRequired,
   ];
 }
+const clampJournalUrl = (url: string): string => (url.length > 4096 ? url.slice(0, 4096) : url);
+
 function rescueRawTabs(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object' || !('tabs' in raw)) return raw;
   const obj = raw as Record<string, unknown> & { tabs?: unknown };
-  if (!Array.isArray(obj.tabs) || obj.tabs.length <= 500) return raw;
+  if (!Array.isArray(obj.tabs)) return raw;
+  const normalizedTabs = obj.tabs.map((row) => {
+    if (!row || typeof row !== 'object') return row;
+    const rec = row as Record<string, unknown>;
+    if (typeof rec.url === 'string' && rec.url.length > 4096) {
+      return { ...rec, url: clampJournalUrl(rec.url) };
+    }
+    return row;
+  });
+  if (normalizedTabs.length <= 500) {
+    return { ...obj, tabs: normalizedTabs };
+  }
   const protectedTabs: unknown[] = [];
   const endedTabs: unknown[] = [];
-  for (const row of obj.tabs) {
+  for (const row of normalizedTabs) {
     const st = row && typeof row === 'object' ? (row as { state?: unknown }).state : undefined;
     (st === 'CLOSED' || st === 'LOST' ? endedTabs : protectedTabs).push(row);
   }
@@ -285,13 +298,14 @@ export class KernelJournal {
     });
   }
   prepareTab(ownershipId: string, url: string): Promise<void> {
+    const safeUrl = clampJournalUrl(url);
     return this.mutateVoid((next) => {
       if (next.tabs.some((row) => row.ownershipId === ownershipId))
         throw Error('KERNEL_TAB_CREATE_ALREADY_RECORDED');
       if (next.tabs.some((row) => ['CREATING', 'UNKNOWN'].includes(row.state)))
         throw Error('KERNEL_TAB_CREATE_REVIEW_REQUIRED');
       pruneHistoricalTabs(next);
-      next.tabs.push({ ownershipId, url, state: 'CREATING', proof: null, reason: '' });
+      next.tabs.push({ ownershipId, url: safeUrl, state: 'CREATING', proof: null, reason: '' });
       return true;
     });
   }
@@ -384,6 +398,43 @@ export class KernelJournal {
       return true;
     });
   }
+  adoptExistingTab(input: TabProof, url: string): Promise<void> {
+    const proof = OwnedTabProof.parse(input);
+    const safeUrl = clampJournalUrl(url);
+    return this.mutateVoid((next) => {
+      if (
+        proof.profileId !== next.profileId ||
+        proof.browserSessionEpoch !== next.browserSessionEpoch ||
+        next.operations.some(kernelOperationPending)
+      ) {
+        throw Error('KERNEL_TAB_PROOF_REJECTED');
+      }
+      for (const row of next.tabs) {
+        if (row.proof === null && (row.state === 'UNKNOWN' || row.state === 'CREATING')) {
+          row.state = 'LOST';
+          row.reason = 'AGENT_BROWSER_STALE_CREATE_CLEARED';
+        }
+      }
+      if (next.tabs.some((row) => row.ownershipId === proof.ownershipId)) {
+        throw Error('KERNEL_TAB_CREATE_ALREADY_RECORDED');
+      }
+      if (next.tabs.some((row) => ['CREATING', 'UNKNOWN'].includes(row.state))) {
+        throw Error('KERNEL_TAB_CREATE_REVIEW_REQUIRED');
+      }
+      if (hasReadyTabDuplicate(next, proof.tabId, proof.targetId)) {
+        throw Error('KERNEL_TAB_PROOF_DUPLICATE');
+      }
+      pruneHistoricalTabs(next);
+      next.tabs.push({
+        ownershipId: proof.ownershipId,
+        url: safeUrl,
+        state: 'READY',
+        proof,
+        reason: 'AGENT_BROWSER_ADOPTED',
+      });
+      return true;
+    });
+  }
   restoreWithdrawnTab(proof: TabProof): Promise<void> {
     return this.mutateVoid((next) => {
       const row = next.tabs.find((tab) => tab.ownershipId === proof.ownershipId);
@@ -403,6 +454,7 @@ export class KernelJournal {
     });
   }
   reobserveMain(previous: TabProof, proof: TabProof, url: string): Promise<void> {
+    const safeUrl = clampJournalUrl(url);
     return this.mutateVoid((next) => {
       const old = next.tabs.find((tab) => tab.ownershipId === previous.ownershipId);
       if (
@@ -425,7 +477,7 @@ export class KernelJournal {
         ownershipId: proof.ownershipId,
         proof,
         state: 'READY',
-        url,
+        url: safeUrl,
         reason: 'WORKSPACE_MAIN_REOBSERVED',
       });
       return true;
@@ -433,6 +485,7 @@ export class KernelJournal {
   }
   bindWorkspaceMainTab(input: TabProof, url: string): Promise<TabProof> {
     const proof = OwnedTabProof.parse(input);
+    const safeUrl = clampJournalUrl(url);
     return this.mutate<TabProof>((next) => {
       if (
         proof.profileId !== next.profileId ||
@@ -461,7 +514,7 @@ export class KernelJournal {
         pruneHistoricalTabs(next);
         next.tabs.push({
           ownershipId: activeProof.ownershipId,
-          url,
+          url: safeUrl,
           state: 'READY',
           proof: activeProof,
           reason: 'WORKSPACE_MAIN_BOUND',
@@ -473,6 +526,7 @@ export class KernelJournal {
   rebindRecoveredTab(previousInput: TabProof, nextInput: TabProof, url: string): Promise<TabProof> {
     const previous = OwnedTabProof.parse(previousInput);
     const nextProof = OwnedTabProof.parse(nextInput);
+    const safeUrl = clampJournalUrl(url);
     return this.mutate<TabProof>((next) => {
       const oldRow = next.tabs.find(
         (r) =>
@@ -498,7 +552,7 @@ export class KernelJournal {
       pruneHistoricalTabs(next);
       next.tabs.push({
         ownershipId: nextProof.ownershipId,
-        url,
+        url: safeUrl,
         state: 'READY',
         proof: nextProof,
         reason: 'TAB_TARGET_REBOUND',

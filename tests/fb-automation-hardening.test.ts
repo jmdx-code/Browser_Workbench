@@ -485,6 +485,7 @@ test('waitMediaAndSubmitPost detects Burmese pending-approval toast and settles 
           ? []
           : ['သင့်ပို့စ်ကို ခွင့်ပြုချက်အတွက် စိစစ်ရန် ဆိုင်းငံ့ထားသည်'];
       }
+      if (s.includes('/pending_posts/')) return [];
       if (s.includes('hasComposer')) return { hasComposer: false, restrictedDialog: false };
       return true;
     },

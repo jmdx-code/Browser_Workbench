@@ -85,22 +85,12 @@ const mergeRecordsConfig = (
   patch: GS.PostRecordsSheetConfigPatch | Partial<GS.PostRecordsSheetConfig> | undefined,
 ): GS.PostRecordsSheetConfig => {
   const cleanPatch = stripUndefined(patch);
-  const {
-    bumperSettings: patchBumper,
-    pageBumperSettings: patchPageBumper,
-    ...restPatch
-  } = cleanPatch;
+  const { bumperSettings: patchBumper, ...restPatch } = cleanPatch;
   const merged: Record<string, unknown> = { ...(base ?? {}), ...restPatch };
   if (base?.bumperSettings || patchBumper) {
     merged.bumperSettings = BumperSettings.parse({
       ...(base?.bumperSettings ?? {}),
       ...stripUndefined(patchBumper),
-    });
-  }
-  if (base?.pageBumperSettings || patchPageBumper) {
-    merged.pageBumperSettings = BumperSettings.parse({
-      ...(base?.pageBumperSettings ?? {}),
-      ...stripUndefined(patchPageBumper),
     });
   }
   return GS.PostRecordsSheetConfig.parse(merged);

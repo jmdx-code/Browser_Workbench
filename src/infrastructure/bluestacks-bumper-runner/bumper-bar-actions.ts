@@ -497,7 +497,7 @@ export const submitCommentOnActionBar = async (
 export async function resolveLiveEnableSound(
   repo: CompatibleRepository<BluestacksBumperRunnerRepo>,
   fallback: BumperSettings,
-  sourceMode: BumperScope,
+  _sourceMode: BumperScope,
   lockEnableSound = false,
 ): Promise<boolean> {
   if (lockEnableSound) return Boolean(fallback.enableSound);
@@ -505,11 +505,7 @@ export async function resolveLiveEnableSound(
     .then(() => repo.savedSettings?.())
     .catch(() => null);
   if (!saved) return Boolean(fallback.enableSound);
-  return Boolean(
-    sourceMode === 'page'
-      ? (saved.pageBumperSettings?.enableSound ?? fallback.enableSound)
-      : (saved.bumperSettings.enableSound ?? fallback.enableSound),
-  );
+  return Boolean(saved.bumperSettings.enableSound ?? fallback.enableSound);
 }
 
 export async function syncVideoSpeakerIfVisible(

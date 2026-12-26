@@ -11,6 +11,7 @@ import type { GroupPosterService } from '../application/group-poster-service.js'
 import type { BluestacksService } from '../application/bluestacks-service.js';
 import type { AutoSchedulerService } from '../application/auto-scheduler-service.js';
 import type { GoogleSheetsService } from '../application/google-sheets-service.js';
+import type { PluginHostService } from '../application/plugin-host-service.js';
 import type {
   MaterialCacheManagement,
   MaterialUsageService,
@@ -52,8 +53,10 @@ import {
 import { RESOURCE_SUMMARY_HEADER } from '../shared/resource-table.js';
 import { ExtensionReloadRequest } from '../shared/software-update.js';
 import { windowLayoutMessage, type WindowLayoutPort } from '../shared/window-layout.js';
+import { parseSafeRemoteHttpUrl } from '../shared/url-safety.js';
 import { inferEventTopicsForRoute } from '../shared/workspace-events.js';
 import { handleFeatureModuleRoutes } from './routes/feature-module-routes.js';
+import { handlePluginRoutes } from './routes/plugin-routes.js';
 import { handleTaskRoutes, needSvc } from './routes/task-routes.js';
 export function isZodValidationError(
   err: unknown,
@@ -119,6 +122,7 @@ export function workspaceApi(
   eventHub?: WorkspaceEventHub,
   activityStats?: ActivityStatsPort,
   isCarrierBusy?: (profileId: string) => boolean,
+  pluginHost?: PluginHostService,
 ) {
   const fe = ensureFeatureExecutionRegistry(featureExecution, {
     tasks,
@@ -150,6 +154,40 @@ export function workspaceApi(
       'x-accel-buffering': 'no',
     };
   return async (req: IncomingMessage, res: ServerResponse, route: string, input?: unknown) => {
+    if (route.startsWith('/api/plugins') || route.startsWith('/plugins/')) {
+      const reqStartAt = Date.now();
+      try {
+        return await handlePluginRoutes(pluginHost, req, res, route, input);
+      } catch (error) {
+        devDiag.emit('ERROR', 'HTTP_API', 'PLUGIN_HTTP_ERROR', {
+          durationMs: Date.now() - reqStartAt,
+          reason: error instanceof Error ? error.message : 'PLUGIN_HTTP_ERROR',
+          data: { method: req.method ?? 'UNKNOWN', route },
+        });
+        if (!res.destroyed && !res.headersSent) {
+          if (error instanceof ProductError) {
+            json(res, error.status, { code: error.code, error: error.message });
+          } else if (isZodValidationError(error)) {
+            json(res, 400, {
+              code: 'VALIDATION_FAILED',
+              error: '参数不符合规则',
+              issues: error.issues.map((i) => ({ path: i.path, message: i.message })),
+            });
+          } else {
+            json(res, 400, {
+              code: 'PLUGIN_REQUEST_FAILED',
+              error: error instanceof Error ? error.message : '插件请求失败',
+            });
+          }
+        }
+        return true;
+      } finally {
+        if (req.method === 'POST' && res.statusCode > 0 && res.statusCode < 400 && eventHub) {
+          const topics = inferEventTopicsForRoute(route);
+          if (topics.length > 0) eventHub.emit(topics, route);
+        }
+      }
+    }
     if (!route.startsWith('/api/workspace')) return false;
     const endRes = () => !res.writableEnded && res.end();
     if (req.method === 'GET' && route === '/api/workspace/events') {
@@ -317,6 +355,7 @@ export function workspaceApi(
             ),
             inline =
               image && /^data:(image\/(?:jpeg|webp|png|gif));base64,([A-Za-z0-9+/=]+)$/.exec(image);
+          const safeAvatarRedirect = image ? parseSafeRemoteHttpUrl(image) : null;
           return inline
             ? sendRaw(
                 200,
@@ -327,8 +366,11 @@ export function workspaceApi(
                 },
                 Buffer.from(inline[2] ?? '', 'base64'),
               )
-            : image?.startsWith('https://')
-              ? sendRaw(302, { location: image, 'cache-control': 'private,max-age=60' })
+            : safeAvatarRedirect?.protocol === 'https:'
+              ? sendRaw(302, {
+                  location: safeAvatarRedirect.href,
+                  'cache-control': 'private,max-age=60',
+                })
               : sendRaw(
                   200,
                   { 'content-type': 'image/svg+xml', 'cache-control': 'private,max-age=60' },

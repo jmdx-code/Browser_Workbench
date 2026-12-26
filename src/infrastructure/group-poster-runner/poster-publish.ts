@@ -16,6 +16,7 @@ import {
 } from '../../shared/group-poster.js';
 import { relativePostAge } from '../../shared/relative-post-age.js';
 import type { Binding } from '../../shared/task-execution.js';
+import { computePostTextSimilarity } from '../bluestacks-vision/vision-ocr.js';
 import { readGroupBumper } from '../group-bumper-effects.js';
 import type { SqliteGroupPosterRepository } from '../group-poster-store.js';
 import type { KernelBridge } from '../kernel-bridge.js';
@@ -29,6 +30,7 @@ import {
   readDomCreatedPostFallback,
   readPosterApprovalNotices,
   recoverPosterOperations,
+  scanPendingApprovalPostUrls,
   type PosterConnection,
   type PosterExecOp,
   type PosterIdentityMeta,
@@ -148,6 +150,31 @@ async function probeComposerState(
     return { hasComposer, restrictedDialog };
   });
 }
+async function matchPendingAnchorSubmission(
+  page: Page,
+  opts: {
+    effectiveGroupId: string;
+    accountId: string;
+    expectedCaption: string;
+    preSubmitPostIds: ReadonlySet<string>;
+    allowUnattributedSingle?: boolean;
+  },
+): Promise<{ postId: string; postUrl: string } | null> {
+  const anchors = await scanPendingApprovalPostUrls(page, {
+    effectiveGroupId: opts.effectiveGroupId,
+    accountId: opts.accountId,
+  });
+  const fresh = anchors.filter((a) => !opts.preSubmitPostIds.has(a.postId));
+  if (fresh.length === 0) return null;
+  const captionTrimmed = opts.expectedCaption.trim();
+  const matched =
+    fresh.find(
+      (a) =>
+        a.authorMatched ||
+        (captionTrimmed.length >= 4 && computePostTextSimilarity(captionTrimmed, a.text) >= 0.62),
+    ) ?? (opts.allowUnattributedSingle && fresh.length === 1 ? fresh[0] : undefined);
+  return matched ? { postId: matched.postId, postUrl: matched.postUrl } : null;
+}
 async function pollDomReadbackForPost(
   input: {
     profileId: string;
@@ -162,7 +189,11 @@ async function pollDomReadbackForPost(
   preSubmitNotices: readonly string[],
   network: PosterNetworkObserver,
   ensureResponseListener: () => Page,
-): Promise<{ createdPostId: string | null; pendingApproval: boolean }> {
+): Promise<{
+  createdPostId: string | null;
+  createdPostUrl: string | null;
+  pendingApproval: boolean;
+}> {
   const steps =
     input.paceScale <= 0
       ? [0]
@@ -179,9 +210,25 @@ async function pollDomReadbackForPost(
     const netNow = network.getState();
     if (netNow.restricted) break;
     if (netNow.createdPostId)
-      return { createdPostId: netNow.createdPostId, pendingApproval: false };
-    if (netNow.pendingApproval) return { createdPostId: null, pendingApproval: true };
+      return { createdPostId: netNow.createdPostId, createdPostUrl: null, pendingApproval: false };
+    if (netNow.pendingApproval)
+      return { createdPostId: null, createdPostUrl: null, pendingApproval: true };
     const page = ensureResponseListener();
+    const pendingAnchor = !input.isPageTimeline
+      ? await matchPendingAnchorSubmission(page, {
+          effectiveGroupId: input.effectiveGroupId,
+          accountId: input.accountId,
+          expectedCaption: input.material.caption,
+          preSubmitPostIds,
+        })
+      : null;
+    if (pendingAnchor) {
+      return {
+        createdPostId: pendingAnchor.postId,
+        createdPostUrl: pendingAnchor.postUrl,
+        pendingApproval: true,
+      };
+    }
     if (
       resolvePosterPendingApprovalState({
         hasComposer: false,
@@ -190,7 +237,7 @@ async function pollDomReadbackForPost(
         currentNotices: await readPosterApprovalNotices(page),
       })
     )
-      return { createdPostId: null, pendingApproval: true };
+      return { createdPostId: null, createdPostUrl: null, pendingApproval: true };
     const afterSurface = await readGroupBumper(page, {
       groupId: input.isPageTimeline ? '-' : input.effectiveGroupId,
       pageId: input.accountId,
@@ -204,14 +251,22 @@ async function pollDomReadbackForPost(
         ((age) => age !== null && age <= 5 / 60)(p.ageHours ?? relativePostAge(p.timeText)),
     );
     if (ownPost?.postId && VALID_POST_ID_RE.test(ownPost.postId))
-      return { createdPostId: ownPost.postId, pendingApproval: false };
+      return { createdPostId: ownPost.postId, createdPostUrl: null, pendingApproval: false };
     const domFallback = await readDomCreatedPostFallback(page, {
       accountId: input.accountId,
       effectiveGroupId: input.effectiveGroupId,
       isPageTimeline: input.isPageTimeline,
       preSubmitPostIds,
+      expectedCaption: input.material.caption,
+      mediaKind: input.material.mediaKind,
     });
-    if (domFallback.postId) return { createdPostId: domFallback.postId, pendingApproval: false };
+    if (domFallback.postId) {
+      return {
+        createdPostId: domFallback.postId,
+        createdPostUrl: domFallback.postUrl ?? null,
+        pendingApproval: Boolean(domFallback.pendingApproval),
+      };
+    }
     if (domFallback.transcoding && !extended && input.paceScale > 0) {
       extended = true;
       steps.push(2500, 2500);
@@ -221,7 +276,108 @@ async function pollDomReadbackForPost(
       });
     }
   }
-  return { createdPostId: null, pendingApproval: false };
+  return { createdPostId: null, createdPostUrl: null, pendingApproval: false };
+}
+async function activeCheckChromeLatestOwnPost(
+  input: {
+    profileId: string;
+    accountId: string;
+    effectiveGroupId: string;
+    isPageTimeline: boolean;
+    paceScale: number;
+    material: PosterMaterial;
+    guard: () => void;
+  },
+  preSubmitPostIds: ReadonlySet<string>,
+  preSubmitPendingCount: number,
+  preSubmitNotices: readonly string[],
+  network: PosterNetworkObserver,
+  ensureResponseListener: () => Page,
+): Promise<{
+  createdPostId: string | null;
+  createdPostUrl: string | null;
+  pendingApproval: boolean;
+}> {
+  const navPage = ensureResponseListener();
+  if (typeof navPage.goto !== 'function') {
+    return { createdPostId: null, createdPostUrl: null, pendingApproval: false };
+  }
+  const checkUrl = input.isPageTimeline
+    ? `https://www.facebook.com/${encodeURIComponent(input.accountId)}`
+    : `https://www.facebook.com/groups/${encodeURIComponent(input.effectiveGroupId)}/?sorting_setting=CHRONOLOGICAL`;
+  await navPage
+    .goto(checkUrl, { waitUntil: 'domcontentloaded', timeout: 20_000 })
+    .catch(() => null);
+  input.guard();
+  if (input.paceScale > 0) await wait(scaledMs(1800, input.paceScale));
+  await network.flush();
+  const netNow = network.getState();
+  if (netNow.restricted)
+    return { createdPostId: null, createdPostUrl: null, pendingApproval: false };
+  if (netNow.createdPostId)
+    return { createdPostId: netNow.createdPostId, createdPostUrl: null, pendingApproval: false };
+  const livePage = ensureResponseListener();
+  const pendingAnchor = !input.isPageTimeline
+    ? await matchPendingAnchorSubmission(livePage, {
+        effectiveGroupId: input.effectiveGroupId,
+        accountId: input.accountId,
+        expectedCaption: input.material.caption,
+        preSubmitPostIds,
+        allowUnattributedSingle: preSubmitPendingCount === 0,
+      })
+    : null;
+  if (pendingAnchor) {
+    return {
+      createdPostId: pendingAnchor.postId,
+      createdPostUrl: pendingAnchor.postUrl,
+      pendingApproval: true,
+    };
+  }
+  if (
+    netNow.pendingApproval ||
+    resolvePosterPendingApprovalState({
+      hasComposer: false,
+      graphqlPendingApproval: false,
+      preSubmitNotices,
+      currentNotices: await readPosterApprovalNotices(livePage),
+    })
+  ) {
+    return { createdPostId: null, createdPostUrl: null, pendingApproval: true };
+  }
+  const surface = await readGroupBumper(livePage, {
+    groupId: input.isPageTimeline ? '-' : input.effectiveGroupId,
+    pageId: input.accountId,
+  }).catch(() => null);
+  const ownPost = surface?.posts.find(
+    (p) =>
+      Boolean(p.postId) &&
+      VALID_POST_ID_RE.test(p.postId ?? '') &&
+      !preSubmitPostIds.has(p.postId ?? '') &&
+      (p.authorId === input.accountId || p.authorAliases.includes(input.accountId)) &&
+      (((age) => age !== null && age <= 5 / 60)(p.ageHours ?? relativePostAge(p.timeText)) ||
+        (input.material.mediaKind === 'video' &&
+          p.hasVideo &&
+          ((age) => age !== null && age <= 15 / 60)(p.ageHours ?? relativePostAge(p.timeText)))),
+  );
+  if (ownPost?.postId && VALID_POST_ID_RE.test(ownPost.postId)) {
+    return { createdPostId: ownPost.postId, createdPostUrl: null, pendingApproval: false };
+  }
+  const domFallback = await readDomCreatedPostFallback(livePage, {
+    accountId: input.accountId,
+    effectiveGroupId: input.effectiveGroupId,
+    isPageTimeline: input.isPageTimeline,
+    preSubmitPostIds,
+    expectedCaption: input.material.caption,
+    mediaKind: input.material.mediaKind,
+  });
+  if (domFallback.postId) {
+    return {
+      createdPostId: domFallback.postId,
+      createdPostUrl: domFallback.postUrl ?? null,
+      pendingApproval: Boolean(domFallback.pendingApproval),
+    };
+  }
+  return { createdPostId: null, createdPostUrl: null, pendingApproval: false };
 }
 export async function waitMediaAndSubmitPost(input: {
   profileId: string;
@@ -266,8 +422,10 @@ export async function waitMediaAndSubmitPost(input: {
   } = input;
   callbacks.status(`等待视频/媒体就绪并发布 · ${effectiveGroupName}`);
   let createdPostId: string | null = null;
+  let createdPostUrl: string | null = null;
   let pendingApproval = false;
   let composerClosed = false;
+  let usedActiveCheck = false;
   const network = createPosterNetworkObserver({
     profileId,
     groupId: effectiveGroupId,
@@ -366,12 +524,22 @@ export async function waitMediaAndSubmitPost(input: {
       groupId: isPageTimeline ? '-' : effectiveGroupId,
       pageId: accountId,
     }).catch(() => null);
-    const preSubmitPostIds = new Set(
-      (preSubmitSurface?.posts ?? [])
+    const preSubmitPending = !isPageTimeline
+      ? await scanPendingApprovalPostUrls(activePageBeforeSubmit, {
+          effectiveGroupId,
+          accountId,
+        })
+      : [];
+    const preSubmitPostIds = new Set([
+      ...(preSubmitSurface?.posts ?? [])
         .map((p) => p.postId)
         .filter((id): id is string => Boolean(id)),
-    );
+      ...preSubmitPending.map((p) => p.postId),
+    ]);
+    const preSubmitPendingCount = preSubmitPending.length;
     const preSubmitNotices = await readPosterApprovalNotices(activePageBeforeSubmit);
+    const submitPressBefore = activeConn.submissionCalls?.mousePress;
+    let submitDispatched = false;
     type SubmitAttempt = { ok: true } | { ok: false; error: unknown };
     let submitExec: Awaited<ReturnType<typeof activeConn.execute<SubmitAttempt>>> | null = null;
     let submitExecuteError: unknown = null;
@@ -392,6 +560,7 @@ export async function waitMediaAndSubmitPost(input: {
               if (attempt > 0) await wait(150);
               try {
                 await submitLoc.click({ timeout: 5000 });
+                submitDispatched = true;
                 break;
               } catch (clickErr) {
                 const msg = clickErr instanceof Error ? clickErr.message : String(clickErr ?? '');
@@ -462,21 +631,65 @@ export async function waitMediaAndSubmitPost(input: {
     await network.flush();
     const settledNet = network.getState();
     if (!createdPostId && settledNet.createdPostId) createdPostId = settledNet.createdPostId;
-    if (!createdPostId && !pendingApproval && !settledNet.restricted && composerClosed) {
+    if (
+      !createdPostId &&
+      !pendingApproval &&
+      !settledNet.restricted &&
+      !settledNet.primaryError &&
+      settledNet.errors.length === 0 &&
+      composerClosed
+    ) {
       if (settledNet.pendingApproval) pendingApproval = true;
-      else
-        ({ createdPostId, pendingApproval } = await pollDomReadbackForPost(
-          input,
-          preSubmitPostIds,
-          preSubmitNotices,
-          network,
-          ensureResponseListener,
-        ));
+      else {
+        try {
+          ({ createdPostId, createdPostUrl, pendingApproval } = await pollDomReadbackForPost(
+            input,
+            preSubmitPostIds,
+            preSubmitNotices,
+            network,
+            ensureResponseListener,
+          ));
+          if (!createdPostId && !pendingApproval && !network.getState().restricted) {
+            usedActiveCheck = true;
+            ({ createdPostId, createdPostUrl, pendingApproval } =
+              await activeCheckChromeLatestOwnPost(
+                input,
+                preSubmitPostIds,
+                preSubmitPendingCount,
+                preSubmitNotices,
+                network,
+                ensureResponseListener,
+              ));
+          }
+        } catch (readErr) {
+          submitExecuteError ??= readErr;
+        }
+      }
     }
     const finalNet = network.getState();
+    const submitPressAfter = activeConn.submissionCalls?.mousePress;
+    const submissionDispatched =
+      submitPressBefore !== undefined && submitPressAfter !== undefined
+        ? submitPressAfter > submitPressBefore || submitDispatched
+        : submitDispatched;
     const markReview = async (reason: string) => {
       input.markedPendingReviewRef.value = true;
       await posterRepo?.markOperationReview(submitOpId, reason);
+    };
+    const settleNotApplied = async (reason: string) => {
+      if (!posterRepo) return;
+      const notAppliedResolution = {
+        id: randomUUID(),
+        outcome: 'NOT_APPLIED' as const,
+        evidenceDigest: posterDigest({
+          binding: submitBinding,
+          groupId: effectiveGroupId,
+          reason: stripAnsi(reason),
+        }),
+      };
+      await posterRepo.setOperationResolution(submitOpId, notAppliedResolution);
+      await activeConn.reconcile(submitBinding, notAppliedResolution).catch(() => {});
+      await posterRepo.markOperationKernelSettled(submitOpId);
     };
     const stopAndRecover = async (requireCurrentPeer: boolean) => {
       await input.stopProfile();
@@ -491,8 +704,8 @@ export async function waitMediaAndSubmitPost(input: {
         );
     };
     if (finalNet.restricted) {
-      const reason = stripAnsi(finalNet.primaryError?.message ?? '发布受限，结果待核对');
-      await markReview(reason);
+      const reason = stripAnsi(finalNet.primaryError?.message ?? '发布受限，未完成发布');
+      await settleNotApplied(reason);
       diag('WARN', 'POSTER_PUBLISH_RESTRICTED', {
         operationId: submitOpId,
         reason,
@@ -520,15 +733,27 @@ export async function waitMediaAndSubmitPost(input: {
         ? `${finalNet.primaryError.code ? `[${finalNet.primaryError.code}] ` : ''}${finalNet.primaryError.message}`
         : '';
       const diagReason = cleanErrMsg || gqlErrSummary || '发布结果未确认';
-      await markReview(
-        diagReason ? `发布中断待核对: ${diagReason.slice(0, 64)}` : '发布结果未确认',
-      );
+      const explicitGraphqlRejection = finalNet.errors.length > 0 || finalNet.primaryError !== null;
+      const restrictedRejection =
+        rawErr instanceof PosterAccountRestrictedError ||
+        /受限|验证|checkpoint|logged_out/i.test(cleanErrMsg);
+      const shouldMarkReview =
+        submissionDispatched && !explicitGraphqlRejection && !restrictedRejection;
+      if (shouldMarkReview) {
+        await markReview(
+          diagReason ? `发布中断待核对: ${diagReason.slice(0, 64)}` : '发布结果未确认',
+        );
+      } else {
+        await settleNotApplied(diagReason || '发布未生效');
+      }
       diag('WARN', 'POSTER_PUBLISH_UNCONFIRMED', {
         operationId: submitOpId,
         reason: diagReason,
         data: {
           groupId: effectiveGroupId,
           composerClosed,
+          submissionDispatched,
+          markedPendingReview: shouldMarkReview,
           graphqlErrorCode: finalNet.primaryError?.code ?? 0,
           graphqlErrorCount: finalNet.errors.length,
         },
@@ -543,28 +768,49 @@ export async function waitMediaAndSubmitPost(input: {
         !input.peer.synced
       ) {
         await stopAndRecover(true);
-        throw rawErr ?? Error('贴文发布结果未确认，已记入待核对');
+        throw (
+          rawErr ??
+          Error(
+            shouldMarkReview
+              ? '贴文发布结果未确认，已记入待核对'
+              : cleanErrMsg || gqlErrSummary || '贴文发布未成功',
+          )
+        );
       }
-      await input.reconnectAfterUncertainOp();
+      if (shouldMarkReview) await input.reconnectAfterUncertainOp();
       throw Error(
-        rawErr
-          ? cleanErrMsg || '贴文发布结果未确认，已记入待核对'
-          : gqlErrSummary
-            ? `贴文发布未确认 (${gqlErrSummary.slice(0, 64)})`
-            : '贴文发布结果未确认，已记入待核对',
+        shouldMarkReview
+          ? rawErr
+            ? cleanErrMsg || '贴文发布结果未确认，已记入待核对'
+            : gqlErrSummary
+              ? `贴文发布未确认 (${gqlErrSummary.slice(0, 64)})`
+              : '贴文发布结果未确认，已记入待核对'
+          : rawErr
+            ? cleanErrMsg || '贴文发布未成功'
+            : gqlErrSummary
+              ? `贴文发布被拒绝 (${gqlErrSummary.slice(0, 64)})`
+              : '贴文发布未成功',
       );
     }
     const finalPostId = createdPostId ?? 'pending_approval';
-    const postUrl = createdPostId
-      ? `https://www.facebook.com/${isPageTimeline ? encodeURIComponent(accountId) : `groups/${encodeURIComponent(effectiveGroupId)}`}/posts/${encodeURIComponent(createdPostId)}/`
-      : '';
+    const postUrl = createdPostUrl
+      ? createdPostUrl
+      : createdPostId && !createdPostId.startsWith('pending-') && !pendingApproval
+        ? `https://www.facebook.com/${isPageTimeline ? encodeURIComponent(accountId) : `groups/${encodeURIComponent(effectiveGroupId)}`}/posts/${encodeURIComponent(createdPostId)}/`
+        : '';
     const source = pendingApproval
       ? finalNet.pendingApproval
         ? 'graphql'
-        : 'dom_notice'
+        : createdPostUrl
+          ? usedActiveCheck
+            ? 'active_check_pending_url'
+            : 'dom_pending_url'
+          : 'dom_notice'
       : finalNet.createdPostId
         ? 'graphql'
-        : 'dom_readback';
+        : usedActiveCheck
+          ? 'active_check'
+          : 'dom_readback';
     diag('INFO', pendingApproval ? 'POSTER_PUBLISH_PENDING_APPROVAL' : 'POSTER_PUBLISH_CONFIRMED', {
       operationId: submitOpId,
       data: { groupId: effectiveGroupId, postId: finalPostId, source },

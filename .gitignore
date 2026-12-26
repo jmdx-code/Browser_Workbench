@@ -28,6 +28,7 @@ audit/
 /待删除-*/
 # Local-only development records and operational history
 /.local/
+/.stitch/
 /docs/*
 !/docs/MEDIA_RUNTIME.md
 !/docs/SOFTWARE_UPDATES.md

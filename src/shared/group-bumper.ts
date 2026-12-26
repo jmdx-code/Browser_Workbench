@@ -18,40 +18,49 @@ export type BumperReactionType = z.infer<typeof BumperReactionType>;
 const max50 = intRange(1, 50),
   max500 = intRange(1, 500),
   pct = intRange(0, 100);
-export const BumperSettings = strictObj({
-  searchMode: z.enum(['time_sort', 'page_group_feed', 'random_browse']).default('time_sort'),
-  maxPostAgeHours: intRange(1, 720).default(24),
-  maxPostsPerGroupPage: max50.default(5),
-  maxPostsPerPage: max50.default(3),
-  maxConcurrentProfiles: max50.default(8),
-  dailyMaxLikesPerAccount: max500.default(20),
-  maxLikesPerPost: max500.default(50),
-  likeProbability: pct.default(100),
-  commentProbability: pct.default(30),
-  shareToStoryProbability: pct.default(10),
-  consumeCommentOnUse: z.boolean().default(false),
-  enableSound: z.boolean().default(false),
-  useLongPressReaction: z.boolean().default(false),
-  reactionTypes: z.array(BumperReactionType).min(1).max(7).default(['care', 'love', 'like']),
-  closeBrowserOnFinish: z.boolean().default(false),
-});
-export const BumperSettingsPatch = strictObj({
-  searchMode: z.enum(['time_sort', 'page_group_feed', 'random_browse']).optional(),
-  maxPostAgeHours: intRange(1, 720).optional(),
-  maxPostsPerGroupPage: max50.optional(),
-  maxPostsPerPage: max50.optional(),
-  maxConcurrentProfiles: max50.optional(),
-  dailyMaxLikesPerAccount: max500.optional(),
-  maxLikesPerPost: max500.optional(),
-  likeProbability: pct.optional(),
-  commentProbability: pct.optional(),
-  shareToStoryProbability: pct.optional(),
-  consumeCommentOnUse: optBool,
-  enableSound: optBool,
-  useLongPressReaction: optBool,
-  reactionTypes: z.array(BumperReactionType).min(1).max(7).optional(),
-  closeBrowserOnFinish: optBool,
-});
+const stripLegacyBumperKeys = (val: unknown): unknown => {
+  if (!val || typeof val !== 'object' || Array.isArray(val) || !('dailyMaxLikesPerAccount' in val))
+    return val;
+  return Object.fromEntries(Object.entries(val).filter(([k]) => k !== 'dailyMaxLikesPerAccount'));
+};
+export const BumperSettings = z.preprocess(
+  stripLegacyBumperKeys,
+  strictObj({
+    searchMode: z.enum(['time_sort', 'page_group_feed', 'random_browse']).default('time_sort'),
+    maxPostAgeHours: intRange(1, 720).default(24),
+    maxPostsPerGroupPage: max50.default(5),
+    maxPostsPerPage: max50.default(3),
+    maxConcurrentProfiles: max50.default(8),
+    maxLikesPerPost: max500.default(50),
+    likeProbability: pct.default(100),
+    commentProbability: pct.default(30),
+    shareToStoryProbability: pct.default(10),
+    consumeCommentOnUse: z.boolean().default(false),
+    enableSound: z.boolean().default(false),
+    useLongPressReaction: z.boolean().default(false),
+    reactionTypes: z.array(BumperReactionType).min(1).max(7).default(['care', 'love', 'like']),
+    closeBrowserOnFinish: z.boolean().default(false),
+  }),
+);
+export const BumperSettingsPatch = z.preprocess(
+  stripLegacyBumperKeys,
+  strictObj({
+    searchMode: z.enum(['time_sort', 'page_group_feed', 'random_browse']).optional(),
+    maxPostAgeHours: intRange(1, 720).optional(),
+    maxPostsPerGroupPage: max50.optional(),
+    maxPostsPerPage: max50.optional(),
+    maxConcurrentProfiles: max50.optional(),
+    maxLikesPerPost: max500.optional(),
+    likeProbability: pct.optional(),
+    commentProbability: pct.optional(),
+    shareToStoryProbability: pct.optional(),
+    consumeCommentOnUse: optBool,
+    enableSound: optBool,
+    useLongPressReaction: optBool,
+    reactionTypes: z.array(BumperReactionType).min(1).max(7).optional(),
+    closeBrowserOnFinish: optBool,
+  }),
+);
 export type BumperSettingsPatch = z.infer<typeof BumperSettingsPatch>;
 export type BumperSettings = Omit<
   z.infer<typeof BumperSettings>,
@@ -189,6 +198,31 @@ export const ResolvePendingOperationInput = strictObj({
   reason: trimMax(500).optional(),
 });
 export type ResolvePendingOperationInput = z.infer<typeof ResolvePendingOperationInput>;
+export const RecheckPendingOperationsInput = strictObj({
+  operationIds: z.array(trimReq(120)).min(1).max(200).optional(),
+});
+export type RecheckPendingOperationsInput = z.infer<typeof RecheckPendingOperationsInput>;
+export const ResolvePendingOperationsBatchInput = strictObj({
+  operationIds: z.array(trimReq(120)).min(1).max(200),
+  resolution: PendingOperationResolution,
+  note: trimMax(500).optional(),
+  reason: trimMax(500).optional(),
+});
+export type ResolvePendingOperationsBatchInput = z.infer<typeof ResolvePendingOperationsBatchInput>;
+export const PendingRecheckVerdict = z.enum(['confirmed', 'not_applied', 'inconclusive']);
+export type PendingRecheckVerdict = z.infer<typeof PendingRecheckVerdict>;
+export interface PendingRecheckItemResult {
+  operationId: string;
+  verdict: PendingRecheckVerdict;
+  detail: string;
+}
+export interface PendingRecheckResult {
+  results: PendingRecheckItemResult[];
+  confirmedCount: number;
+  notAppliedCount: number;
+  inconclusiveCount: number;
+  state?: BumperState;
+}
 export interface BumperProfileStat {
   today: number;
   session: number;
@@ -197,6 +231,8 @@ export interface BumperProfileStat {
 }
 export interface BumperPendingOperation extends BumperRecordBase {
   actionKind: 'like' | 'comment' | 'story_share';
+  postUrl?: string;
+  commentText?: string;
   reason: string;
   updatedAt: number;
 }

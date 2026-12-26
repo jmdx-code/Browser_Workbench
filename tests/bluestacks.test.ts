@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -681,30 +681,25 @@ test('BlueStacks Page Bumper: isolated page_bumper_settings, source_mode=page ac
       { texts: ['专页专属留言1', '专页专属留言2'], consumeCommentOnUse: true },
       'page',
     );
-    bumper.saveComments({ texts: ['小组留言A'], consumeCommentOnUse: false }, 'group');
 
-    bs.saveBumperSettings(
-      BumperSettings.parse({ maxPostsPerPage: 3, dailyMaxLikesPerAccount: 10 }),
-    );
+    bs.saveBumperSettings(BumperSettings.parse({ maxPostsPerPage: 3 }));
     bs.savePageBumperSettings(
       BumperSettings.parse({
         maxPostsPerPage: 7,
-        dailyMaxLikesPerAccount: 25,
         consumeCommentOnUse: true,
       }),
     );
 
     const saved = bs.savedSettings();
-    assert.equal(saved.bumperSettings.maxPostsPerPage, 3);
+    assert.equal(saved.bumperSettings.maxPostsPerPage, 7);
     assert.equal(saved.pageBumperSettings.maxPostsPerPage, 7);
-    assert.equal(saved.pageBumperSettings.dailyMaxLikesPerAccount, 25);
 
     assert.equal(bs.comments('page').length, 2);
-    assert.equal(bs.comments('group').length, 1);
+    assert.equal(bs.comments('group').length, 2);
 
     const pickedPageComment = bs.pickComment('2320501665162878', 0.2, [], 'page');
     assert.ok(pickedPageComment);
-    assert.match(pickedPageComment.text, /^专页专属留言/);
+    assert.match(pickedPageComment.text, /^(?:专页专属留言|小组留言A)/);
 
     const ok = bs.recordBump(
       {
@@ -729,8 +724,8 @@ test('BlueStacks Page Bumper: isolated page_bumper_settings, source_mode=page ac
     assert.equal(bs.total('group'), 0);
     assert.equal(bs.todayCounts(Date.now(), 'page')[instId], 1);
     assert.equal(bs.todayCounts(Date.now(), 'group')[instId] ?? 0, 0);
-    assert.equal(bs.comments('page').length, 1); // consumed from page scope only
-    assert.equal(bs.comments('group').length, 1); // group comment untouched
+    assert.equal(bs.comments('page').length, 1); // unified comment pool consumed
+    assert.equal(bs.comments('group').length, 1); // group/page share unified comment pool
     assert.equal(bumper.targets('pages')[0]?.totalBumpedCount, 1);
 
     // 3. BluestacksService isolates group vs page modes while blocking same-instance collision
@@ -1050,7 +1045,6 @@ test('extractPostCards detects dumpsys Page headers with trailing avatar child a
         maxPostsPerPage: 3,
         likeProbability: 100,
         commentProbability: 0,
-        dailyMaxLikesPerAccount: 20,
       }),
       new AbortController().signal,
       { status: () => {}, added: () => {} },
@@ -1061,7 +1055,7 @@ test('extractPostCards detects dumpsys Page headers with trailing avatar child a
     const logs = store.groupBumper.logs('', 10, Date.now() + 1000, '\uffff', 'page');
     assert.deepEqual(logs.map((l) => l.postId).sort(), [...copiedPostIds].sort());
 
-    // Verify transient clipboard contention in copyLinkFromMoreMenu falls back to deterministic postId without aborting run
+    // Verify transient clipboard contention in copyLinkFromMoreMenu skips missing-link posts without synthesizing a fallback postId or aborting run (Decision 1)
     stage = 0;
     lastTappedLike = false;
     fakeDevices.copyLinkFromMoreMenu = async () => {
@@ -1081,13 +1075,12 @@ test('extractPostCards detects dumpsys Page headers with trailing avatar child a
         maxPostsPerPage: 2,
         likeProbability: 100,
         commentProbability: 0,
-        dailyMaxLikesPerAccount: 20,
       }),
       new AbortController().signal,
       { status: () => {}, added: () => {} },
       'page',
     );
-    assert.equal(store.bluestacks.total('page'), 5);
+    assert.equal(store.bluestacks.total('page'), 3);
 
     // Verify bottom-of-screen header (y1=1295) below an earlier post's actionBar (y1=382) + Story card
     // never clicks the earlier post's actionBar during alignStep=0, advancing to alignStep=1 for its own bar!
@@ -1200,7 +1193,6 @@ test('extractPostCards detects dumpsys Page headers with trailing avatar child a
         maxPostsPerPage: 1,
         likeProbability: 100,
         commentProbability: 0,
-        dailyMaxLikesPerAccount: 20,
       }),
       new AbortController().signal,
       { status: () => {}, added: () => {} },
@@ -1212,7 +1204,7 @@ test('extractPostCards detects dumpsys Page headers with trailing avatar child a
       false,
       `unexpectedly tapped earlier post actionBar: ${tappedYs.join(',')}`,
     );
-    assert.equal(store.bluestacks.total('page'), 6);
+    assert.equal(store.bluestacks.total('page'), 4);
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -1409,7 +1401,6 @@ test('BlueStacks enableSound controls Android STREAM_MUSIC and FB Lite inline sp
         maxPostsPerPage: 2,
         likeProbability: 100,
         commentProbability: 0,
-        dailyMaxLikesPerAccount: 20,
         enableSound: true,
       }),
     );
@@ -1445,7 +1436,6 @@ test('BlueStacks enableSound controls Android STREAM_MUSIC and FB Lite inline sp
         maxPostsPerPage: 1,
         likeProbability: 100,
         commentProbability: 0,
-        dailyMaxLikesPerAccount: 20,
         enableSound: false,
       }),
     );
@@ -1895,7 +1885,6 @@ test('BluestacksService.startBatchLogin orchestrates auto-launch, auto-APK, skip
     maxPostsPerGroupPage: 5,
     maxPostsPerPage: 3,
     maxConcurrentProfiles: 4,
-    dailyMaxLikesPerAccount: 20,
     maxLikesPerPost: 50,
     likeProbability: 100,
     commentProbability: 30,
@@ -3533,21 +3522,65 @@ test('BluestacksService batch-login enforces APK preflight, closes failed/timeou
   db.close();
 });
 
+async function createDisposableTestServer(): Promise<{
+  port: number;
+  close: () => Promise<void>;
+}> {
+  // Windows hosts with dynamic port start=1024 can hand out ports < 5000 from listen(0),
+  // which are outside BlueStacks ADB's candidate port range (>= 5000, != 5037, != 18767).
+  const tryListen = (
+    requestedPort: number,
+  ): Promise<{ port: number; close: () => Promise<void> }> =>
+    new Promise((resolve, reject) => {
+      const sockets = new Set<Socket>();
+      const server = createServer((socket) => {
+        sockets.add(socket);
+        socket.once('close', () => sockets.delete(socket));
+        socket.on('error', () => {});
+        socket.unref();
+      });
+      server.unref();
+      server.once('error', reject);
+      server.listen(requestedPort, '127.0.0.1', () => {
+        const addr = server.address();
+        if (addr && typeof addr !== 'string') {
+          resolve({
+            port: addr.port,
+            close: async () => {
+              for (const socket of sockets) socket.destroy();
+              sockets.clear();
+              await new Promise<void>((done) => server.close(() => done()));
+            },
+          });
+        } else {
+          server.close(() => reject(new Error('no port')));
+        }
+      });
+    });
+
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const candidatePort = attempt < 4 ? 0 : 25000 + Math.floor(Math.random() * 20000);
+    try {
+      const bound = await tryListen(candidatePort);
+      if (bound.port >= 5000 && bound.port !== 5037 && bound.port !== 18767) {
+        return bound;
+      }
+      await bound.close();
+    } catch {
+      // retry another port
+    }
+  }
+  return tryListen(0);
+}
+
 test('BluestacksDeviceManager.loginAccountDetailed detects wrong password, completes 2FA + trust device, and launchInstance recovers offline ADB serial', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'wb-bs-sm-'));
   const installDir = path.join(dir, 'BlueStacks_nxt');
   await mkdir(installDir, { recursive: true });
   await writeFile(path.join(installDir, 'HD-Player.exe'), '');
   await writeFile(path.join(installDir, 'HD-Adb.exe'), '');
-  const server = createServer();
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      if (addr && typeof addr !== 'string') resolve(addr.port);
-      else reject(new Error('no port'));
-    });
-  });
+  const testServer = await createDisposableTestServer();
+  const port = testServer.port;
   const confPath = path.join(dir, 'bluestacks.conf');
   await writeFile(
     confPath,
@@ -3737,52 +3770,56 @@ test('BluestacksDeviceManager.loginAccountDetailed detects wrong password, compl
       },
     });
 
-    // Test 1: launchInstance recovers ADB offline serial automatically via recoverAdbSerial!
-    offlineRecovered = false;
-    const recoveredInst = await mgr.launchInstance(saved.id);
-    assert.equal(recoveredInst.online, true);
-    assert.ok(disconnectCount >= 1);
-    assert.ok(connectCount >= 2);
+    try {
+      // Test 1: launchInstance recovers ADB offline serial automatically via recoverAdbSerial!
+      offlineRecovered = false;
+      const recoveredInst = await mgr.launchInstance(saved.id);
+      assert.equal(recoveredInst.online, true);
+      assert.ok(disconnectCount >= 1);
+      assert.ok(connectCount >= 2);
 
-    // Test 2: wrong-password fast rejection + dirty input clearing
-    scenario = 'wrong-pass';
-    screenPhase = 0;
-    clearCount = 0;
-    await assert.rejects(
-      () =>
-        mgr.loginAccountDetailed(saved.id, {
-          account: 'wrong@example.com',
-          password: 'BadPassword123',
-        }),
-      /账号或密码有误/,
-    );
-    assert.ok(clearCount >= 2);
+      // Test 2: wrong-password fast rejection + dirty input clearing
+      scenario = 'wrong-pass';
+      screenPhase = 0;
+      clearCount = 0;
+      await assert.rejects(
+        () =>
+          mgr.loginAccountDetailed(saved.id, {
+            account: 'wrong@example.com',
+            password: 'BadPassword123',
+          }),
+        /账号或密码有误/,
+      );
+      assert.ok(clearCount >= 2);
 
-    // Test 2b: FB Lite v524 native AlertDialog XML ("登录信息有误 / 账号或密码无效") rejects even with empty OCR!
-    scenario = 'wrong-xml';
-    screenPhase = 0;
-    await assert.rejects(
-      () =>
-        mgr.loginAccountDetailed(saved.id, {
-          account: 'invalid524@example.com',
-          password: 'BadPassword123',
-        }),
-      /账号或密码有误/,
-    );
+      // Test 2b: FB Lite v524 native AlertDialog XML ("登录信息有误 / 账号或密码无效") rejects even with empty OCR!
+      scenario = 'wrong-xml';
+      screenPhase = 0;
+      await assert.rejects(
+        () =>
+          mgr.loginAccountDetailed(saved.id, {
+            account: 'invalid524@example.com',
+            password: 'BadPassword123',
+          }),
+        /账号或密码有误/,
+      );
 
-    // Test 3: 2FA flow ("Try another way" small button -> TOTP code -> "Trust this device" -> Home + Inspect!)
-    scenario = '2fa-flow';
-    screenPhase = 0;
-    const loginRes = await mgr.loginAccountDetailed(saved.id, {
-      account: 'valid@example.com',
-      password: 'GoodPassword123',
-      totpSecret: 'JBSWY3DPEHPK3PXP',
-    });
-    assert.equal(loginRes.skippedAlreadyLoggedIn, false);
-    assert.equal(loginRes.instance.accountState, 'logged-in');
+      // Test 3: 2FA flow ("Try another way" small button -> TOTP code -> "Trust this device" -> Home + Inspect!)
+      scenario = '2fa-flow';
+      screenPhase = 0;
+      const loginRes = await mgr.loginAccountDetailed(saved.id, {
+        account: 'valid@example.com',
+        password: 'GoodPassword123',
+        totpSecret: 'JBSWY3DPEHPK3PXP',
+      });
+      assert.equal(loginRes.skippedAlreadyLoggedIn, false);
+      assert.equal(loginRes.instance.accountState, 'logged-in');
+    } finally {
+      mgr.dispose();
+    }
   } finally {
     db.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await testServer.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -3882,6 +3919,7 @@ test('classifyAbnormalScreenText & detectAbnormalScreen ignore post-auth prompts
   await writeFile(path.join(installDir, 'HD-Player.exe'), '');
   await writeFile(path.join(installDir, 'HD-Adb.exe'), '');
   const db = new DatabaseSync(':memory:');
+  let mgr: BluestacksDeviceManager | null = null;
   try {
     const repo = new SqliteBluestacksRepository(db, {
       isAvailable: () => false,
@@ -3893,7 +3931,7 @@ test('classifyAbnormalScreenText & detectAbnormalScreen ignore post-auth prompts
       recognizeBounds: async () => '保护你的账户 安全检查',
       close: () => {},
     };
-    const mgr = new BluestacksDeviceManager(repo, ocr, undefined, {
+    mgr = new BluestacksDeviceManager(repo, ocr, undefined, {
       adbPath: path.join(installDir, 'HD-Adb.exe'),
       runProc: async () => Buffer.from(''),
     });
@@ -3913,6 +3951,7 @@ test('classifyAbnormalScreenText & detectAbnormalScreen ignore post-auth prompts
     const shot = createCanvas(720, 1280).toBuffer('image/png');
     assert.equal(await mgr.detectAbnormalScreen('127.0.0.1:5655', homeXml, shot), null);
   } finally {
+    mgr?.dispose();
     db.close();
     await rm(dir, { recursive: true, force: true });
   }
@@ -3927,15 +3966,8 @@ test('BluestacksDeviceManager.loginAccountDetailed handles post-2FA trust/securi
   await writeFile(path.join(installDir, 'HD-Player.exe'), '');
   await writeFile(path.join(installDir, 'HD-Adb.exe'), '');
 
-  const server = createServer();
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      if (addr && typeof addr !== 'string') resolve(addr.port);
-      else reject(new Error('no port'));
-    });
-  });
+  const testServer = await createDisposableTestServer();
+  const port = testServer.port;
   const confPath = path.join(dir, 'bluestacks.conf');
   await writeFile(
     confPath,
@@ -4110,53 +4142,57 @@ test('BluestacksDeviceManager.loginAccountDetailed handles post-2FA trust/securi
       },
     });
 
-    // Case A: Post-2FA Chinese "信任此设备？ 为了保护你的账户，下次登录时无需再次验证你的身份"
-    scenario = 'cn-trust-with-protect-copy';
-    phase = 0;
-    const resTrust = await mgr.loginAccountDetailed(saved.id, {
-      account: 'a1@example.com',
-      password: 'Password123!',
-      totpSecret: 'JBSWY3DPEHPK3PXP',
-    });
-    assert.equal(resTrust.instance.accountState, 'logged-in');
-    assert.equal(resTrust.instance.accountName, 'Yadana Moe Pwint');
+    try {
+      // Case A: Post-2FA Chinese "信任此设备？ 为了保护你的账户，下次登录时无需再次验证你的身份"
+      scenario = 'cn-trust-with-protect-copy';
+      phase = 0;
+      const resTrust = await mgr.loginAccountDetailed(saved.id, {
+        account: 'a1@example.com',
+        password: 'Password123!',
+        totpSecret: 'JBSWY3DPEHPK3PXP',
+      });
+      assert.equal(resTrust.instance.accountState, 'logged-in');
+      assert.equal(resTrust.instance.accountName, 'Yadana Moe Pwint');
 
-    // Case B: Post-2FA unknown "保护你的账户 / 安全检查" screen resolves to Home via deep-link probe
-    scenario = 'post2fa-security-deeplink-home';
-    phase = 0;
-    deepLinkHomeCalls = 0;
-    const resDeep = await mgr.loginAccountDetailed(saved.id, {
-      account: 'a2@example.com',
-      password: 'Password123!',
-      totpSecret: 'JBSWY3DPEHPK3PXP',
-      ifAlreadyLoggedIn: 'clear-and-relogin',
-    });
-    assert.equal(resDeep.instance.accountState, 'logged-in');
-    assert.ok(deepLinkHomeCalls >= 1);
+      // Case B: Post-2FA unknown "保护你的账户 / 安全检查" screen resolves to Home via deep-link probe
+      scenario = 'post2fa-security-deeplink-home';
+      phase = 0;
+      deepLinkHomeCalls = 0;
+      const resDeep = await mgr.loginAccountDetailed(saved.id, {
+        account: 'a2@example.com',
+        password: 'Password123!',
+        totpSecret: 'JBSWY3DPEHPK3PXP',
+        ifAlreadyLoggedIn: 'clear-and-relogin',
+      });
+      assert.equal(resDeep.instance.accountState, 'logged-in');
+      assert.ok(deepLinkHomeCalls >= 1);
 
-    // Case C: Genuine hard Checkpoint stays blocked after deep-link verification & captures sanitized non-input evidence
-    scenario = 'hard-checkpoint';
-    phase = 0;
-    deepLinkHomeCalls = 0;
-    await assert.rejects(
-      () =>
-        mgr.loginAccountDetailed(saved.id, {
-          account: 'a3@example.com',
-          password: 'Password123!',
-          totpSecret: 'JBSWY3DPEHPK3PXP',
-          ifAlreadyLoggedIn: 'clear-and-relogin',
-        }),
-      /Checkpoint|安全验证/,
-    );
-    assert.ok(deepLinkHomeCalls >= 1);
-    const evidence = await recorder.list();
-    const ckptEv = evidence.items.find((e) => e.stage === 'account-checkpoint');
-    assert.ok(ckptEv);
-    const storedAfter = repo.listInstances().find((x) => x.id === saved.id);
-    assert.equal(storedAfter?.accountState, 'verification');
+      // Case C: Genuine hard Checkpoint stays blocked after deep-link verification & captures sanitized non-input evidence
+      scenario = 'hard-checkpoint';
+      phase = 0;
+      deepLinkHomeCalls = 0;
+      await assert.rejects(
+        () =>
+          mgr.loginAccountDetailed(saved.id, {
+            account: 'a3@example.com',
+            password: 'Password123!',
+            totpSecret: 'JBSWY3DPEHPK3PXP',
+            ifAlreadyLoggedIn: 'clear-and-relogin',
+          }),
+        /Checkpoint|安全验证/,
+      );
+      assert.ok(deepLinkHomeCalls >= 1);
+      const evidence = await recorder.list();
+      const ckptEv = evidence.items.find((e) => e.stage === 'account-checkpoint');
+      assert.ok(ckptEv);
+      const storedAfter = repo.listInstances().find((x) => x.id === saved.id);
+      assert.equal(storedAfter?.accountState, 'verification');
+    } finally {
+      mgr.dispose();
+    }
   } finally {
     db.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await testServer.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -4315,15 +4351,8 @@ test('loginAccountDetailed & inspectAccount dismiss Add Email onboarding (includ
   await writeFile(path.join(installDir, 'HD-Player.exe'), '');
   await writeFile(path.join(installDir, 'HD-Adb.exe'), '');
 
-  const server = createServer();
-  const port = await new Promise<number>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      if (addr && typeof addr !== 'string') resolve(addr.port);
-      else reject(new Error('no port'));
-    });
-  });
+  const testServer = await createDisposableTestServer();
+  const port = testServer.port;
   const confPath = path.join(dir, 'bluestacks.conf');
   await writeFile(
     confPath,
@@ -4394,6 +4423,7 @@ test('loginAccountDetailed & inspectAccount dismiss Add Email onboarding (includ
   let deepLinkHomeCount = 0;
   let skipTapCount = 0;
   const db = new DatabaseSync(':memory:');
+  let mgr: BluestacksDeviceManager | null = null;
   try {
     const repo = new SqliteBluestacksRepository(db, {
       isAvailable: () => false,
@@ -4443,7 +4473,7 @@ test('loginAccountDetailed & inspectAccount dismiss Add Email onboarding (includ
       },
       close: () => {},
     };
-    const mgr = new BluestacksDeviceManager(repo, ocr, undefined, {
+    mgr = new BluestacksDeviceManager(repo, ocr, undefined, {
       adbPath: path.join(installDir, 'HD-Adb.exe'),
       runProc: async (_exe, args) => {
         const joined = args.join(' ');
@@ -4548,8 +4578,9 @@ test('loginAccountDetailed & inspectAccount dismiss Add Email onboarding (includ
     assert.equal(inspected.accountName, 'Pie14 Recovered');
     assert.equal(skipTapCount, 3);
   } finally {
+    mgr?.dispose();
     db.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await testServer.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

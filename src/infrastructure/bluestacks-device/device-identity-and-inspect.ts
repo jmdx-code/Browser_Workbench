@@ -1,11 +1,14 @@
 import { ProductError, failError } from '../../domain/workspace.js';
 import {
+  bluestacksDisplayTitle,
   isBluestacksPortraitResolution,
   isCompositePlaceholderBsAccountId,
+  isProfileMenuSubtitlePlaceholder,
   isValidNumericBsAccountId,
   nameSimilarity,
   resolveDisplayBsNumericId,
   resolveEffectiveBsAccountId,
+  sanitizeBsMenuAccountName,
   type BluestacksIdentityType,
   type BluestacksInstance,
   type BluestacksManagedIdentity,
@@ -39,7 +42,7 @@ import {
   readLiveScreenSize,
 } from './device-runtime-and-adb.js';
 import {
-  detectAbnormalScreen,
+  detectAbnormalScreenDetail,
   dumpXml,
   focusBySerial,
   keyevent,
@@ -110,10 +113,43 @@ export function findMenuProfileCard(root: LiteXmlNode | null): LiteXmlNode | und
       n.bounds.x1 <= 40 &&
       n.bounds.x2 >= 840 &&
       n.bounds.y1 >= 105 &&
-      n.bounds.y1 <= 300 &&
-      n.bounds.h >= 70 &&
-      n.bounds.h <= 145,
+      n.bounds.y1 <= 340 &&
+      n.bounds.h >= 68 &&
+      n.bounds.h <= 190,
   );
+}
+function resolveMenuCardRegions(
+  cardNode: LiteXmlNode,
+  liveWidth: number,
+): { avatarBounds: RectBounds; nameX1: number; nameX2: number } {
+  const subs = flattenLiteNodes(cardNode).filter((n) => n !== cardNode);
+  const avNode = subs.find(
+    (n) =>
+      n.bounds.x1 <= 56 &&
+      n.bounds.w >= 38 &&
+      n.bounds.w <= 138 &&
+      n.bounds.h >= 38 &&
+      n.bounds.h <= 138 &&
+      Math.abs(n.bounds.w - n.bounds.h) <= 22,
+  );
+  const txtNode = subs.find((n) => n.bounds.x1 >= 90 && n.bounds.x1 <= 195 && n.bounds.w >= 140);
+  const fallbackNameX1 = liveWidth < 800 ? 124 : 114;
+  const avatarBounds: RectBounds = avNode
+    ? avNode.bounds
+    : makeCanonicalRect(24, cardNode.bounds.y1 + 12, 100, cardNode.bounds.y1 + 88);
+  const nameX1 =
+    txtNode && avNode
+      ? Math.max(txtNode.bounds.x1, avNode.bounds.x2 + 6)
+      : avNode
+        ? avNode.bounds.x2 + 6
+        : txtNode
+          ? txtNode.bounds.x1
+          : fallbackNameX1;
+  return {
+    avatarBounds,
+    nameX1: Math.min(260, Math.max(84, nameX1)),
+    nameX2: Math.min(720, cardNode.bounds.x2 - 110),
+  };
 }
 function hasMenuGridTiles(root: LiteXmlNode | null): boolean {
   return (
@@ -161,23 +197,53 @@ async function openLiteMenuProfileCard(
   return { menuXml, cardNode: ready(menuXml) ? cardNode : undefined };
 }
 export const isValidNumericFbId = isValidNumericBsAccountId;
-const sanitizeMenuCardName = (text: string): string =>
-  text
-    .replace(/[|_~`]/g, '')
-    .replace(
-      /(?:查\s*)?看\s*你\s*的\s*主\s*页|查\s*看\s*公\s*共\s*主\s*页|查\s*看\s*主\s*页|管\s*理\s*主\s*页|view\s*your\s*profile|view\s*page|manage\s*page/gi,
-      '',
-    )
-    .replace(/^[:：·•.,\-_\s]+|[:：·•.,\-_\s]+$/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+const CJK_CHAR_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+const LETTER_OR_CJK_RE = /[\p{L}\u3400-\u9fff\uf900-\ufaff]/gu;
+export function isOcrGarbleAccountName(raw: string | null | undefined): boolean {
+  const t = (raw ?? '').trim();
+  if (!t) return true;
+  const compact = t.replace(/\s+/g, '');
+  if (compact.length <= 1 || t.includes('\uFFFD')) return true;
+  const lettersOrCjk = compact.match(LETTER_OR_CJK_RE) ?? [];
+  if (lettersOrCjk.length <= 1) return true;
+  if (compact.length >= 2 && lettersOrCjk.length / compact.length < 0.5) return true;
+  // Reject short mixed-script OCR garble fragments like "G 屙" (ASCII + CJK in <= 4 chars).
+  if (t.length <= 4 && /[A-Za-z]/.test(compact) && CJK_CHAR_RE.test(compact)) return true;
+  return false;
+}
+export function isSuspiciousOcrDigitLookalike(
+  candidate: string | null | undefined,
+  reference: string | null | undefined,
+): boolean {
+  const cand = (candidate ?? '').trim();
+  const ref = (reference ?? '').trim();
+  if (!cand || !ref) return false;
+  const candTokens = cand.split(/\s+/);
+  const refTokens = ref.split(/\s+/);
+  const candLast = candTokens.at(-1) ?? '';
+  const refLast = refTokens.at(-1) ?? '';
+  if (candTokens.length < 2 || !/^\d+$/.test(candLast)) return false;
+  if (!/^[A-Za-z]+$/.test(refLast)) return false;
+  const candPrefix = candTokens.slice(0, -1).join(' ').toLowerCase();
+  const refPrefix = refTokens.slice(0, -1).join(' ').toLowerCase();
+  return (
+    (candTokens.length === refTokens.length && candPrefix === refPrefix) ||
+    nameSimilarity(cand, ref) >= 0.7
+  );
+}
+export const sanitizeMenuCardName = (text: string): string => {
+  const cleaned = sanitizeBsMenuAccountName(text);
+  return isOcrGarbleAccountName(cleaned) ? '' : cleaned;
+};
 export function isPlaceholderAccountString(
   value: string | null | undefined,
   displayName?: string,
   serial?: string,
+  referenceName?: string,
 ): boolean {
   const t = value?.trim() ?? '';
   if (!t) return true;
+  if (isProfileMenuSubtitlePlaceholder(t)) return true;
   const lo = t.toLowerCase(),
     dn = displayName?.trim();
   return Boolean(
@@ -186,8 +252,36 @@ export function isPlaceholderAccountString(
     /\((?:fb\s*lite)\)$/i.test(t) ||
     /^(?:fb\s*lite|facebook|meta|menu|菜单|菜單|未知|unknown)$/i.test(t) ||
     /^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(t) ||
-    /^\d{1,4}$/.test(t),
+    /^\d{1,4}$/.test(t) ||
+    isOcrGarbleAccountName(t) ||
+    (referenceName && isSuspiciousOcrDigitLookalike(t, referenceName)),
   );
+}
+export function resolveEffectiveMenuAccountName(params: {
+  cleanName: string;
+  expectedHint?: string;
+  activeManagedName?: string;
+  storedAccountName?: string;
+  displayName?: string;
+  serial?: string;
+}): string {
+  const candidates = [
+    params.cleanName,
+    params.expectedHint,
+    params.activeManagedName,
+    params.storedAccountName,
+  ].map((s) => s?.trim() ?? '');
+  const validRefs = [params.expectedHint, params.activeManagedName, params.storedAccountName]
+    .map((s) => s?.trim() ?? '')
+    .filter((s) => s && !isPlaceholderAccountString(s, params.displayName, params.serial));
+  for (const cand of candidates) {
+    if (!cand || isPlaceholderAccountString(cand, params.displayName, params.serial)) continue;
+    const shadowedByRef = validRefs.some(
+      (ref) => ref !== cand && isSuspiciousOcrDigitLookalike(cand, ref),
+    );
+    if (!shadowedByRef) return cand;
+  }
+  return '';
 }
 export function classifyManagedIdentityRows(
   rows: ReadonlyArray<{ name: string; active: boolean; bounds: RectBounds; rawText?: string }>,
@@ -209,10 +303,14 @@ export function classifyManagedIdentityRows(
   }> = rows.map((row) => {
     const raw = row.rawText ?? '';
     let identityType: 'personal' | 'page' | null = null;
-    if (/个人主页|个人资料|個人主頁|personal\s*profile|main\s*profile/i.test(raw)) {
+    if (
+      /个人主页|个人资料|個人主頁|個人檔案|個人資料|personal\s*profile|main\s*profile/i.test(raw)
+    ) {
       identityType = 'personal';
     } else if (
-      /公共主页|专页|專頁|粉丝专页|粉絲專頁|digital\s*creator|public\s*figure/i.test(raw)
+      /公共主页|专页|專頁|粉丝专页|粉絲專頁|公開主頁|專業模式|digital\s*creator|public\s*figure/i.test(
+        raw,
+      )
     ) {
       identityType = 'page';
     } else identityType = knownByName.get(row.name.trim().toLowerCase()) ?? null;
@@ -235,7 +333,7 @@ export function classifyManagedIdentityRows(
   }));
 }
 const IDENTITY_SHEET_OCR_RE =
-  /个人主页|个人资料|個人主頁|公共主页|专页|專頁|前往\s*meta|创建新|create\s*new|新建公共主页|查看全部|personal\s*profile|public\s*figure/i;
+  /个人主页|个人资料|個人主頁|個人檔案|個人資料|公共主页|专页|專頁|粉絲專頁|前往\s*meta|创建新|建立新|create\s*new|新建公共主页|新建粉絲專頁|查看全部|personal\s*profile|public\s*figure/i;
 export async function inspectOrSelectManagedIdentities(
   ctx: DeviceRuntimeContext,
   serial: string,
@@ -330,15 +428,20 @@ export async function inspectOrSelectManagedIdentities(
       .trim();
     if (
       !rawFull ||
-      /前往\s*meta|账户设置|创建新|create\s*new|新建公共主页|退出|log\s*out|查看全部/i.test(rawFull)
+      /前往\s*meta|账户设置|帳戶設定|创建新|建立新|create\s*new|新建公共主页|新建粉絲專頁|退出|登出|log\s*out|查看全部/i.test(
+        rawFull,
+      )
     ) {
       return;
     }
     const cleanedName = rawFull
-      .replace(/[·•.,]?\s*\d+\s*(?:\+?\s*)?条\s*通\s*知.*$/i, '')
+      .replace(/[·•.,]?\s*\d+\s*(?:\+?\s*)?[条條則]\s*通\s*知.*$/i, '')
       .replace(/[·•.,]?\s*\d+\s*(?:\+?\s*)?notifications?.*$/i, '')
       .replace(/[·•.,]?\s*unread.*$/i, '')
-      .replace(/\s*(?:个人主页|个人资料|個人主頁|公共主页|专页|專頁)$/i, '')
+      .replace(
+        /\s*(?:个人主页|个人资料|個人主頁|個人檔案|個人資料|公共主页|粉絲專頁|专页|專頁)$/i,
+        '',
+      )
       .trim();
     if (!cleanedName || cleanedName.length < 2) return;
     const normRaw = cleanedName.toLowerCase();
@@ -478,7 +581,7 @@ export async function extractActiveProfileNumericId(
         await ctx.ocr.recognizeBounds(profPng, makeCanonicalRect(0, 420, 900, 960))
       ).replace(/\s+/g, '');
       if (
-        /专业面板|专业模式面板|推广公共主页|公共主页状态|professionaldashboard|adcenter/i.test(
+        /专业面板|专业模式面板|專業儀表板|專業主控板|推广公共主页|推廣粉絲專頁|公共主页状态|粉絲專頁狀態|廣告中心|professionaldashboard|adcenter/i.test(
           profText,
         )
       )
@@ -498,9 +601,17 @@ export async function extractActiveProfileNumericId(
         await ctx.ocr.recognizeBounds(morePng, makeCanonicalRect(0, 100, 900, 1580))
       ).replace(/\s+/g, '');
       if (identityHint === 'unknown') {
-        if (/复制公共主页链接|公共主页链接|copypagelink|yourpagelink/i.test(compact))
+        if (
+          /复制公共主页链接|複製公共主頁連結|複製粉絲專頁連結|粉絲專頁連結|公共主页链接|copypagelink|yourpagelink/i.test(
+            compact,
+          )
+        )
           identityHint = 'page';
-        else if (/复制个人主页链接|个人主页链接|copyprofilelink|yourprofilelink/i.test(compact))
+        else if (
+          /复制个人主页链接|複製個人主頁連結|複製個人檔案連結|個人檔案連結|个人主页链接|copyprofilelink|yourprofilelink/i.test(
+            compact,
+          )
+        )
           identityHint = 'personal';
       }
       const rows = flattenLiteNodes(moreXml)
@@ -511,10 +622,11 @@ export async function extractActiveProfileNumericId(
             n.bounds.y1 >= 160 &&
             n.bounds.y2 <= 1600 &&
             n.bounds.h >= 40 &&
-            n.bounds.h <= 140,
+            n.bounds.h <= 185,
         )
         .sort((a, b) => b.bounds.y1 - a.bounds.y1);
-      const COPY_RE = /复制链接|复制个人主页链接|复制公共主页链接|copylink|copyprofile|copypage/i;
+      const COPY_RE =
+        /复制链接|複製連結|复制个人主页链接|複製個人主頁連結|複製個人檔案連結|复制公共主页链接|複製公共主頁連結|複製粉絲專頁連結|copylink|copyprofile|copypage/i;
       return (
         rows.find((n) => COPY_RE.test(`${n.text} ${n.contentDesc}`.replace(/\s+/g, ''))) ??
         (await findOcrNode(ctx.ocr, morePng, rows, COPY_RE))?.node ??
@@ -577,7 +689,11 @@ export async function inspectAccount(
   }
   if (fbProbe === null) throw new Error('模拟器 ADB 暂未就绪，请稍后重试');
   const fbLiteVersion = await readFbLiteVersion(ctx, inst.serial, signal);
-  const handleAbnormal = async (state: 'logged-out' | 'verification' | 'restricted') => {
+  const handleAbnormal = async (
+    state: 'logged-out' | 'verification' | 'restricted',
+    detailReason?: string,
+    evidence?: { png?: Buffer | null; xml?: LiteXmlNode | null; ocrText?: string },
+  ) => {
     const saved = await saveInstanceAccountState(
       ctx,
       inst.id,
@@ -586,6 +702,15 @@ export async function inspectAccount(
       true,
       androidSdk,
       fbLiteVersion,
+      detailReason,
+    );
+    await captureAbnormalEvidence(
+      ctx,
+      { ...inst, fbLiteVersion: fbLiteVersion ?? inst.fbLiteVersion },
+      inst.id,
+      state,
+      detailReason,
+      evidence,
     );
     if (state === 'verification' || state === 'restricted') return saved;
     throw new Error('FB Lite 未登录账号');
@@ -615,8 +740,14 @@ export async function inspectAccount(
     await abortableWait(1500, signal);
     [homeXml, homePng] = await readScreen();
   }
-  const abnormal = await detectAbnormalScreen(ctx, inst.serial, homeXml, homePng, signal);
-  if (abnormal) return await handleAbnormal(abnormal);
+  const abnormal = await detectAbnormalScreenDetail(ctx, inst.serial, homeXml, homePng, signal);
+  if (abnormal) {
+    return await handleAbnormal(abnormal.state, abnormal.reason, {
+      png: abnormal.png ?? homePng,
+      xml: homeXml,
+      ocrText: abnormal.ocrText,
+    });
+  }
   if (!homeXml || homeXml.packageName !== 'com.facebook.lite')
     throw new Error('FB Lite 页面加载未就绪，请稍后重试');
   if (!detectHomeTabBar(homeXml)) {
@@ -642,8 +773,8 @@ export async function inspectAccount(
         homePng,
         skipBtns,
         isKnownNux
-          ? /^跳过$|^以后再说$|^暂不$|^不用了$|^skip$|^notnow$|^信任$|^信任此设备$|^trust$|^保存$|^save$/i
-          : /^跳过$|^以后再说$|^暂不$|^不用了$|^skip$|^notnow$/i,
+          ? /^跳过$|^跳過$|^略過$|^以后再说$|^以後再說$|^稍後再說$|^暂不$|^暫不$|^不用了$|^skip$|^notnow$|^信任$|^信任此设备$|^信任此裝置$|^trust$|^保存$|^儲存$|^save$/i
+          : /^跳过$|^跳過$|^略過$|^以后再说$|^以後再說$|^稍後再說$|^暂不$|^暫不$|^不用了$|^skip$|^notnow$/i,
       );
       if (!skipMatch) break;
       tappedOnboarding = true;
@@ -684,47 +815,65 @@ export async function inspectAccount(
     true,
     signal,
     async (curXml) => {
-      const lateAbnormal = await detectAbnormalScreen(ctx, inst.serial, curXml, undefined, signal);
-      if (lateAbnormal) earlyReturn = await handleAbnormal(lateAbnormal);
+      const lateAbnormal = await detectAbnormalScreenDetail(
+        ctx,
+        inst.serial,
+        curXml,
+        undefined,
+        signal,
+      );
+      if (lateAbnormal) {
+        earlyReturn = await handleAbnormal(lateAbnormal.state, lateAbnormal.reason, {
+          png: lateAbnormal.png,
+          xml: curXml,
+          ocrText: lateAbnormal.ocrText,
+        });
+      }
     },
   );
   if (earlyReturn) return earlyReturn;
   if (!cardNode) {
     await abortableWait(1200, signal);
-    const menuAbnormal = await detectAbnormalScreen(ctx, inst.serial, menuXml, undefined, signal);
-    if (menuAbnormal) return await handleAbnormal(menuAbnormal);
+    const menuAbnormal = await detectAbnormalScreenDetail(
+      ctx,
+      inst.serial,
+      menuXml,
+      undefined,
+      signal,
+    );
+    if (menuAbnormal) {
+      return await handleAbnormal(menuAbnormal.state, menuAbnormal.reason, {
+        png: menuAbnormal.png,
+        xml: menuXml,
+        ocrText: menuAbnormal.ocrText,
+      });
+    }
     throw new Error('未能打开 FB Lite 账号菜单，请重试');
   }
   const png = await screencap(ctx, inst.serial, signal);
-  const avatarBounds: RectBounds = {
-    x1: 34,
-    y1: cardNode.bounds.y1 + 12,
-    x2: 94,
-    y2: cardNode.bounds.y1 + 72,
-    w: 60,
-    h: 60,
-    cx: 64,
-    cy: cardNode.bounds.y1 + 42,
-  };
-  const nameX1 = liveSize.width < 800 ? 118 : 102;
+  const { avatarBounds, nameX1, nameX2 } = resolveMenuCardRegions(cardNode, liveSize.width);
   const nameY1 = cardNode.bounds.y1 + 6;
   const [avatarUrl, rawName, menuTilesText] = await Promise.all([
     cropToDataUrl(png, avatarBounds, 96),
-    ctx.ocr.recognizeBounds(png, makeCanonicalRect(nameX1, nameY1, 680, nameY1 + 48)),
+    ctx.ocr.recognizeBounds(png, makeCanonicalRect(nameX1, nameY1, nameX2, nameY1 + 56)),
     ctx.ocr.recognizeBounds(png, makeCanonicalRect(0, 240, 900, 760)),
   ]);
   const compactMenu = menuTilesText.replace(/\s+/g, '');
   if (identityType === 'unknown') {
-    if (/专业面板|广告中心|metabusiness|professionaldashboard|adcenter/i.test(compactMenu))
+    if (
+      /专业面板|專業儀表板|專業主控板|广告中心|廣告中心|metabusiness|professionaldashboard|adcenter/i.test(
+        compactMenu,
+      )
+    )
       identityType = 'page';
-    else if (/好友|marketplace|friends/i.test(compactMenu)) identityType = 'personal';
+    else if (/好友|朋友|marketplace|friends/i.test(compactMenu)) identityType = 'personal';
   }
   let cleanName = sanitizeMenuCardName(rawName);
   if (!cleanName)
     cleanName = sanitizeMenuCardName(
       await ctx.ocr.recognizeBounds(
         png,
-        makeCanonicalRect(nameX1, cardNode.bounds.y1, 740, cardNode.bounds.y2),
+        makeCanonicalRect(nameX1, cardNode.bounds.y1, nameX2, cardNode.bounds.y2),
       ),
     );
   if (
@@ -739,19 +888,28 @@ export async function inspectAccount(
     ctx,
     inst.serial,
     cardNode.bounds,
-    !isPlaceholderAccountString(cleanName, inst.displayName, inst.serial)
+    !isPlaceholderAccountString(
+      cleanName,
+      inst.displayName,
+      inst.serial,
+      expectedHint || inst.accountName,
+    )
       ? cleanName
-      : expectedHint,
+      : expectedHint || inst.accountName,
     identityType,
     liveSize.width,
     liveSize.height,
     inst.managedIdentities?.length ? { knownIdentities: inst.managedIdentities } : undefined,
     signal,
   ).catch(() => ({ identities: [], switchedTo: null }));
-  const effectiveName =
-    [cleanName, expectedHint, managedIdentities.find((m) => m.active)?.name, inst.accountName]
-      .map((s) => s?.trim() ?? '')
-      .find((s) => !isPlaceholderAccountString(s, inst.displayName, inst.serial)) ?? '';
+  const effectiveName = resolveEffectiveMenuAccountName({
+    cleanName,
+    expectedHint,
+    activeManagedName: managedIdentities.find((m) => m.active)?.name,
+    storedAccountName: inst.accountName,
+    displayName: inst.displayName,
+    serial: inst.serial,
+  });
   const { numericId, identityHint: profIdentityHint } = await extractActiveProfileNumericId(
     ctx,
     inst.serial,
@@ -841,8 +999,22 @@ export async function syncCurrentIdentityIfNeeded(
     fbWidth: liveSize.width,
     fbHeight: liveSize.height,
   };
-  const handleAbnormal = async (state: 'logged-out' | 'verification' | 'restricted') => {
-    const saved = await saveInstanceAccountState(ctx, inst.id, liveSize, state, true);
+  const handleAbnormal = async (
+    state: 'logged-out' | 'verification' | 'restricted',
+    detailReason?: string,
+    evidence?: { png?: Buffer | null; xml?: LiteXmlNode | null; ocrText?: string },
+  ) => {
+    const saved = await saveInstanceAccountState(
+      ctx,
+      inst.id,
+      liveSize,
+      state,
+      true,
+      undefined,
+      undefined,
+      detailReason,
+    );
+    await captureAbnormalEvidence(ctx, inst, inst.id, state, detailReason, evidence);
     if (state === 'verification' || state === 'restricted') return saved;
     throw new Error('FB Lite 未登录账号');
   };
@@ -879,15 +1051,32 @@ export async function syncCurrentIdentityIfNeeded(
     await abortableWait(1500, signal);
     xml = await safeDumpXml();
   }
-  if (xml) {
-    const tabBar = detectHomeTabBar(xml);
-    if (
-      tabBar &&
-      liveInst.identityType &&
-      liveInst.identityType !== 'unknown' &&
-      tabBar.identityHint !== liveInst.identityType
-    ) {
-      return await inspectAccount(ctx, inst.id, signal);
+  const tabBar = xml ? detectHomeTabBar(xml) : null;
+  if (
+    tabBar &&
+    liveInst.identityType &&
+    liveInst.identityType !== 'unknown' &&
+    tabBar.identityHint !== liveInst.identityType
+  ) {
+    return await inspectAccount(ctx, inst.id, signal);
+  }
+  if (!xml || !tabBar) {
+    const abnDetail = await detectAbnormalScreenDetail(
+      ctx,
+      inst.serial,
+      xml,
+      undefined,
+      signal,
+    ).catch((err) => {
+      if (isTaskStoppedError(err, signal)) throw new Error('TASK_STOPPED');
+      return null;
+    });
+    if (abnDetail) {
+      return await handleAbnormal(abnDetail.state, abnDetail.reason, {
+        png: abnDetail.png,
+        xml,
+        ocrText: abnDetail.ocrText,
+      });
     }
   }
   const maxAgeMs = opts?.menuCheckMaxAgeMs ?? 600_000;
@@ -913,15 +1102,22 @@ export async function syncCurrentIdentityIfNeeded(
     return liveInst;
   }
   if (!cardNode) {
-    if (menuXml) {
-      const menuAbnormal = await detectAbnormalScreen(
-        ctx,
-        inst.serial,
-        menuXml,
-        undefined,
-        signal,
-      ).catch(() => null);
-      if (menuAbnormal) return await handleAbnormal(menuAbnormal);
+    const menuAbnormal = await detectAbnormalScreenDetail(
+      ctx,
+      inst.serial,
+      menuXml,
+      undefined,
+      signal,
+    ).catch((err) => {
+      if (isTaskStoppedError(err, signal)) throw new Error('TASK_STOPPED');
+      return null;
+    });
+    if (menuAbnormal) {
+      return await handleAbnormal(menuAbnormal.state, menuAbnormal.reason, {
+        png: menuAbnormal.png,
+        xml: menuXml,
+        ocrText: menuAbnormal.ocrText,
+      });
     }
     return liveInst;
   }
@@ -933,18 +1129,18 @@ export async function syncCurrentIdentityIfNeeded(
     await keyevent(ctx, inst.serial, 4, signal).catch(() => null);
     return liveInst;
   }
-  const nameX1 = liveSize.width < 800 ? 118 : 102;
+  const { nameX1, nameX2 } = resolveMenuCardRegions(cardNode, liveSize.width);
   const nameY1 = cardNode.bounds.y1 + 6;
   const rawName = await ctx.ocr.recognizeBounds(
     png,
-    makeCanonicalRect(nameX1, nameY1, 680, nameY1 + 48),
+    makeCanonicalRect(nameX1, nameY1, nameX2, nameY1 + 56),
   );
   let cleanName = sanitizeMenuCardName(rawName);
   if (!cleanName) {
     cleanName = sanitizeMenuCardName(
       await ctx.ocr.recognizeBounds(
         png,
-        makeCanonicalRect(nameX1, cardNode.bounds.y1, 740, cardNode.bounds.y2),
+        makeCanonicalRect(nameX1, cardNode.bounds.y1, nameX2, cardNode.bounds.y2),
       ),
     );
   }
@@ -957,16 +1153,32 @@ export async function syncCurrentIdentityIfNeeded(
     return await handleAbnormal('logged-out');
   }
   if (!cleanName) {
-    const abnormal = await detectAbnormalScreen(ctx, inst.serial, menuXml, png, signal).catch(
-      () => null,
+    const abnormal = await detectAbnormalScreenDetail(ctx, inst.serial, menuXml, png, signal).catch(
+      (err) => {
+        if (isTaskStoppedError(err, signal)) throw new Error('TASK_STOPPED');
+        return null;
+      },
     );
-    if (abnormal) return await handleAbnormal(abnormal);
+    if (abnormal) {
+      return await handleAbnormal(abnormal.state, abnormal.reason, {
+        png: abnormal.png ?? png,
+        xml: menuXml,
+        ocrText: abnormal.ocrText,
+      });
+    }
     await keyevent(ctx, inst.serial, 4, signal).catch(() => null);
     return liveInst;
   }
   await keyevent(ctx, inst.serial, 4, signal).catch(() => null);
   await abortableWait(500, signal);
-  if (isPlaceholderAccountString(cleanName, liveInst.displayName, liveInst.serial)) {
+  if (
+    isPlaceholderAccountString(
+      cleanName,
+      liveInst.displayName,
+      liveInst.serial,
+      liveInst.accountName,
+    )
+  ) {
     return liveInst;
   }
   const prevName = liveInst.accountName.trim();
@@ -979,7 +1191,62 @@ export async function syncCurrentIdentityIfNeeded(
   }
   return await inspectAccount(ctx, inst.id, signal, { expectedNameHint: cleanName });
 }
-export const saveInstanceAccountState = (
+const defaultAbnormalReason = (
+  accountState: 'missing-app' | 'logged-out' | 'verification' | 'restricted',
+): string =>
+  accountState === 'missing-app'
+    ? '未安装 FB Lite'
+    : accountState === 'logged-out'
+      ? 'FB Lite 未登录账号'
+      : accountState === 'verification'
+        ? '账号需安全验证 (Checkpoint)'
+        : '账号已受限或被停用';
+const formatAbnormalStatusMsg = (
+  accountState: 'missing-app' | 'logged-out' | 'verification' | 'restricted',
+  detailReason?: string,
+): string =>
+  accountState === 'missing-app'
+    ? '未安装 FB Lite'
+    : `异常拦截：${detailReason?.trim() || defaultAbnormalReason(accountState)}`.slice(0, 120);
+async function captureAbnormalEvidence(
+  ctx: DeviceRuntimeContext,
+  inst: Pick<
+    BluestacksInstance,
+    'id' | 'alias' | 'displayName' | 'instanceKey' | 'fbLiteVersion'
+  > | null,
+  instanceId: string,
+  accountState: 'logged-out' | 'verification' | 'restricted',
+  detailReason?: string,
+  evidence?: {
+    png?: Buffer | null;
+    xml?: LiteXmlNode | null;
+    ocrText?: string;
+    stage?: string;
+  },
+): Promise<void> {
+  if (!evidence?.png || !ctx.evidenceRecorder) return;
+  const stage =
+    evidence.stage ??
+    (accountState === 'restricted'
+      ? 'account-restricted'
+      : accountState === 'verification'
+        ? 'account-checkpoint'
+        : 'account-logged-out');
+  await ctx.evidenceRecorder
+    .capture({
+      instanceId,
+      instanceName: inst ? bluestacksDisplayTitle(inst) : instanceId,
+      fbLiteVersion: inst?.fbLiteVersion ?? null,
+      stage,
+      reason: detailReason?.trim() || defaultAbnormalReason(accountState),
+      png: evidence.png,
+      xml: evidence.xml ?? null,
+      ocrSummary: evidence.ocrText ?? '',
+      sensitive: accountState === 'logged-out',
+    })
+    .catch(() => null);
+}
+export async function saveInstanceAccountState(
   ctx: DeviceRuntimeContext,
   id: string,
   size: { width: number; height: number },
@@ -987,8 +1254,10 @@ export const saveInstanceAccountState = (
   fbLiteInstalled = true,
   androidSdk?: number | null,
   fbLiteVersion?: string | null,
-) =>
-  ctx.repo.saveInspectionResult({
+  detailReason?: string,
+): Promise<BluestacksInstance> {
+  ctx.lastIdentityVerifiedAt.delete(id);
+  const saved = await ctx.repo.saveInspectionResult({
     id,
     fbLiteInstalled,
     accountState,
@@ -997,6 +1266,40 @@ export const saveInstanceAccountState = (
     ...(androidSdk !== undefined ? { androidSdk } : {}),
     ...(fbLiteVersion !== undefined ? { fbLiteVersion } : {}),
   });
+  const statusMsg = formatAbnormalStatusMsg(accountState, detailReason);
+  await Promise.resolve(ctx.repo.saveLastStatus(id, statusMsg)).catch(() => {});
+  return { ...saved, lastStatus: statusMsg };
+}
+export async function reportAbnormalAccountState(
+  ctx: DeviceRuntimeContext,
+  instanceId: string,
+  accountState: 'logged-out' | 'verification' | 'restricted',
+  detailReason?: string,
+  evidence?: {
+    png?: Buffer | null;
+    xml?: LiteXmlNode | null;
+    ocrText?: string;
+    stage?: string;
+  },
+): Promise<BluestacksInstance | null> {
+  const inst = await Promise.resolve(ctx.repo.getInstance(instanceId)).catch(() => null);
+  const size = {
+    width: inst && inst.fbWidth >= 100 ? inst.fbWidth : 900,
+    height: inst && inst.fbHeight >= 100 ? inst.fbHeight : 1600,
+  };
+  const saved = await saveInstanceAccountState(
+    ctx,
+    instanceId,
+    size,
+    accountState,
+    true,
+    undefined,
+    undefined,
+    detailReason,
+  ).catch(() => null);
+  await captureAbnormalEvidence(ctx, inst, instanceId, accountState, detailReason, evidence);
+  return saved;
+}
 export async function switchIdentity(
   ctx: DeviceRuntimeContext,
   instanceId: string,
@@ -1108,9 +1411,8 @@ export async function openOwnProfileTimeline(
     screencap(ctx, serial, signal),
   ]);
   if (
-    nextXml &&
-    extractPostCards(nextXml).length === 0 &&
-    extractActionBars(nextXml).length === 0
+    !nextXml ||
+    (extractPostCards(nextXml).length === 0 && extractActionBars(nextXml).length === 0)
   ) {
     await swipe900(ctx, serial, 450, 1120, 450, 560, 420, sw, sh, signal).catch(() => null);
     await abortableWait(1200, signal);

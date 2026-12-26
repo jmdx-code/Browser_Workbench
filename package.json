@@ -1,7 +1,7 @@
 {
   "name": "browser-workbench",
   "productName": "Browser Workbench",
-  "version": "0.1.283",
+  "version": "0.1.307",
   "private": true,
   "type": "module",
   "main": "dist/src/desktop/bootstrap.js",
@@ -13,6 +13,8 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "build:plugins": "node scripts/build-plugins.mjs",
+    "build:plugin": "node scripts/build-plugins.mjs --only",
     "build:release": "node scripts/build.mjs && node scripts/build-release-bundle.mjs",
     "release:bundle": "npm run build:release && npm run package:win -- --publish never && node scripts/build-release-bundle.mjs --installer-aliases",
     "test": "node scripts/test.mjs",
@@ -56,7 +58,7 @@
     "radix-ui": "^1.8.1",
     "tailwindcss": "^4.3.5",
     "typescript": "5.9.3",
-    "vite": "8.3.4",
+    "vite": "8.4.6",
     "vitest": "5.0.5",
     "yazl": "3.3.1"
   },

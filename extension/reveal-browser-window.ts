@@ -178,10 +178,108 @@ export async function cleanupExtraTabs(
   const remaining = await chrome.tabs.query({}).catch(() => []);
   return { keptTabId: keepTabId, closedTabIds, remainingTabCount: Math.max(1, remaining.length) };
 }
+function neutralizeBeforeUnloadInFrame(): void {
+  try {
+    window.onbeforeunload = null;
+  } catch {
+    // Ignore non-writable onbeforeunload
+  }
+  try {
+    if (document.body instanceof HTMLBodyElement) document.body.onbeforeunload = null;
+  } catch {
+    // Ignore non-writable body.onbeforeunload
+  }
+  try {
+    const win = window as Window & {
+      __WB_ORIG_PREVENT_DEFAULT__?: typeof Event.prototype.preventDefault;
+    };
+    if (!win.__WB_ORIG_PREVENT_DEFAULT__) {
+      const origPrevent = Event.prototype.preventDefault;
+      win.__WB_ORIG_PREVENT_DEFAULT__ = origPrevent;
+      Object.defineProperty(Event.prototype, 'preventDefault', {
+        configurable: true,
+        writable: true,
+        value(this: Event) {
+          if (this && this.type === 'beforeunload') return;
+          return origPrevent.call(this);
+        },
+      });
+    }
+  } catch {
+    // Ignore Event.prototype restriction
+  }
+  try {
+    if (typeof BeforeUnloadEvent !== 'undefined') {
+      Object.defineProperty(BeforeUnloadEvent.prototype, 'preventDefault', {
+        configurable: true,
+        writable: true,
+        value: () => {},
+      });
+      Object.defineProperty(BeforeUnloadEvent.prototype, 'returnValue', {
+        configurable: true,
+        get: () => '',
+        set: () => {},
+      });
+    }
+  } catch {
+    // Ignore BeforeUnloadEvent.prototype restriction
+  }
+  try {
+    Object.defineProperty(window, 'onbeforeunload', {
+      configurable: true,
+      get: () => null,
+      set: () => {},
+    });
+  } catch {
+    // Ignore window.onbeforeunload lock restriction
+  }
+  try {
+    const stop = (e: Event): void => {
+      e.stopImmediatePropagation();
+    };
+    window.addEventListener('beforeunload', stop, true);
+    document.addEventListener('beforeunload', stop, true);
+    const origAdd = window.addEventListener.bind(window);
+    window.addEventListener = ((
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | AddEventListenerOptions,
+    ): void => {
+      if (type === 'beforeunload' || !listener) return;
+      origAdd(type, listener, options);
+    }) as typeof window.addEventListener;
+  } catch {
+    // Ignore listener wrapper errors
+  }
+}
+
+export async function neutralizeTabBeforeUnload(tabId: number): Promise<void> {
+  if (typeof chrome.scripting?.executeScript !== 'function') return;
+  await chrome.scripting
+    .executeScript({
+      target: { tabId, allFrames: true },
+      world: 'MAIN',
+      func: neutralizeBeforeUnloadInFrame,
+    })
+    .catch(() => {});
+}
+
 export async function closeProfileWindows(): Promise<{
   closedCount: number;
   remainingCount: number;
 }> {
+  const openTabs = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);
+  const webTabIds = openTabs
+    .filter((t): t is chrome.tabs.Tab & { id: number } =>
+      Boolean(typeof t.id === 'number' && t.url && /^https?:\/\//i.test(t.url)),
+    )
+    .map((t) => t.id);
+  if (webTabIds.length > 0) {
+    await Promise.race([
+      Promise.allSettled(webTabIds.map((id) => neutralizeTabBeforeUnload(id))),
+      sleep(600),
+    ]);
+  }
   const allWindows =
     typeof chrome.windows?.getAll === 'function' ? await chrome.windows.getAll({}) : [];
   let closedCount = 0;

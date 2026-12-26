@@ -44,6 +44,18 @@ const clipCell = (v: unknown, max = 2000) => {
           : String(v);
   return s.length > max ? `${s.slice(0, max)}…` : s;
 };
+const MAX_XLSX_ENTRY_BYTES = 32 * 1024 * 1024;
+const MAX_XLSX_TOTAL_BYTES = 64 * 1024 * 1024;
+
+function setSafeRecordField(target: Record<string, string>, key: string, value: string): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 async function readZipEntriesAsUtf8(filePath: string, predicate: (fileName: string) => boolean) {
   const zip = await new Promise<ZipFile>((res, rej) =>
     openZip(filePath, { lazyEntries: true, autoClose: true }, (e, z) =>
@@ -53,6 +65,7 @@ async function readZipEntriesAsUtf8(filePath: string, predicate: (fileName: stri
   const out = new Map<string, string>();
   await new Promise<void>((res, rej) => {
     let settled = false;
+    let totalBytes = 0;
     const fail = (err: unknown) => {
       if (settled) return;
       settled = true;
@@ -67,17 +80,30 @@ async function readZipEntriesAsUtf8(filePath: string, predicate: (fileName: stri
       .on('entry', (entry: Entry) => {
         const name = entry.fileName.replace(/\\/g, '/');
         if (!predicate(name) || name.endsWith('/')) return zip.readEntry();
-        if (entry.uncompressedSize > 32 * 1024 * 1024)
+        if (entry.uncompressedSize > MAX_XLSX_ENTRY_BYTES)
           return fail(new Error(`XLSX_ENTRY_TOO_LARGE: ${name}`));
         zip.openReadStream(entry, (err, stream) => {
           if (err || !stream) return fail(err ?? new Error(`XLSX_STREAM_FAILED: ${name}`));
           const chunks: Buffer[] = [];
+          let entryBytes = 0;
           stream
-            .on('data', (c: Buffer) => chunks.push(c))
+            .on('data', (c: Buffer) => {
+              entryBytes += c.byteLength;
+              totalBytes += c.byteLength;
+              if (entryBytes > MAX_XLSX_ENTRY_BYTES || totalBytes > MAX_XLSX_TOTAL_BYTES) {
+                stream.destroy();
+                fail(new Error(`XLSX_ENTRY_TOO_LARGE: ${name}`));
+                return;
+              }
+              chunks.push(c);
+            })
             .on('error', fail)
             .on(
               'end',
-              () => (out.set(name, Buffer.concat(chunks).toString('utf8')), zip.readEntry()),
+              () => (
+                out.set(name, Buffer.concat(chunks, entryBytes).toString('utf8')),
+                zip.readEntry()
+              ),
             );
         });
       });
@@ -335,7 +361,7 @@ export async function readSpreadsheetOrTableFile(
         : Object.entries(item as Record<string, unknown>);
       for (const [k, v] of pairs) {
         hSet.add(k);
-        rec[k] = clipCell(v);
+        setSafeRecordField(rec, k, clipCell(v));
       }
       rows.push(rec);
     }
@@ -372,7 +398,7 @@ export async function readSpreadsheetOrTableFile(
   }
   const rows = (hasHeader ? rawGrid.slice(1) : rawGrid).map((cells, i) => {
     const obj: Record<string, string> = { _rowNumber: String(hasHeader ? i + 2 : i + 1) };
-    headers.forEach((h, c) => (obj[h] = clipCell(cells[c] ?? '')));
+    headers.forEach((h, c) => setSafeRecordField(obj, h, clipCell(cells[c] ?? '')));
     return obj;
   });
   return build(format, sheetNames, selectedSheet, headers, rows);

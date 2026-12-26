@@ -222,16 +222,12 @@ export class BluestacksService {
       invalidateDiscoveryCache(this.ctx);
     }, true);
   private async saveModeBumperSettings(
-    mode: BluestacksBumperMode,
+    _mode: BluestacksBumperMode,
     input: unknown,
   ): Promise<BluestacksState> {
-    const saved =
-      mode === 'page' && this.ctx.repo.savePageBumperSettings
-        ? await this.ctx.repo.savePageBumperSettings(input)
-        : await this.ctx.repo.saveBumperSettings(input);
-    for (const q of this.ctx.queuedTasks) if (q.mode === mode) q.settings = saved;
-    for (const [id, m] of this.ctx.activeWorkerModes.entries()) {
-      if (m !== mode) continue;
+    const saved = await this.ctx.repo.saveBumperSettings(input);
+    for (const q of this.ctx.queuedTasks) q.settings = saved;
+    for (const id of this.ctx.activeWorkerModes.keys()) {
       const live = this.ctx.activeWorkerSettings.get(id);
       if (live) Object.assign(live, saved);
       void this.ctx.devices
@@ -250,17 +246,6 @@ export class BluestacksService {
     if (saved.bumperSettings.maxConcurrentProfiles !== capped) {
       await this.ctx.repo.saveBumperSettings(
         BumperSettings.parse({ ...saved.bumperSettings, maxConcurrentProfiles: capped }),
-      );
-    }
-    if (
-      this.ctx.repo.savePageBumperSettings &&
-      saved.pageBumperSettings?.maxConcurrentProfiles !== capped
-    ) {
-      await this.ctx.repo.savePageBumperSettings(
-        BumperSettings.parse({
-          ...(saved.pageBumperSettings ?? saved.bumperSettings),
-          maxConcurrentProfiles: capped,
-        }),
       );
     }
     for (const q of this.ctx.queuedTasks)

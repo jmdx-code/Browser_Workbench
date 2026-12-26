@@ -615,8 +615,9 @@ describe('Google Sheets streamlined UX (auth one-step, multi-token auto-save, em
     const bumpDialog = host.querySelector('[role="dialog"][aria-label="顶贴配置"]') as HTMLElement;
     expect(bumpDialog).toBeTruthy();
     expect(bumpDialog.querySelectorAll('input, textarea, select').length).toBe(8);
-    expect(bumpDialog.textContent).toContain('小组贴参数');
-    expect(bumpDialog.textContent).toContain('专页贴参数');
+    expect(bumpDialog.textContent).toContain('小组贴查找方式');
+    expect(bumpDialog.textContent).toContain('专页贴查找方式');
+    expect(bumpDialog.querySelector('[role="tab"]')).toBeNull();
     for (const swLabel of ['留言用完自动移除', '开启声音', '使用长按表情']) {
       expect(bumpDialog.querySelector(`[role="switch"][aria-label="${swLabel}"]`)).toBeTruthy();
     }
@@ -640,19 +641,20 @@ describe('Google Sheets streamlined UX (auth one-step, multi-token auto-save, em
       closeBump?.click();
     });
 
-    // 5. 频率限制 modal opens as a dedicated separate modal with 6 limit inputs + inherited concurrency
+    // 5. 监听频率 modal opens as a dedicated separate modal with 3 polling inputs + inherited concurrency
     const freqBtn = Array.from(host.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '频率限制',
+      (b) => b.textContent?.trim() === '监听频率',
     );
     expect(freqBtn).toBeTruthy();
     await act(async () => {
       freqBtn?.click();
     });
-    const freqDialog = host.querySelector('[role="dialog"][aria-label="频率限制"]') as HTMLElement;
+    const freqDialog = host.querySelector('[role="dialog"][aria-label="监听频率"]') as HTMLElement;
     expect(freqDialog).toBeTruthy();
-    expect(freqDialog.querySelectorAll('input, textarea, select').length).toBe(6);
+    expect(freqDialog.querySelectorAll('input, textarea, select').length).toBe(3);
     expect(freqDialog.textContent).toContain('全局并发上限');
     expect(freqDialog.textContent).not.toContain('评论词库');
+    expect(freqDialog.textContent).not.toContain('每号每日');
   });
 
   it('reuses client grid cache on page switch (0 extra reads) and passes force=true on manual refresh', async () => {

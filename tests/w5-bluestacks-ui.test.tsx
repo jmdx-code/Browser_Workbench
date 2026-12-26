@@ -549,7 +549,8 @@ describe('W5 BlueStacks Renderer UI Suite', () => {
       'button[aria-label="蓝蝶顶贴完毕关窗"]',
     );
     expect(pageBumpSwitch).toBeTruthy();
-    await click(pageBumpSwitch);
+    // Shared bumper setting inherits closeWindowOnFinish=true from group bumper mode
+    expect(pageBumpSwitch?.getAttribute('aria-checked')).toBe('true');
     await click(host.querySelector('[data-finder-id="61501"]'));
     await click(
       [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('运行 (')),
@@ -723,6 +724,28 @@ describe('W5 BlueStacks Renderer UI Suite', () => {
       accountState: 'verification',
       accountName: '',
     });
+    const loginAcc1 = {
+      instanceId: 'bs-1',
+      hasAccount: true,
+      maskedAccount: 'fo***o@example.com',
+      hasPassword: true,
+      hasTotp: false,
+      lastLoginStatus: 'failed' as const,
+      lastLoginError: '账号或密码有误，登录失败',
+      lastAttemptAt: 1000,
+      updatedAt: 1000,
+    };
+    const loginAcc2 = {
+      instanceId: 'bs-2',
+      hasAccount: true,
+      maskedAccount: 'ch***k@example.com',
+      hasPassword: true,
+      hasTotp: true,
+      lastLoginStatus: 'verification' as const,
+      lastLoginError: '触发 Checkpoint',
+      lastAttemptAt: 1000,
+      updatedAt: 1000,
+    };
     const bsState = makeBsState({
       instances: [inst1, inst2],
       config: {
@@ -768,41 +791,21 @@ describe('W5 BlueStacks Renderer UI Suite', () => {
         ],
       },
       loginAccounts: {
-        'bs-1': {
-          instanceId: 'bs-1',
-          hasAccount: true,
-          maskedAccount: 'fo***o@example.com',
-          hasPassword: true,
-          hasTotp: false,
-          lastLoginStatus: 'failed',
-          lastLoginError: '账号或密码有误，登录失败',
-          lastAttemptAt: 1000,
-          updatedAt: 1000,
-        },
-        'bs-2': {
-          instanceId: 'bs-2',
-          hasAccount: true,
-          maskedAccount: 'ch***k@example.com',
-          hasPassword: true,
-          hasTotp: true,
-          lastLoginStatus: 'verification',
-          lastLoginError: '触发 Checkpoint',
-          lastAttemptAt: 1000,
-          updatedAt: 1000,
-        },
+        'bs-1': loginAcc1,
+        'bs-2': loginAcc2,
       },
     });
     vi.mocked(api.bluestacksLoginAccounts).mockResolvedValue({
       items: [
         {
-          ...bsState.loginAccounts!['bs-1']!,
+          ...loginAcc1,
           account: 'foo@example.com',
           password: 'PlainPassword123',
           totpSecret: '',
           lastLoggedInAccount: '',
         },
         {
-          ...bsState.loginAccounts!['bs-2']!,
+          ...loginAcc2,
           account: 'check@example.com',
           password: 'PassCheck99',
           totpSecret: 'JBSWY3DPEHPK3PXP',
@@ -995,13 +998,21 @@ describe('W5 BlueStacks Renderer UI Suite', () => {
       }),
     ]);
 
-    // Config dialog shows APK status warning
+    // Config dialog shows APK, confPath & installDir invalid warnings
     const onChangeCfg = vi.fn();
     await act(async () => {
       root.render(
         <BluestacksSidebarDialogs
           dialog={{ kind: 'config' }}
-          state={bsState}
+          state={makeBsState({
+            ...bsState,
+            config: {
+              ...bsState.config,
+              confReady: false,
+              confPathInvalid: true,
+              installDirInvalid: true,
+            },
+          })}
           selected={new Set()}
           onSelect={() => {}}
           onChange={onChangeCfg}
@@ -1011,5 +1022,84 @@ describe('W5 BlueStacks Renderer UI Suite', () => {
     });
     expect(document.body.textContent).toContain('FB Lite APK 路径无效');
     expect(document.body.textContent).toContain('当前配置的 FB Lite APK 路径不存在');
+    expect(document.body.textContent).toContain('bluestacks.conf 路径无效');
+    expect(document.body.textContent).toContain('BlueStacks 安装目录无效');
+  });
+
+  it('BluestacksSidebar renders missing-conf warning and legacy synthetic IP cleanup banners', async () => {
+    const legacyRows: BluestacksInstance[] = [
+      makeBsInstance(1, {
+        id: 'syn-1',
+        instanceKey: '127.0.0.1:5815',
+        displayName: '127.0.0.1:5815',
+        online: false,
+        accountName: '',
+      }),
+      makeBsInstance(2, {
+        id: 'syn-2',
+        instanceKey: '127.0.0.1:5935',
+        displayName: '127.0.0.1:5935',
+        online: false,
+        accountName: '',
+      }),
+      makeBsInstance(3, {
+        id: 'real-3',
+        instanceKey: 'Pie64_3',
+        displayName: 'Normal 3',
+        online: false,
+      }),
+    ];
+
+    // Case 1: confReady === false -> shows conf missing banner with 配置路径 button
+    await act(async () =>
+      root.render(
+        <BluestacksSidebar
+          state={makeBsState({
+            instances: legacyRows,
+            config: {
+              installDir: null,
+              confPath: null,
+              detectedInstallDir: null,
+              detectedConfPath: null,
+              adbReady: true,
+              playerReady: true,
+              confReady: false,
+            },
+          })}
+          onChange={() => {}}
+          selected={new Set()}
+          onSelect={() => {}}
+          onError={() => {}}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain('bluestacks.conf 未定位（2 项临时 IP）');
+    expect(host.textContent).toContain('配置路径');
+
+    // Case 2: confReady === true -> shows legacy IP cleanup banner with 一键清理 button
+    await act(async () =>
+      root.render(
+        <BluestacksSidebar
+          state={makeBsState({
+            instances: legacyRows,
+            config: {
+              installDir: 'C:\\Program Files\\BlueStacks_nxt',
+              confPath: 'D:\\BlueStacks_nxt\\bluestacks.conf',
+              detectedInstallDir: null,
+              detectedConfPath: null,
+              adbReady: true,
+              playerReady: true,
+              confReady: true,
+            },
+          })}
+          onChange={() => {}}
+          selected={new Set()}
+          onSelect={() => {}}
+          onError={() => {}}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain('存在 2 条旧版 IP 端口记录');
+    expect(host.textContent).toContain('一键清理');
   });
 });

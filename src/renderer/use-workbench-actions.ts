@@ -350,9 +350,24 @@ export function useWorkbenchActions(p: {
           return `已停止蓝蝶窗口 ${c.targetName}`;
         });
       }
+      if (c.stopKind === 'google-sheets-device') {
+        return void mutate(async () => {
+          setGoogleSheets(await api.googleSheetsStopProfiles([c.targetId]));
+          return `已停止 ${c.targetName} 的云表执行`;
+        });
+      }
       stopProfilesUnified([], [c.targetId]);
     },
-    [mutate, setAutoScheduler, setBluestacks, stopProfilesUnified],
+    [mutate, setAutoScheduler, setBluestacks, setGoogleSheets, stopProfilesUnified],
+  );
+  const handleStopGoogleSheetsLink = useCallback(
+    (linkId: string, title?: string) =>
+      void mutate(async () => {
+        await api.googleSheetsStopLink(linkId);
+        mods.refreshGoogleSheets();
+        return `已发送停止整表任务指令${title ? `（${title}）` : ''}`;
+      }),
+    [mods, mutate],
   );
   const handleStopAllCards = useCallback(
     () =>
@@ -361,6 +376,21 @@ export function useWorkbenchActions(p: {
           c.stopKind === 'plan' && c.planTarget ? [c.planTarget] : [],
         );
         const modIds = liveRunCards.filter((c) => c.stopKind === 'module').map((c) => c.targetId);
+        const gsProfileIds = [
+          ...new Set(
+            liveRunCards
+              .filter((c) => c.stopKind === 'google-sheets-device' && c.state !== 'queued')
+              .map((c) => c.targetId)
+              .filter(Boolean),
+          ),
+        ];
+        const gsLinkIds = [
+          ...new Set(
+            liveRunCards.flatMap((c) =>
+              c.stopKind === 'google-sheets-device' && c.linkId ? [c.linkId] : [],
+            ),
+          ),
+        ];
         if (plans.length) await tasks.command({ command: 'stop', plans });
         if (modIds.length) await stopModules(modIds);
         for (const runId of new Set(
@@ -375,9 +405,25 @@ export function useWorkbenchActions(p: {
           ),
         ))
           setBluestacks(await api.bluestacksAction(act, {}));
+        if (gsProfileIds.length) {
+          setGoogleSheets(await api.googleSheetsStopProfiles(gsProfileIds));
+        }
+        for (const linkId of gsLinkIds) {
+          await api.googleSheetsStopLink(linkId);
+        }
+        if (gsLinkIds.length) mods.refreshGoogleSheets();
         return '已发送全部停止指令';
       }),
-    [liveRunCards, mutate, setAutoScheduler, setBluestacks, stopModules, tasks],
+    [
+      liveRunCards,
+      mods,
+      mutate,
+      setAutoScheduler,
+      setBluestacks,
+      setGoogleSheets,
+      stopModules,
+      tasks,
+    ],
   );
   return {
     checkProfiles,
@@ -385,6 +431,7 @@ export function useWorkbenchActions(p: {
     stopProfilesUnified,
     handleSaveGlobalConcurrency,
     handleStopCard,
+    handleStopGoogleSheetsLink,
     handleStopAllCards,
   };
 }

@@ -978,15 +978,12 @@ for (const mode of ['group-bumper', 'page-bumper'] as const) {
           (b) => b.textContent?.trim() === '保存',
         ) ?? null,
       );
-      expect(api.bumperAction).toHaveBeenCalledWith(
-        mode === 'page-bumper' ? 'page-comments' : 'comments',
-        {
-          texts: dirty ? ['used comment', 'new edit'] : [],
-          scope: mode === 'page-bumper' ? 'page' : 'group',
-          consumeCommentOnUse: true,
-          baseComments: dirty ? [{ id, text: 'used comment' }] : [],
-        },
-      );
+      expect(api.bumperAction).toHaveBeenCalledWith('comments', {
+        texts: dirty ? ['used comment', 'new edit'] : [],
+        scope: 'group',
+        consumeCommentOnUse: true,
+        baseComments: dirty ? [{ id, text: 'used comment' }] : [],
+      });
     });
   }
 }
@@ -1266,7 +1263,8 @@ it('GroupBumperPage supports ID-only paste without name and collapses low-freque
   await click(host.querySelector('button[aria-label="高级参数"]'));
   const groups = document.querySelectorAll('.bumper-advanced-panel .bumper-advanced-group');
   expect(groups.length).toBe(2);
-  expect(groups[0]?.querySelector('input[aria-label="dailyMaxLikesPerAccount"]')).toBeTruthy();
+  expect(groups[0]?.querySelector('input[aria-label="dailyMaxLikesPerAccount"]')).toBeNull();
+  expect(document.body.textContent).toContain('风控限额');
   expect(
     groups[0]?.querySelector<HTMLInputElement>('input[aria-label="maxLikesPerPost"]')?.value,
   ).toBe('50');
@@ -2016,9 +2014,9 @@ it('BlueStacks Page Bumper renders nav rail item, single-column Page UI, and dis
   expect(startBtn).toBeTruthy();
   expect((startBtn as HTMLButtonElement | undefined)?.disabled).toBe(false);
 
-  // Modify maxPostsPerPage and verify page-settings action
+  // Modify maxPostsPerPage and verify unified settings action
   const scanInput = host.querySelector<HTMLInputElement>('input[aria-label="maxPostsPerPage"]');
-  expect(scanInput?.value).toBe('5');
+  expect(scanInput?.value).toBe('3');
   await act(async () => {
     if (scanInput) {
       scanInput.focus();
@@ -2032,7 +2030,7 @@ it('BlueStacks Page Bumper renders nav rail item, single-column Page UI, and dis
     }
   });
   expect(api.bluestacksAction).toHaveBeenCalledWith(
-    'page-settings',
+    'settings',
     expect.objectContaining({ maxPostsPerPage: 6 }),
   );
 
@@ -2198,13 +2196,13 @@ it('FeatureNavRail organizes 3 condensed groups (8 items total with unified 云�
     ),
   );
 
-  // Verify 3-group condensed 8-item visual order
+  // Verify 3-group condensed 9-item visual order (插件工具箱 moved out to bottom-left launcher icon)
   const groupTitles = [...host.querySelectorAll('.nav-rail-group-title-text')].map(
     (el) => el.textContent,
   );
   expect(groupTitles).toEqual(['调度与监控', '核心功能', '云表协同']);
 
-  // Verify condensed 9-item labels inside groups
+  // Verify condensed 9-item labels inside main software groups
   const itemLabels = [...host.querySelectorAll('.nav-rail-label')].map((el) => el.textContent);
   expect(itemLabels).toEqual([
     '定时排班',
@@ -2227,7 +2225,8 @@ it('FeatureNavRail organizes 3 condensed groups (8 items total with unified 云�
   expect(sheetsGroupBtn?.textContent).toContain('2运行');
   expect(host.querySelectorAll('.nav-rail-item')).toHaveLength(8);
 
-  // Re-mount should remember folded group
+  // Verify bottom-left toolbox launcher icon renders and triggers callback cleanly
+  let toolboxClicks = 0;
   await act(async () => root.render(<div />));
   await act(async () =>
     root.render(
@@ -2235,10 +2234,20 @@ it('FeatureNavRail organizes 3 condensed groups (8 items total with unified 云�
         activeModule="active-accounts"
         items={projection.navItems}
         onSelectModule={() => {}}
+        onOpenToolbox={() => {
+          toolboxClicks += 1;
+        }}
+        toolboxRunningCount={1}
       />,
     ),
   );
   expect(host.querySelectorAll('.nav-rail-item')).toHaveLength(8);
+  const launcherBtn = host.querySelector(
+    '[data-testid="toolbox-launcher-btn"]',
+  ) as HTMLButtonElement | null;
+  expect(launcherBtn).not.toBeNull();
+  await click(launcherBtn);
+  expect(toolboxClicks).toBe(1);
   window.localStorage.removeItem('workbench.nav-rail-closed-groups.v1');
 });
 

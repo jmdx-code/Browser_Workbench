@@ -38,13 +38,14 @@ import { UiSwitch } from './ui/primitives.js';
 export { normalizeBumperSettings };
 const blank = blankBumperRow;
 const IDLE_STATUS = IDLE_BUMPER_STATUS;
-const bsBumperCloseKey = (pageMode: boolean) =>
-  pageMode
-    ? 'wb.bluestacksPageBumper.closeWindowOnFinish'
-    : 'wb.bluestacksGroupBumper.closeWindowOnFinish';
+const bsBumperCloseKey = (_pageMode: boolean) => 'wb.bluestacksGroupBumper.closeWindowOnFinish';
 function readStoredBsBumperClose(pageMode: boolean, s: BumperSettings | null): boolean {
   try {
-    const raw = window.localStorage.getItem(bsBumperCloseKey(pageMode));
+    const raw =
+      window.localStorage.getItem(bsBumperCloseKey(pageMode)) ??
+      (pageMode
+        ? window.localStorage.getItem('wb.bluestacksPageBumper.closeWindowOnFinish')
+        : null);
     if (raw === '1' || raw === '0') return raw === '1';
   } catch {}
   const fromServer = (s as BumperSettingsWithClose | null)?.closeBrowserOnFinish;
@@ -72,6 +73,7 @@ type BumperPageProps = {
   onQuickSchedule?: ((seed: QuickScheduleSeed) => void) | undefined;
   onOpenRecords?: (() => void) | undefined;
   onOpenLiveRuns?: (() => void) | undefined;
+  onOpenRiskLimits?: ((carrier: 'browser' | 'bluestacks') => void) | undefined;
 };
 export function GroupBumperPage(p: BumperPageProps) {
   const {
@@ -104,19 +106,9 @@ export function GroupBumperPage(p: BumperPageProps) {
     state?.statusText,
   );
   const effectiveStateSettings =
-    pick(
-      bluestacksState?.pageBumperSettings,
-      bluestacksState?.bumperSettings,
-      state?.pageSettings,
-      state?.settings,
-    ) ??
-    state?.pageSettings ??
-    state?.settings ??
-    null;
-  const [settingsActionName, commentsActionName] = pageMode
-    ? ['page-settings', 'page-comments']
-    : ['settings', 'comments'];
-  const effectiveComments = pageMode ? (state?.pageComments ?? []) : (state?.comments ?? []);
+    (bsMode ? bluestacksState?.bumperSettings : state?.settings) ?? state?.settings ?? null;
+  const [settingsActionName, commentsActionName] = ['settings', 'comments'] as const;
+  const effectiveComments = state?.comments ?? [];
   const effectiveTotal =
     pick(bluestacksState?.pageTotal, bluestacksState?.total, state?.pageTotal, state?.total) ??
     state?.total ??
@@ -486,6 +478,11 @@ export function GroupBumperPage(p: BumperPageProps) {
                 bsMode={bsMode}
                 pageMode={pageMode}
                 onUpdate={updateSetting}
+                onOpenRiskLimits={
+                  p.onOpenRiskLimits
+                    ? () => p.onOpenRiskLimits?.(bsMode ? 'bluestacks' : 'browser')
+                    : undefined
+                }
               />
             )}
             {bsMode && (
@@ -725,7 +722,7 @@ export function GroupBumperPage(p: BumperPageProps) {
                 .split(/\r?\n/)
                 .map((s) => s.trim())
                 .filter(Boolean),
-              scope: pageMode ? 'page' : 'group',
+              scope: 'group',
               ...(bsMode ? {} : { consumeCommentOnUse: consume }),
               baseComments: commentBaseRef.current,
             }).then(async (next) => {

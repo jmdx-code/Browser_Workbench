@@ -127,7 +127,8 @@ export async function waitForSubmitGraphqlConfirmation(
   friendlyName: string,
   parseBody: (body: string, res: Response) => { postId: string | null; error: string | null },
 ): Promise<string> {
-  const page: Page = lease.page;
+  const getPage = (): Page => lease.page;
+  let attachedPage: Page = getPage();
   let resolvedPostId: string | null = null,
     rejectedError: string | null = null;
   const pending = new Set<Promise<void>>();
@@ -149,16 +150,22 @@ export async function waitForSubmitGraphqlConfirmation(
     pending.add(task);
     void task.finally(() => pending.delete(task));
   };
-  page.on('response', onResponse);
+  attachedPage.on('response', onResponse);
   let submitDispatched = false;
   try {
     submitDispatched = true;
     await clickSubmit();
     for (const deadline = Date.now() + 120_000; Date.now() < deadline;) {
       lease.guard();
+      const livePage = getPage();
+      if (livePage !== attachedPage) {
+        attachedPage.off('response', onResponse);
+        attachedPage = livePage;
+        attachedPage.on('response', onResponse);
+      }
       if (resolvedPostId) return resolvedPostId;
       if (rejectedError) throw Error(rejectedError);
-      const abnormal = classifyFacebookAbnormalUrl(page.url());
+      const abnormal = classifyFacebookAbnormalUrl(livePage.url());
       if (abnormal) throw Error(abnormal);
       await sleepAbortable(300, lease.signal);
     }
@@ -180,6 +187,6 @@ export async function waitForSubmitGraphqlConfirmation(
     }
     throw err;
   } finally {
-    page.off('response', onResponse);
+    attachedPage.off('response', onResponse);
   }
 }

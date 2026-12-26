@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { isLocalAvatar } from '../../shared/group-bumper.js';
+import { parseSafeRemoteHttpUrl } from '../../shared/url-safety.js';
 import { attachChildJsonlReader } from '../bluestacks-win32.js';
 import { clampCrop, getCanonicalFrame, type RectBounds } from './vision-xml.js';
 const WINRT_OCR_POWERSHELL_SCRIPT = `
@@ -430,9 +431,22 @@ async function getReferenceAvatarVariants(referenceUrl: string): Promise<Float32
       if (!b64) return null;
       inputBuffer = Buffer.from(b64, 'base64');
     } else if (referenceUrl.startsWith('https://') || referenceUrl.startsWith('http://')) {
-      const res = await fetch(referenceUrl, { signal: AbortSignal.timeout(5000) });
+      const safeRef = parseSafeRemoteHttpUrl(referenceUrl);
+      if (!safeRef) return null;
+      const res = await fetch(safeRef.href, { signal: AbortSignal.timeout(5000) });
+      if (res.url && !parseSafeRemoteHttpUrl(res.url)) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
       if (!res.ok) return null;
-      inputBuffer = Buffer.from(await res.arrayBuffer());
+      const declaredLen = Number(res.headers.get('content-length') ?? 0);
+      if (Number.isFinite(declaredLen) && declaredLen > 5 * 1024 * 1024) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const rawBuf = Buffer.from(await res.arrayBuffer());
+      if (rawBuf.byteLength === 0 || rawBuf.byteLength > 5 * 1024 * 1024) return null;
+      inputBuffer = rawBuf;
     } else return null;
     const { createCanvas, loadImage } = await import('@napi-rs/canvas');
     const img = await loadImage(inputBuffer);
@@ -508,4 +522,136 @@ export async function compareAvatarToRegion(
     if (sim > best) best = sim;
   }
   return best;
+}
+function extractMediaGridVector(rgba: Uint8ClampedArray): Float32Array | null {
+  if (rgba.length < 24 * 24 * 4) return null;
+  const out = new Float32Array(24 * 24 * 3);
+  let p = 0;
+  for (let i = 0; i < 24 * 24 * 4; i += 4) {
+    out[p++] = (rgba[i] ?? 0) / 255;
+    out[p++] = (rgba[i + 1] ?? 0) / 255;
+    out[p++] = (rgba[i + 2] ?? 0) / 255;
+  }
+  return out;
+}
+/** Extracts multi-crop 24x24 RGB visual variants from an image buffer or cropped screen region. */
+export async function extractMediaVisualVariants(
+  input: Buffer | { png: Buffer; bounds: RectBounds },
+): Promise<Float32Array[] | null> {
+  try {
+    const { createCanvas, loadImage } = await import('@napi-rs/canvas');
+    const c = createCanvas(24, 24);
+    const ctx = c.getContext('2d');
+    const variants: Float32Array[] = [];
+    if (Buffer.isBuffer(input)) {
+      const img = await loadImage(input);
+      if (!img.width || !img.height) return null;
+      for (const cropFrac of [1.0, 0.88, 0.78]) {
+        const sw = img.width * cropFrac,
+          sh = img.height * cropFrac;
+        ctx.clearRect(0, 0, 24, 24);
+        ctx.drawImage(img, (img.width - sw) / 2, (img.height - sh) / 2, sw, sh, 0, 0, 24, 24);
+        const vec = extractMediaGridVector(ctx.getImageData(0, 0, 24, 24).data);
+        if (vec) variants.push(vec);
+      }
+      const aspect = Math.max(img.width / img.height, img.height / img.width);
+      if (aspect > 1.15) {
+        const baseSide = Math.min(img.width, img.height);
+        for (const cropFrac of [1.0, 0.88, 0.78]) {
+          const side = baseSide * cropFrac;
+          ctx.clearRect(0, 0, 24, 24);
+          ctx.drawImage(
+            img,
+            (img.width - side) / 2,
+            (img.height - side) / 2,
+            side,
+            side,
+            0,
+            0,
+            24,
+            24,
+          );
+          const vec = extractMediaGridVector(ctx.getImageData(0, 0, 24, 24).data);
+          if (vec) variants.push(vec);
+        }
+      }
+      return variants.length > 0 ? variants : null;
+    }
+    const frame = await getCanonicalFrame(input.png);
+    const crop = frame
+      ? clampCrop(input.bounds.x1, input.bounds.y1, input.bounds.w, input.bounds.h, 16)
+      : null;
+    if (!frame || !crop) return null;
+    for (const cropFrac of [1.0, 0.88, 0.78]) {
+      const sw = crop.width * cropFrac,
+        sh = crop.height * cropFrac;
+      ctx.clearRect(0, 0, 24, 24);
+      ctx.drawImage(
+        frame.canvas,
+        crop.left + (crop.width - sw) / 2,
+        crop.top + (crop.height - sh) / 2,
+        sw,
+        sh,
+        0,
+        0,
+        24,
+        24,
+      );
+      const vec = extractMediaGridVector(ctx.getImageData(0, 0, 24, 24).data);
+      if (vec) variants.push(vec);
+    }
+    return variants.length > 0 ? variants : null;
+  } catch {
+    return null;
+  }
+}
+/** Compares precomputed reference media variants against a target screenshot region (0..1). */
+export async function comparePostMediaSimilarity(
+  refVariants: ReadonlyArray<Float32Array> | null,
+  targetPng: Buffer,
+  targetBounds: RectBounds,
+): Promise<number> {
+  if (!refVariants || refVariants.length === 0) return 0;
+  const targetVariants = await extractMediaVisualVariants({ png: targetPng, bounds: targetBounds });
+  if (!targetVariants || targetVariants.length === 0) return 0;
+  let best = 0;
+  for (const refVec of refVariants) {
+    for (const tgtVec of targetVariants) {
+      const sim = hybridAvatarVectorSimilarity(tgtVec, refVec);
+      if (sim > best) best = sim;
+    }
+  }
+  return best;
+}
+const normalizePostCompareText = (raw: string): string =>
+  raw
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .trim();
+/** Computes normalized 0..1 similarity between an expected post caption and observed text. */
+export function computePostTextSimilarity(expectedCaption: string, observedText: string): number {
+  const exp = normalizePostCompareText(expectedCaption);
+  const obs = normalizePostCompareText(observedText);
+  if (!exp || !obs) return 0;
+  if (exp === obs) return 1;
+  if (exp.length >= 4 && obs.includes(exp)) {
+    return Math.max(0.92, Math.min(1, exp.length / obs.length));
+  }
+  if (obs.length >= 4 && exp.includes(obs) && (obs.length >= 6 || obs.length / exp.length >= 0.4)) {
+    return Math.max(0.9, Math.min(1, obs.length / exp.length));
+  }
+  if (exp.length < 2 || obs.length < 2) return 0;
+  const bigrams = (str: string) => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < str.length - 1; i++) {
+      const bg = str.slice(i, i + 2);
+      map.set(bg, (map.get(bg) ?? 0) + 1);
+    }
+    return map;
+  };
+  const ba = bigrams(exp),
+    bb = bigrams(obs);
+  let overlap = 0;
+  for (const [k, count] of ba) overlap += Math.min(count, bb.get(k) ?? 0);
+  return (2 * overlap) / (exp.length + obs.length - 2);
 }

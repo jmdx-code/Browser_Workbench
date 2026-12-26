@@ -392,8 +392,14 @@ export class ExtensionKernelChannel implements KernelChannelRpcHost {
       }
       const business = await businessDrain,
         released = await releaseWork,
-        stopResult = await stopped,
-        stoppedEvidence: KernelStopEvidence = stopResult.completed
+        stopResult = await stopped;
+      if (detach && this.access === 'agent-browser') {
+        await withBoundedWait(
+          this.backend?.cleanupAgentTabsOnStop?.() ?? Promise.resolve(),
+          stopMs,
+        ).catch(() => {});
+      }
+      const stoppedEvidence: KernelStopEvidence = stopResult.completed
           ? stopResult.value
           : { requestId, state: 'unconfirmed', unresolvedMethods: ['KernelExecutor.stop'] },
         unresolved = new Set<string>(stoppedEvidence.unresolvedMethods);

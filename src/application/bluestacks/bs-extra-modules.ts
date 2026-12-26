@@ -1,4 +1,5 @@
 import { ProductError, failError } from '../../domain/workspace.js';
+import { formatReadableErrorReason } from '../../shared/automation-errors.js';
 import {
   StartBluestacksActiveInput,
   StartBluestacksInviterInput,
@@ -31,6 +32,7 @@ import {
   getDiscoverySnapshot,
   guardInstanceRiskQuota,
   hasExtraExecution,
+  hasProtectedAbnormalStatus,
   invalidateDiscoveryCache,
   isInstanceConflictingWorker,
   isProfileRunning,
@@ -69,7 +71,7 @@ export const recordBsPosterTargetFailure = (
     ...(extra?.pageId !== undefined ? { pageId: extra.pageId } : {}),
     ...(extra?.pageName !== undefined ? { pageName: extra.pageName } : {}),
     captionPreview: formatPosterCaptionPreview(info.material.caption),
-    errorReason: info.reason.slice(0, 120),
+    errorReason: info.reason,
   });
 export async function prepareBsPosterMaterials(
   ctx: BluestacksServiceContext,
@@ -198,6 +200,13 @@ export function createBsActiveCallbacks(
       return { allowed: !blocked, reason: blocked };
     },
     recordPostResult: async (entry) => {
+      const rawErr = entry.errorReason ?? '';
+      if (
+        entry.status === 'failed' &&
+        /RISK_LIMIT_REACHED|已达.*上限|TASK_STOPPED|已手动停止/i.test(rawErr)
+      ) {
+        return;
+      }
       await ignoreError(
         ctx.postBumpRecords?.insert({
           recordType: 'post',
@@ -209,7 +218,7 @@ export function createBsActiveCallbacks(
           groupId: entry.isStory ? '__story__' : '__page_timeline__',
           groupName: entry.isStory ? '个人/专页快拍' : '个人/专页时间线',
           captionPreview: entry.captionPreview,
-          errorReason: entry.errorReason ?? '',
+          errorReason: entry.status === 'failed' ? formatReadableErrorReason(rawErr, 120) : rawErr,
         }),
       );
     },
@@ -328,13 +337,16 @@ async function runExtraConcurrentBatch(
           carrier: 'bluestacks',
           status: 'failed',
           profileId: id,
-          errorReason: rawMsg.slice(0, 120),
+          errorReason: rawMsg,
         });
-      await saveLastStatusSafe(
-        ctx,
-        id,
-        riskReason ?? (stopped ? '上次已停止' : `上次异常 · ${rawMsg.slice(0, 80)}`),
-      );
+      const existingInst = await Promise.resolve(ctx.repo.getInstance(id)).catch(() => null);
+      if (!(stopped && hasProtectedAbnormalStatus(existingInst))) {
+        await saveLastStatusSafe(
+          ctx,
+          id,
+          riskReason ?? (stopped ? '上次已停止' : `上次异常 · ${rawMsg.slice(0, 80)}`),
+        );
+      }
     } finally {
       try {
         if (ctx.extraWorkers.get(id)?.controller === ctrl) ctx.extraWorkers.delete(id);
@@ -866,8 +878,11 @@ export async function closeInstanceForce(
   if (isProfileRunning(ctx, instanceId))
     await stopAllForInstances(ctx, [instanceId]).catch(() => {});
   await withTrackedDeviceOp(ctx, ctx.closingIds, instanceId, async () => {
+    const inst = await Promise.resolve(ctx.repo.getInstance(instanceId)).catch(() => null);
     await ctx.devices.closeInstance(instanceId);
-    await saveLastStatusSafe(ctx, instanceId, '排班结束已自动关闭');
+    if (!hasProtectedAbnormalStatus(inst)) {
+      await saveLastStatusSafe(ctx, instanceId, '排班结束已自动关闭');
+    }
     deleteAllBsStats(ctx, instanceId);
   });
 }

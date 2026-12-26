@@ -1,5 +1,10 @@
 import { ProductError } from '../../domain/workspace.js';
+import {
+  formatReadableErrorReason,
+  normalizeAutomationError,
+} from '../../shared/automation-errors.js';
 import { bluestacksDisplayTitle } from '../../shared/bluestacks.js';
+import { profileDisplayName } from '../../shared/contracts.js';
 import {
   inferBumperSourceMode,
   isDirectFacebookPostUrl,
@@ -7,6 +12,8 @@ import {
   resolveEffectiveInstanceIds,
   resolveRecordColumns,
   type GoogleSheetLink,
+  type GoogleSheetsActiveStep,
+  type GoogleSheetsQueuedJob,
   type PostRecordsSheetConfig,
 } from '../../shared/google-sheets.js';
 import type {
@@ -31,7 +38,9 @@ import {
   resolveBoundBluestacksInstances,
   resolveBoundBumperProfiles,
   runSerializedRecordWrite,
+  setQueuedJobsForLink,
   tryClaimProfile,
+  updateActiveProfileTelemetry,
   type GoogleSheetsContext,
 } from './gs-context-and-library.js';
 import {
@@ -48,6 +57,41 @@ type PendingBumpEntry = {
   rowNumber: number;
   record: SheetRecordPostPortRecord;
 };
+const POST_UNAVAILABLE_RE = /content_unavailable|无法查看|不可用|已删除/i;
+const WORKER_NAV_SKIP_RE = /no_action_bar|home_tab_bar/i;
+const SKIP_IGNORE_RE = /日限额|操作上限|单号顶贴上限|单帖顶贴上限/i;
+/** Tracks post-level unavailability confirmations (2+ workers -> 6h global cooldown) and per-worker skip backoff (30m -> 2h). */
+export function recordPostSkipCooldown(
+  ctx: GoogleSheetsContext,
+  linkId: string,
+  workerId: string,
+  postCode: string,
+  reason: string,
+): { globalCooled: boolean; workerCooldownMs: number; isNavBarFailure: boolean } {
+  const r = reason.trim();
+  if (!postCode.trim() || !r || SKIP_IGNORE_RE.test(r)) {
+    return { globalCooled: false, workerCooldownMs: 0, isNavBarFailure: false };
+  }
+  const now = ctx.nowFn();
+  if (POST_UNAVAILABLE_RE.test(r)) {
+    const key = `${linkId}:${postCode}`;
+    let entry = ctx.unavailablePostConfirmations.get(key);
+    if (!entry) {
+      entry = { workers: new Set<string>(), cooledUntil: 0 };
+      ctx.unavailablePostConfirmations.set(key, entry);
+    }
+    entry.workers.add(workerId);
+    const globalCooled = entry.workers.size >= 2;
+    if (globalCooled) entry.cooledUntil = now + 6 * 3_600_000;
+    return { globalCooled, workerCooldownMs: 0, isNavBarFailure: false };
+  }
+  const wKey = `${workerId}:${postCode}`;
+  const prev = ctx.workerPostSkipCooldown.get(wKey);
+  const nextCount = (prev?.count ?? 0) + 1;
+  const workerCooldownMs = nextCount >= 2 ? 2 * 3_600_000 : 30 * 60_000;
+  ctx.workerPostSkipCooldown.set(wKey, { count: nextCount, until: now + workerCooldownMs });
+  return { globalCooled: false, workerCooldownMs, isNavBarFailure: WORKER_NAV_SKIP_RE.test(r) };
+}
 function createBumpWritebackManager(
   ctx: GoogleSheetsContext,
   activeLink: GoogleSheetLink,
@@ -125,7 +169,9 @@ export async function runRecordsPoll(
       for (const row of grid.rows) {
         if (row.isHintRow) continue;
         const { postUrl, postId, postCode } = resolveRecordRowIdentity(row, cols);
-        if (!postUrl.startsWith('http')) continue;
+        const hasExplicitCode =
+          cols.postCode >= 0 && Boolean((row.displayValues[cols.postCode] ?? '').trim());
+        if (!postUrl.startsWith('http') && (!hasExplicitCode || !postCode)) continue;
         const existing = knownByCode.get(postCode) ?? null;
         const rawCnt =
           cols.machineColumn >= 0 ? (row.displayValues[cols.machineColumn] ?? '').trim() : '';
@@ -146,13 +192,16 @@ export async function runRecordsPoll(
         if (record.localBumpedCount > sheetMachineCount)
           reconcileBumpCells.push({ postCode, postUrl, value: String(record.localBumpedCount) });
         if (!isDirectFacebookPostUrl(postUrl)) continue;
+        const now = ctx.nowFn();
+        const unavail = ctx.unavailablePostConfirmations.get(`${activeLink.id}:${postCode}`);
+        if (unavail && unavail.cooledUntil > now) continue;
         const postKind = inferBumperSourceMode({
           groupId: record.groupId,
           pageId: record.pageId,
           postUrl,
         });
-        const effSettings = postKind === 'page' ? cfg.pageBumperSettings : cfg.bumperSettings;
-        const ageHours = record.postedAtMs ? (ctx.nowFn() - record.postedAtMs) / 3_600_000 : 0;
+        const effSettings = cfg.bumperSettings;
+        const ageHours = record.postedAtMs ? (now - record.postedAtMs) / 3_600_000 : 0;
         if (
           ageHours <= Math.max(1, effSettings.maxPostAgeHours) &&
           record.localBumpedCount < effSettings.maxLikesPerPost
@@ -245,31 +294,22 @@ export async function runRecordsPoll(
           return {
             enabled,
             settings: liveCfg.bumperSettings,
-            pageSettings: liveCfg.pageBumperSettings,
             groupBumpMode: liveCfg.groupBumpMode,
             groupFallbackToDirect: liveCfg.groupFallbackToDirect,
             pageBumpMode: liveCfg.pageBumpMode,
             pageFallbackToDirect: liveCfg.pageFallbackToDirect,
             commentPool: [...liveCfg.commentPool],
-            pageCommentPool: liveCfg.useSeparatePageComments
-              ? [...liveCfg.pageCommentPool]
-              : [...liveCfg.commentPool],
-            useSeparatePageComments: liveCfg.useSeparatePageComments,
-            isPostStillNeeded: async (postCode, postKind) => {
+            isPostStillNeeded: async (postCode) => {
               if (!postCode) return true;
               const freshRec = await Promise.resolve(
                 ctx.repo.getRecordPost(activeLink.id, postCode),
               ).catch(() => null);
               if (!freshRec) return true;
-              const maxLikes =
-                postKind === 'page'
-                  ? liveCfg.pageBumperSettings.maxLikesPerPost
-                  : liveCfg.bumperSettings.maxLikesPerPost;
-              return freshRec.localBumpedCount < maxLikes;
+              return freshRec.localBumpedCount < liveCfg.bumperSettings.maxLikesPerPost;
             },
           };
         };
-        const consumeGroupComment = async (usedComment: string): Promise<void> => {
+        const consumeComment = async (usedComment: string): Promise<void> => {
           if (!usedComment) return;
           await runSerializedRecordWrite(ctx, `${activeLink.id}:comment-pool`, async () => {
             const { recordsConfig: liveCfg } = await readLatestLinkState();
@@ -281,26 +321,6 @@ export async function runRecordsPoll(
               await ctx.repo.updateLink({
                 id: activeLink.id,
                 recordsConfig: { commentPool: nextPool },
-              });
-            }
-          });
-        };
-        const consumePageComment = async (usedComment: string): Promise<void> => {
-          if (!usedComment) return;
-          const { recordsConfig: preCfg } = await readLatestLinkState();
-          if (!preCfg.useSeparatePageComments) return consumeGroupComment(usedComment);
-          if (!preCfg.pageBumperSettings.consumeCommentOnUse) return;
-          await runSerializedRecordWrite(ctx, `${activeLink.id}:page-comment-pool`, async () => {
-            const { recordsConfig: liveCfg } = await readLatestLinkState();
-            if (!liveCfg.useSeparatePageComments || !liveCfg.pageBumperSettings.consumeCommentOnUse)
-              return;
-            const livePool = [...liveCfg.pageCommentPool];
-            const idx = livePool.indexOf(usedComment);
-            if (idx >= 0) {
-              const nextPool = [...livePool.slice(0, idx), ...livePool.slice(idx + 1)];
-              await ctx.repo.updateLink({
-                id: activeLink.id,
-                recordsConfig: { pageCommentPool: nextPool },
               });
             }
           });
@@ -338,10 +358,24 @@ export async function runRecordsPoll(
             });
           });
         const poolPromises: Promise<void>[] = [];
+        const queuedJobsById = new Map<string, GoogleSheetsQueuedJob>();
+        const syncRecordsQueuedJobs = () =>
+          setQueuedJobsForLink(ctx, activeLink.id, [...queuedJobsById.values()]);
+        const makeBumpSteps = (
+          s1: GoogleSheetsActiveStep['status'],
+          s2: GoogleSheetsActiveStep['status'],
+          s3: GoogleSheetsActiveStep['status'],
+          bumpLabel = '执行顶贴',
+        ): GoogleSheetsActiveStep[] => [
+          { label: '设备就绪', status: s1 },
+          { label: bumpLabel, status: s2 },
+          { label: '回写表格计数', status: s3 },
+        ];
         const enqueueCarrierPool = <T extends { id: string }>(
           items: readonly T[],
           carrierKind: 'browser' | 'bluestacks',
           prepStatus: string,
+          describeItem: (item: T) => { deviceLabel: string; accountName?: string },
           execute: (
             item: T,
             todo: PendingBumpEntry[],
@@ -353,6 +387,22 @@ export async function runRecordsPoll(
           onOfflineClose: (item: T) => Promise<void>,
         ) => {
           const pool = workboard.createPool(items, (item) => item.id);
+          for (const item of items) {
+            const desc = describeItem(item);
+            queuedJobsById.set(item.id, {
+              id: `rec:${activeLink.id}:${item.id}`,
+              linkId: activeLink.id,
+              kind: 'post_records',
+              title: activeLink.title,
+              carrier: carrierKind === 'bluestacks' ? 'bluestacks' : 'chrome',
+              targetId: item.id,
+              deviceLabel: desc.deviceLabel,
+              accountName: desc.accountName,
+              status: '排队等待顶贴槽位',
+              progress: `0/${pendingBumpPosts.length} 贴`,
+            });
+          }
+          syncRecordsQueuedJobs();
           let latestLiveCfg: PostRecordsSheetConfig = cfg;
           let liveDisabled = false;
           let activeWorkers = 0;
@@ -392,6 +442,8 @@ export async function runRecordsPoll(
                         return;
                       const item = pool.claimNext();
                       if (!item) return;
+                      queuedJobsById.delete(item.id);
+                      syncRecordsQueuedJobs();
                       const { enabled: liveEnabled, recordsConfig: liveCfg } =
                         await readLatestLinkState();
                       latestLiveCfg = liveCfg;
@@ -400,21 +452,33 @@ export async function runRecordsPoll(
                         return;
                       }
                       pumpPoolWorkers();
+                      const desc = describeItem(item);
                       if (
                         !(await tryClaimProfile(ctx, item.id, {
                           linkId: activeLink.id,
                           kind: 'post_records',
                           title: activeLink.title,
                           status: prepStatus,
+                          carrier: carrierKind === 'bluestacks' ? 'bluestacks' : 'chrome',
+                          deviceLabel: desc.deviceLabel,
+                          accountName: desc.accountName,
+                          state: 'queued',
+                          steps: makeBumpSteps('pending', 'pending', 'pending'),
                         }))
                       )
                         continue;
+                      const now = ctx.nowFn();
                       const todo = pendingBumpPosts.filter((entry) => {
                         if (entry.record.bumpedProfileIds.includes(item.id)) return false;
-                        const effSettings =
-                          entry.postKind === 'page'
-                            ? liveCfg.pageBumperSettings
-                            : liveCfg.bumperSettings;
+                        const unavail = ctx.unavailablePostConfirmations.get(
+                          `${activeLink.id}:${entry.item.postCode}`,
+                        );
+                        if (unavail && unavail.cooledUntil > now) return false;
+                        const skipCooldown = ctx.workerPostSkipCooldown.get(
+                          `${item.id}:${entry.item.postCode}`,
+                        );
+                        if (skipCooldown && skipCooldown.until > now) return false;
+                        const effSettings = liveCfg.bumperSettings;
                         const inflight = reservedByPostCode.get(entry.item.postCode) ?? 0;
                         if (entry.record.localBumpedCount + inflight >= effSettings.maxLikesPerPost)
                           return false;
@@ -425,6 +489,16 @@ export async function runRecordsPoll(
                         releaseProfile(ctx, item.id, activeLink.id);
                         continue;
                       }
+                      updateActiveProfileTelemetry(ctx, item.id, activeLink.id, {
+                        progress: `0/${todo.length} 贴`,
+                        currentTarget: todo[0]?.item.postCode,
+                        steps: makeBumpSteps(
+                          'running',
+                          'pending',
+                          'pending',
+                          `执行顶贴 (0/${todo.length})`,
+                        ),
+                      });
                       const bumped = new Set<string>();
                       try {
                         await runWithCarrierPermit(
@@ -437,7 +511,26 @@ export async function runRecordsPoll(
                                 ? 'sheets-bluestacks-bumper'
                                 : 'sheets-chrome-bumper',
                           },
-                          (signal) => execute(item, todo, bumped, signal, liveCfg),
+                          async (signal) => {
+                            updateActiveProfileTelemetry(ctx, item.id, activeLink.id, {
+                              state: 'running',
+                              steps: makeBumpSteps(
+                                'done',
+                                'running',
+                                'pending',
+                                `执行顶贴 (0/${todo.length})`,
+                              ),
+                            });
+                            await execute(item, todo, bumped, signal, liveCfg);
+                            updateActiveProfileTelemetry(ctx, item.id, activeLink.id, {
+                              steps: makeBumpSteps(
+                                'done',
+                                'done',
+                                'done',
+                                `执行顶贴 (${bumped.size}/${todo.length})`,
+                              ),
+                            });
+                          },
                         );
                       } catch (err) {
                         if (!isWorkAbortError(err)) await onError(item, todo, err);
@@ -491,6 +584,47 @@ export async function runRecordsPoll(
           })();
           poolPromises.push(poolWork);
         };
+        const handleBumpWorkerError = async (
+          carrier: 'browser' | 'bluestacks',
+          workerId: string,
+          workerLabel: string,
+          todo: PendingBumpEntry[],
+          workerErr: unknown,
+          alreadyRecorded: boolean,
+        ) => {
+          const norm = normalizeAutomationError(workerErr);
+          if (
+            norm.category === 'risk_limit' ||
+            isCarrierExecutionCancelled(ctx, activeLink.id, workerId)
+          ) {
+            return;
+          }
+          const cleanMsg = formatReadableErrorReason(workerErr, 120) || norm.message;
+          if (!alreadyRecorded) {
+            const first = todo[0]?.item;
+            const isPage = todo.every((e) => e.postKind === 'page');
+            recordPostBumpFailure(ctx.deps.postBumpRecords, {
+              recordType: isPage ? 'page_bump' : 'group_bump',
+              carrier,
+              status: 'failed',
+              profileId: workerId,
+              groupId: isPage ? '' : (first?.groupId ?? ''),
+              groupName: isPage ? '' : (first?.groupName ?? ''),
+              pageId: first?.pageId ?? '',
+              pageName: first?.pageName ?? '',
+              errorReason: cleanMsg,
+            });
+          }
+          await log(
+            'warn',
+            carrier === 'bluestacks'
+              ? 'records_bump_bluestacks_error'
+              : 'records_bump_worker_error',
+            carrier === 'bluestacks'
+              ? `蓝蝶实例 ${workerLabel} 顶贴中止：${cleanMsg}`
+              : `顶贴浏览器 ${workerLabel} 中止：${cleanMsg}`,
+          );
+        };
         if (hasChromeWorkers) {
           const orderedChrome = await sortTargetsOnlineFirst(bumperProfiles, (p) => p.online);
           const wokeOfflineProfiles = new Set<string>();
@@ -498,6 +632,10 @@ export async function runRecordsPoll(
             orderedChrome,
             'browser',
             '准备顶贴…',
+            (profile) => ({
+              deviceLabel: profileDisplayName(profile),
+              accountName: (profile.account.name ?? '').trim() || undefined,
+            }),
             async (profile, todo, bumped, signal, liveCfg) => {
               if (ctx.deps.checkDailyRiskLimit) {
                 const limitRes = await Promise.resolve(
@@ -526,64 +664,62 @@ export async function runRecordsPoll(
                   signal,
                 );
               }
-              const groupComments = [...liveCfg.commentPool];
-              const pageComments = liveCfg.useSeparatePageComments
-                ? [...liveCfg.pageCommentPool]
-                : [...liveCfg.commentPool];
-              await ctx.deps.automation?.bumpDirectPosts({
-                profileId: profile.id,
-                posts: todo.map((t) => t.item),
-                settings: liveCfg.bumperSettings,
-                pageSettings: liveCfg.pageBumperSettings,
-                groupBumpMode: liveCfg.groupBumpMode,
-                groupFallbackToDirect: liveCfg.groupFallbackToDirect,
-                pageBumpMode: liveCfg.pageBumpMode,
-                pageFallbackToDirect: liveCfg.pageFallbackToDirect,
-                commentPool: groupComments,
-                pageCommentPool: pageComments,
-                useSeparatePageComments: liveCfg.useSeparatePageComments,
-                resolveLiveConfig: buildLiveDirectConfig,
-                cancelled: () =>
-                  isCarrierExecutionCancelled(ctx, activeLink.id, profile.id, signal),
-                onStatus: (text) =>
-                  reportCarrierJobStatus(
-                    ctx,
-                    activeLink.id,
-                    profile.id,
-                    `${profile.browserName || profile.alias} · ${text}`,
-                    text,
-                  ),
-                onCommentConsumed: consumeGroupComment,
-                onPageCommentConsumed: consumePageComment,
-                onPostBumped: async (res) => {
-                  bumped.add(res.postCode);
-                  await recordPostBumpOutcome(profile.id, res.postCode, res.postUrl);
-                },
-              });
-            },
-            async (profile, todo, workerErr) => {
-              const errReason = errMsg(workerErr);
-              if (!isCarrierExecutionCancelled(ctx, activeLink.id, profile.id)) {
-                const first = todo[0]?.item;
-                const isPage = todo.every((e) => e.postKind === 'page');
-                recordPostBumpFailure(ctx.deps.postBumpRecords, {
-                  recordType: isPage ? 'page_bump' : 'group_bump',
-                  carrier: 'browser',
-                  status: 'failed',
+              const comments = [...liveCfg.commentPool];
+              if (ctx.deps.automation) {
+                const chromeReq = {
                   profileId: profile.id,
-                  groupId: isPage ? '' : (first?.groupId ?? ''),
-                  groupName: isPage ? '' : (first?.groupName ?? ''),
-                  pageId: first?.pageId ?? '',
-                  pageName: first?.pageName ?? '',
-                  errorReason: errReason.slice(0, 120),
-                });
+                  posts: todo.map((t) => t.item),
+                  settings: liveCfg.bumperSettings,
+                  groupBumpMode: liveCfg.groupBumpMode,
+                  groupFallbackToDirect: liveCfg.groupFallbackToDirect,
+                  pageBumpMode: liveCfg.pageBumpMode,
+                  pageFallbackToDirect: liveCfg.pageFallbackToDirect,
+                  commentPool: comments,
+                  resolveLiveConfig: buildLiveDirectConfig,
+                  cancelled: () =>
+                    isCarrierExecutionCancelled(ctx, activeLink.id, profile.id, signal),
+                  onStatus: (text: string) =>
+                    reportCarrierJobStatus(
+                      ctx,
+                      activeLink.id,
+                      profile.id,
+                      `${profile.browserName || profile.alias} · ${text}`,
+                      text,
+                    ),
+                  onCommentConsumed: consumeComment,
+                  onPostSkipped: ({ postCode, reason }: { postCode: string; reason: string }) => {
+                    recordPostSkipCooldown(ctx, activeLink.id, profile.id, postCode, reason);
+                    updateActiveProfileTelemetry(ctx, profile.id, activeLink.id, {
+                      currentTarget: postCode,
+                    });
+                  },
+                  onPostBumped: async (res: { postCode: string; postUrl: string }) => {
+                    bumped.add(res.postCode);
+                    updateActiveProfileTelemetry(ctx, profile.id, activeLink.id, {
+                      progress: `${bumped.size}/${todo.length} 贴`,
+                      currentTarget: res.postCode,
+                      steps: makeBumpSteps(
+                        'done',
+                        'running',
+                        'pending',
+                        `执行顶贴 (${bumped.size}/${todo.length})`,
+                      ),
+                    });
+                    await recordPostBumpOutcome(profile.id, res.postCode, res.postUrl);
+                  },
+                };
+                await ctx.deps.automation.bumpDirectPosts(chromeReq);
               }
-              await log(
-                'warn',
-                'records_bump_worker_error',
-                `顶贴浏览器 ${profile.browserName || profile.alias} 中止：${errReason}`,
-              );
             },
+            async (profile, todo, workerErr) =>
+              handleBumpWorkerError(
+                'browser',
+                profile.id,
+                profile.browserName || profile.alias,
+                todo,
+                workerErr,
+                false,
+              ),
             async (profile) => {
               const shouldClose = wokeOfflineProfiles.has(profile.id);
               wokeOfflineProfiles.delete(profile.id);
@@ -595,10 +731,15 @@ export async function runRecordsPoll(
           const bluestacksSvc = ctx.deps.bluestacks;
           const orderedBs = await sortTargetsOnlineFirst(bumperBluestacks, (i) => i.online);
           const wokeOfflineBs = new Set<string>();
+          const bsNavSkipsByWorker = new Map<string, number>();
           enqueueCarrierPool(
             orderedBs,
             'bluestacks',
             '准备蓝蝶顶贴…',
+            (inst) => ({
+              deviceLabel: bluestacksDisplayTitle(inst),
+              accountName: inst.accountName.trim() || undefined,
+            }),
             async (inst, todo, bumped, signal, liveCfg) => {
               const liveBs = await bluestacksSvc.state(false).catch(() => null);
               const liveInst = liveBs?.instances.find((i) => i.id === inst.id);
@@ -617,51 +758,103 @@ export async function runRecordsPoll(
                   pageName: item.pageName,
                 };
               });
-              const groupComments = [...liveCfg.commentPool];
-              const pageComments = liveCfg.useSeparatePageComments
-                ? [...liveCfg.pageCommentPool]
-                : [...liveCfg.commentPool];
-              await runWithLinkedBluestacksAbort(ctx, inst.id, signal, (bsSignal) =>
-                bluestacksSvc.runDirectPostsForSheet({
-                  instanceId: inst.id,
-                  posts: postsInput,
-                  settings: liveCfg.bumperSettings,
-                  pageSettings: liveCfg.pageBumperSettings,
-                  groupBumpMode: liveCfg.groupBumpMode,
-                  groupFallbackToDirect: liveCfg.groupFallbackToDirect,
-                  pageBumpMode: liveCfg.pageBumpMode,
-                  pageFallbackToDirect: liveCfg.pageFallbackToDirect,
-                  commentPool: groupComments,
-                  pageCommentPool: pageComments,
-                  useSeparatePageComments: liveCfg.useSeparatePageComments,
-                  resolveLiveConfig: buildLiveDirectConfig,
-                  signal: bsSignal,
-                  onProgress: (text) =>
-                    reportCarrierJobStatus(
-                      ctx,
-                      activeLink.id,
-                      inst.id,
-                      `[蓝蝶] ${bluestacksDisplayTitle(inst)} · ${text}`,
-                      text,
-                    ),
-                  onPostDone: async (res) => {
-                    const meta = postCodeById.get(res.postId);
-                    if (!meta) return;
-                    bumped.add(meta.postCode);
-                    if (res.commentText) {
-                      if (res.usedPagePool) await consumePageComment(res.commentText);
-                      else await consumeGroupComment(res.commentText);
-                    }
-                    await recordPostBumpOutcome(inst.id, meta.postCode, meta.postUrl);
-                  },
-                }),
-              );
+              const comments = [...liveCfg.commentPool];
+              try {
+                await runWithLinkedBluestacksAbort(ctx, inst.id, signal, (bsSignal) => {
+                  const bsReq = {
+                    instanceId: inst.id,
+                    posts: postsInput,
+                    settings: liveCfg.bumperSettings,
+                    groupBumpMode: liveCfg.groupBumpMode,
+                    groupFallbackToDirect: liveCfg.groupFallbackToDirect,
+                    pageBumpMode: liveCfg.pageBumpMode,
+                    pageFallbackToDirect: liveCfg.pageFallbackToDirect,
+                    commentPool: comments,
+                    resolveLiveConfig: buildLiveDirectConfig,
+                    signal: bsSignal,
+                    onProgress: (text: string) =>
+                      reportCarrierJobStatus(
+                        ctx,
+                        activeLink.id,
+                        inst.id,
+                        `[蓝蝶] ${bluestacksDisplayTitle(inst)} · ${text}`,
+                        text,
+                      ),
+                    onPostSkipped: ({
+                      postCode,
+                      postId,
+                      reason,
+                    }: {
+                      postCode?: string;
+                      postId?: string;
+                      reason: string;
+                    }) => {
+                      const resolvedCode =
+                        postCode || (postId ? postCodeById.get(postId)?.postCode : '') || '';
+                      if (!resolvedCode) return;
+                      const outcome = recordPostSkipCooldown(
+                        ctx,
+                        activeLink.id,
+                        inst.id,
+                        resolvedCode,
+                        reason,
+                      );
+                      if (outcome.isNavBarFailure) {
+                        bsNavSkipsByWorker.set(inst.id, (bsNavSkipsByWorker.get(inst.id) ?? 0) + 1);
+                      }
+                    },
+                    onPostDone: async (res: { postId: string; commentText?: string | null }) => {
+                      const meta = postCodeById.get(res.postId);
+                      if (!meta) return;
+                      bumped.add(meta.postCode);
+                      updateActiveProfileTelemetry(ctx, inst.id, activeLink.id, {
+                        progress: `${bumped.size}/${todo.length} 贴`,
+                        currentTarget: meta.postCode,
+                        steps: makeBumpSteps(
+                          'done',
+                          'running',
+                          'pending',
+                          `执行顶贴 (${bumped.size}/${todo.length})`,
+                        ),
+                      });
+                      if (res.commentText) await consumeComment(res.commentText);
+                      await recordPostBumpOutcome(inst.id, meta.postCode, meta.postUrl);
+                    },
+                  };
+                  return bluestacksSvc.runDirectPostsForSheet(bsReq);
+                });
+              } finally {
+                if (
+                  (bsNavSkipsByWorker.get(inst.id) ?? 0) >= 3 &&
+                  !isCarrierExecutionCancelled(ctx, activeLink.id, inst.id, signal)
+                ) {
+                  const synced = await bluestacksSvc
+                    .syncOnlineInstanceIdentityForSheet?.(inst.id, signal)
+                    .catch(() => null);
+                  if (
+                    synced &&
+                    (synced.accountState === 'verification' ||
+                      synced.accountState === 'restricted' ||
+                      synced.accountState === 'logged-out')
+                  ) {
+                    ctx.bsAbnormalEvictions.set(inst.id, synced.updatedAt);
+                    await log(
+                      'warn',
+                      'records_bump_bluestacks_evicted',
+                      `蓝蝶实例 ${bluestacksDisplayTitle(synced)} 账号异常（${synced.accountState}），已立即移出自动顶贴轮询队列`,
+                    );
+                  }
+                }
+              }
             },
-            async (inst, _todo, workerErr) =>
-              log(
-                'warn',
-                'records_bump_bluestacks_error',
-                `蓝蝶实例 ${bluestacksDisplayTitle(inst)} 顶贴中止：${errMsg(workerErr)}`,
+            async (inst, todo, workerErr) =>
+              handleBumpWorkerError(
+                'bluestacks',
+                inst.id,
+                bluestacksDisplayTitle(inst),
+                todo,
+                workerErr,
+                true,
               ),
             async (inst) => {
               const shouldClose = wokeOfflineBs.has(inst.id);
@@ -674,6 +867,8 @@ export async function runRecordsPoll(
         try {
           await Promise.all(poolPromises);
         } finally {
+          queuedJobsById.clear();
+          setQueuedJobsForLink(ctx, activeLink.id, []);
           await writeback.flushNow();
           if (ctx.activeBumpFlushers.get(activeLink.id) === writeback.flushNow)
             ctx.activeBumpFlushers.delete(activeLink.id);

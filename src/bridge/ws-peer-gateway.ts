@@ -139,6 +139,51 @@ const errOpt = sMax(500).optional(),
     error: z.string().optional(),
   }),
   WinRevealedMsg = z.object({ ...reqErr, tabId: optPos, focused: z.boolean().optional() }),
+  BrowserTabsListedMsg = z.object({
+    ...reqErr,
+    tabs: z
+      .array(
+        z
+          .object({
+            tabId: z.number().int().nonnegative(),
+            windowId: z.number().int().nonnegative().default(0),
+            groupId: z.number().int().optional(),
+            groupTitle: sMax(80).optional(),
+            url: sMax(2000),
+            title: sMax(300),
+            active: z.boolean(),
+          })
+          .strict(),
+      )
+      .max(200)
+      .optional(),
+  }),
+  BrowserTabClosedMsg = z.object({
+    ...reqErr,
+    closed: z.boolean().optional(),
+    reason: sMax(120).optional(),
+  }),
+  TabWorkerEnsuredMsg = z.object({
+    requestId: Id,
+    error: sMax(2000).optional(),
+    tabId: optPos,
+    windowId: optNn,
+    url: sMax(4096).optional(),
+    title: sMax(512).optional(),
+    workerKey: sMax(128).optional(),
+    workerVersion: sMax(64).optional(),
+    reused: z.boolean().optional(),
+    created: z.boolean().optional(),
+  }),
+  TabWorkerResultMsg = z.object({
+    requestId: Id,
+    error: sMax(4000).optional(),
+    ok: z.boolean().optional(),
+    result: z.unknown().optional(),
+    code: sMax(80).optional(),
+    tabUrl: sMax(4096).optional(),
+    reinjected: z.boolean().optional(),
+  }),
   ExtraTabsMsg = z.object({
     ...reqErr,
     keptTabId: optPos,
@@ -199,6 +244,10 @@ const winRpc =
   };
 const winRpcHandlers: Record<string, (core: Core, p: Peer, v: unknown) => void> = {
   BROWSER_WINDOW_REVEALED: winRpc(WinRevealedMsg, (c, p, id, r) => c.windowRevealed(p, id, r)),
+  BROWSER_TABS_LISTED: winRpc(BrowserTabsListedMsg, (c, p, id, r) => c.browserTabsListed(p, id, r)),
+  BROWSER_TAB_CLOSED: winRpc(BrowserTabClosedMsg, (c, p, id, r) => c.browserTabClosed(p, id, r)),
+  TAB_WORKER_ENSURED: winRpc(TabWorkerEnsuredMsg, (c, p, id, r) => c.tabWorkerEnsured(p, id, r)),
+  TAB_WORKER_RESULT: winRpc(TabWorkerResultMsg, (c, p, id, r) => c.tabWorkerResult(p, id, r)),
   EXTRA_TABS_CLEANED: winRpc(ExtraTabsMsg, (c, p, id, r) => c.extraTabsCleaned(p, id, r)),
   BROWSER_WINDOW_INSPECTED: winRpc(WinInspectedMsg, (c, p, id, r) =>
     c.browserWindowInspected(p, id, r),

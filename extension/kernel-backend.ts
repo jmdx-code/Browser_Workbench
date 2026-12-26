@@ -6,7 +6,11 @@ import type {
   KernelJsonObject,
   KernelTarget,
 } from '../src/shared/kernel-protocol.js';
-import { OwnedTabProof, type TabProof } from '../src/shared/kernel-state.js';
+import {
+  OwnedTabProof,
+  kernelOperationPending,
+  type TabProof,
+} from '../src/shared/kernel-state.js';
 import type { PageProjectionRequest } from '../src/shared/page-read.js';
 import type { PresentationRecoveryDecision } from '../src/shared/presentation-recovery.js';
 import type { Binding } from '../src/shared/task-execution.js';
@@ -54,6 +58,7 @@ export interface KernelNativeBackend extends KernelBackend {
   armTaskPresentation?(proof: TabProof): Promise<void>;
   setWindowExposure?(proof: TabProof, exposed: boolean): Promise<void>;
   adopt?(proof: TabProof): Promise<void>;
+  cleanupAgentTabsOnStop?(): Promise<void>;
   revealOwnedPage?(proof: TabProof, focus?: boolean): Promise<{ tabId: number; focused: boolean }>;
   consolidateWorkspace?(
     preferActiveTab?: boolean,
@@ -74,6 +79,8 @@ export class ChromeKernelBackend implements KernelNativeBackend {
   private presenting?: Promise<void>;
   private readonly workspaceGroup = new WorkspacePageGroup();
   private readonly owned = new Map<number, TabProof>();
+  private readonly ephemeralTabs = new Set<number>();
+  private readonly adoptedTabs = new Set<number>();
   private readonly attached = new Map<number, string>();
   private readonly expectedDetaches = new Set<number>();
   private readonly expectedRemovals = new Set<number>();
@@ -288,8 +295,21 @@ export class ChromeKernelBackend implements KernelNativeBackend {
     url: string,
     ownershipId = crypto.randomUUID(),
     foreground = false,
+    keepTabOpen = false,
   ): Promise<{ tabId: number }> {
     if (!kernelAccessURL(url, this.access)) throw Error('KERNEL_URL_REJECTED');
+    if (this.access === 'agent-browser') {
+      const snap = await this.journal.snapshot();
+      if (snap.operations.every((op) => !kernelOperationPending(op))) {
+        for (const row of snap.tabs) {
+          if (row.proof === null && (row.state === 'UNKNOWN' || row.state === 'CREATING')) {
+            await this.journal
+              .tabState(row.ownershipId, 'LOST', 'AGENT_BROWSER_STALE_CREATE_CLEARED')
+              .catch(() => {});
+          }
+        }
+      }
+    }
     await this.journal.prepareTab(ownershipId, url);
     let createdTabId: number | undefined,
       createAttempted = false;
@@ -302,7 +322,10 @@ export class ChromeKernelBackend implements KernelNativeBackend {
         foreground = foreground && (await this.sameProfileForeground());
       assertTaskRead();
       let targetWindowId: number | undefined;
-      if (this.access === 'facebook-task' && chrome.storage?.local) {
+      if (
+        (this.access === 'facebook-task' || this.access === 'agent-browser') &&
+        chrome.storage?.local
+      ) {
         const main = await this.workspaceGroup.read(assertTaskRead).catch(() => null);
         if (main?.windowId !== undefined)
           targetWindowId =
@@ -329,11 +352,13 @@ export class ChromeKernelBackend implements KernelNativeBackend {
         }
         assertTaskRead();
       }
+      const allowBlank = this.access === 'agent-browser' && url === 'about:blank';
       let target = (await chrome.debugger.getTargets()).find((r) => r.tabId === tab.id);
       if (this.access !== 'fixture') {
         for (
           let attempt = 0;
-          attempt < 50 && (!target || target.url === 'about:blank' || target.url === '');
+          attempt < 50 &&
+          (!target || (!allowBlank && (target.url === 'about:blank' || target.url === '')));
           attempt++
         ) {
           await sleep(100);
@@ -359,6 +384,10 @@ export class ChromeKernelBackend implements KernelNativeBackend {
       this.owned.set(tab.id, proof);
       if (this.access === 'facebook-task')
         await this.workspaceGroup.registerCreated(proof, assertTaskRead);
+      else if (this.access === 'agent-browser') {
+        if (!keepTabOpen) this.ephemeralTabs.add(tab.id);
+        await this.workspaceGroup.joinGroup(tab.id, assertTaskRead).catch(() => {});
+      }
       if (this.access === 'facebook-readonly' && url === 'https://www.facebook.com/')
         this.identityReadTabs.add(tab.id);
       return { tabId: tab.id };
@@ -366,6 +395,8 @@ export class ChromeKernelBackend implements KernelNativeBackend {
       let cleanedUp = !createAttempted;
       if (createAttempted && createdTabId !== undefined) {
         this.owned.delete(createdTabId);
+        this.ephemeralTabs.delete(createdTabId);
+        this.adoptedTabs.delete(createdTabId);
         this.identityReadTabs.delete(createdTabId);
         this.expectedDetaches.add(createdTabId);
         this.expectedRemovals.add(createdTabId);
@@ -376,8 +407,13 @@ export class ChromeKernelBackend implements KernelNativeBackend {
           }
           await chrome.tabs.remove(createdTabId);
           cleanedUp = true;
-        } catch {
-          cleanedUp = false;
+        } catch (removeError) {
+          if (removeError instanceof Error && /No tab with id/i.test(removeError.message)) {
+            cleanedUp = true;
+          } else {
+            const tabs = await chrome.tabs.query({}).catch(() => null);
+            cleanedUp = Array.isArray(tabs) ? !tabs.some((t) => t.id === createdTabId) : false;
+          }
         } finally {
           this.expectedDetaches.delete(createdTabId);
           this.expectedRemovals.delete(createdTabId);
@@ -392,6 +428,126 @@ export class ChromeKernelBackend implements KernelNativeBackend {
         .tabState(ownershipId, cleanedUp ? 'CLOSED' : 'UNKNOWN', reason)
         .catch(() => {});
       throw error;
+    }
+  }
+  async adoptBrowserTab(input: {
+    tabId?: number | undefined;
+    urlMatch?: string | undefined;
+    ownershipId?: string | undefined;
+    foreground?: boolean | undefined;
+  }): Promise<{ tabId: number; url: string }> {
+    if (this.access !== 'agent-browser') throw Error('KERNEL_ADOPTION_UNAVAILABLE');
+    const assertTaskRead = () => {
+      if (!this.allowRead()) throw Error('KERNEL_READ_FENCED');
+    };
+    assertTaskRead();
+    const snap = await this.journal.snapshot();
+    assertTaskRead();
+    const main = chrome.storage?.local
+      ? await this.workspaceGroup.read(assertTaskRead).catch(() => null)
+      : null;
+    assertTaskRead();
+    const [chromeTabs, targets] = await Promise.all([
+      chrome.tabs.query({}),
+      chrome.debugger.getTargets(),
+    ]);
+    assertTaskRead();
+    const needle = input.urlMatch?.trim().toLowerCase() ?? '';
+    const candidateScore = (tab: chrome.tabs.Tab): number => {
+      let score = 0;
+      if (main?.windowId !== undefined && tab.windowId === main.windowId) score += 4;
+      if (tab.active) score += 2;
+      if (needle && (tab.url ?? '').toLowerCase().startsWith(needle)) score += 1;
+      return score;
+    };
+    const matchingTab =
+      input.tabId !== undefined
+        ? chromeTabs.find((t) => t.id === input.tabId)
+        : chromeTabs
+            .filter((t) => {
+              if (t.id === undefined) return false;
+              if (main?.proof.tabId === t.id || this.owned.has(t.id)) return false;
+              const u = String(t.url ?? '').toLowerCase();
+              return needle ? u.includes(needle) : false;
+            })
+            .sort((a, b) => candidateScore(b) - candidateScore(a))[0];
+    if (!matchingTab || matchingTab.id === undefined) throw Error('KERNEL_TAB_NOT_FOUND');
+    const tabId = matchingTab.id;
+    if (main?.proof.tabId === tabId || this.owned.has(tabId)) {
+      throw Error('KERNEL_TAB_ADOPTION_REJECTED');
+    }
+    const target = targets.find((r) => r.tabId === tabId && r.type === 'page');
+    if (!target) throw Error('KERNEL_TARGET_IDENTITY_MISSING');
+    const resolvedUrl = target.url || matchingTab.url || '';
+    const urlToCheck = resolvedUrl === '' ? 'about:blank' : resolvedUrl;
+    if (!kernelAccessURL(urlToCheck, 'agent-browser')) throw Error('KERNEL_SCOPE_CHANGED');
+    if (snap.tabs.some((r) => r.state === 'READY' && r.proof?.tabId === tabId)) {
+      throw Error('KERNEL_TAB_ALREADY_OWNED');
+    }
+    const proof = OwnedTabProof.parse({
+      ownershipId: input.ownershipId ?? crypto.randomUUID(),
+      profileId: snap.profileId,
+      browserSessionEpoch: snap.browserSessionEpoch,
+      tabId,
+      targetId: target.id,
+    });
+    await this.journal.adoptExistingTab(proof, urlToCheck);
+    assertTaskRead();
+    this.owned.set(tabId, proof);
+    this.adoptedTabs.add(tabId);
+    if (chrome.storage?.local) {
+      await this.workspaceGroup.joinGroup(tabId, assertTaskRead).catch(() => {});
+    }
+    if (input.foreground) {
+      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+      await chrome.windows.update(matchingTab.windowId, { focused: true }).catch(() => {});
+    }
+    return { tabId, url: urlToCheck };
+  }
+  async releaseTab(tabId: number): Promise<void> {
+    if (this.access !== 'agent-browser') throw Error('KERNEL_TAB_RELEASE_UNAVAILABLE');
+    if (this.currentOperation()) throw Error('KERNEL_CLOSE_DURING_OPERATION');
+    if (!this.allowRead()) throw Error('KERNEL_READONLY_LEASE_REJECTED');
+    const proof = this.owned.get(tabId);
+    if (!proof) throw Error('KERNEL_TAB_NOT_OWNED');
+    this.ephemeralTabs.delete(tabId);
+    this.adoptedTabs.delete(tabId);
+    if (this.attached.has(tabId)) {
+      await detachDebuggerTarget(this.cdpCtx(), tabId, 2_500).catch(() => {});
+    }
+    this.forgetTab(tabId, true);
+    await this.journal.tabState(proof.ownershipId, 'LOST', 'AGENT_BROWSER_DETACHED');
+  }
+  async cleanupAgentTabsOnStop(): Promise<void> {
+    if (this.access !== 'agent-browser') return;
+    const entries = [...this.owned.entries()];
+    for (const [tabId, proof] of entries) {
+      const isEphemeral = this.ephemeralTabs.has(tabId) && !this.adoptedTabs.has(tabId);
+      this.ephemeralTabs.delete(tabId);
+      this.adoptedTabs.delete(tabId);
+      this.owned.delete(tabId);
+      if (isEphemeral) {
+        this.expectedDetaches.add(tabId);
+        this.expectedRemovals.add(tabId);
+        try {
+          if (this.attached.has(tabId)) {
+            await chrome.debugger.detach({ tabId }).catch(() => {});
+            this.attached.delete(tabId);
+          }
+          await chrome.tabs.remove(tabId).catch(() => {});
+          await this.journal
+            .tabState(proof.ownershipId, 'CLOSED', 'EPHEMERAL_STOP_CLEANUP')
+            .catch(() => {});
+        } finally {
+          this.expectedDetaches.delete(tabId);
+          this.expectedRemovals.delete(tabId);
+        }
+      } else {
+        this.forgetTab(tabId, true);
+        await this.journal
+          .tabState(proof.ownershipId, 'LOST', 'AGENT_BROWSER_DETACHED')
+          .catch(() => {});
+      }
     }
   }
   async remove(tabId: number): Promise<void> {
@@ -473,6 +629,8 @@ export class ChromeKernelBackend implements KernelNativeBackend {
     if (full) {
       this.identityReadTabs.delete(tabId);
       this.owned.delete(tabId);
+      this.ephemeralTabs.delete(tabId);
+      this.adoptedTabs.delete(tabId);
       this.expectedDetaches.delete(tabId);
     }
   }
@@ -486,6 +644,8 @@ export class ChromeKernelBackend implements KernelNativeBackend {
   expectedRemoval = (tabId: number) => this.expectedRemovals.has(tabId);
   tabRemoved(tabId: number): void {
     this.identityReadTabs.delete(tabId);
+    this.ephemeralTabs.delete(tabId);
+    this.adoptedTabs.delete(tabId);
     const proof = this.owned.get(tabId);
     this.owned.delete(tabId);
     this.attached.delete(tabId);

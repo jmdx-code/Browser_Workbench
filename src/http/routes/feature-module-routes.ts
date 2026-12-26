@@ -249,6 +249,7 @@ export async function handleFeatureModuleRoutes(ctx: FeatureModuleRouteContext):
         '/image-host': 'saveImageHostConfig',
         '/links/create': 'createLink',
         '/links/update': 'updateLink',
+        '/links/manual-dispatch': 'startManualDispatchSchedule',
       }),
       ...mapById({
         '/links/delete': 'deleteLink',
@@ -446,6 +447,8 @@ export async function handleFeatureModuleRoutes(ctx: FeatureModuleRouteContext):
         start: () => groupBumper.start(input),
         'start-page': () => groupBumper.startPageBumper(input),
         'pending-operations/resolve': () => groupBumper.resolvePendingOperation(input),
+        'pending-operations/recheck': () => groupBumper.recheckPendingOperations(input ?? {}),
+        'pending-operations/resolve-batch': () => groupBumper.resolvePendingOperationsBatch(input),
         stop: () => {
           const { profileIds } = OptionalProfileIds.parse(input ?? {});
           return groupBumper.stop(profileIds, profileIds ? undefined : 'group-bumper');

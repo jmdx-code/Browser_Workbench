@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { mkdirSync } from 'node:fs';
-import { mkdir, realpath, readFile, writeFile, rename, rm } from 'node:fs/promises';
+import { mkdir, realpath, readFile, readdir, writeFile, rename, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 export function productExtensionDirectory() {
   const applicationData = process.env.APPDATA ?? path.join(homedir(), '.config');
@@ -25,6 +25,13 @@ export async function syncProductExtensionDirectory(
     );
     if (bytes) files.push({ name, bytes });
   }
+  const workersDir = path.join(sourceDir, 'workers');
+  const workerNames = await readdir(workersDir).catch(() => [] as string[]);
+  for (const name of workerNames) {
+    if (!name.endsWith('.js')) continue;
+    const bytes = await readFile(path.join(workersDir, name)).catch(() => null);
+    if (bytes) files.push({ name: path.join('workers', name), bytes });
+  }
   const manifest = JSON.parse(files[3]?.bytes.toString('utf8') ?? '{}') as { version?: string };
   if (!manifest.version || !/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(manifest.version))
     throw Error('EXTENSION_MANIFEST_INVALID');
@@ -33,6 +40,7 @@ export async function syncProductExtensionDirectory(
   try {
     for (const file of files) {
       const target = path.join(targetDir, file.name);
+      await mkdir(path.dirname(target), { recursive: true });
       const before = await readFile(target).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== 'ENOENT') throw error;
         return null;

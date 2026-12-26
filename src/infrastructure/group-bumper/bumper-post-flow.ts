@@ -66,6 +66,14 @@ export function attachBumperDailyRiskChecker(
 ): void {
   if (fn) sessionRiskCheckers.set(stats, fn);
 }
+export async function checkBumperSessionRiskQuota(
+  stats: BumperRunStats,
+  profileId: string,
+): Promise<{ allowed: boolean; reason?: string | null | undefined }> {
+  const fn = sessionRiskCheckers.get(stats);
+  if (!fn) return { allowed: true };
+  return Promise.resolve(fn(profileId, 'bump')).catch(() => ({ allowed: true }));
+}
 export function isBumperStoryShareLimitReached(stats: BumperRunStats): boolean {
   return storyShareLimitReachedStats.has(stats);
 }
@@ -603,8 +611,7 @@ export async function executeBumperPostActions(
     accountId = session.accountId;
   session.guard();
   let chosen: Awaited<ReturnType<SqliteGroupBumperRepository['pickComment']>> = null,
-    postClaimed = false,
-    quotaReserved = false;
+    postClaimed = false;
   const issueCountBeforePost = session.getIssueCount();
   try {
     if (!inFlightCoordinator.tryAcquirePost(accountId, post.postId)) {
@@ -621,13 +628,15 @@ export async function executeBumperPostActions(
           (resumed.wantLike && resumed.likeProgress === 'VERIFIED') ||
           (resumed.chosen !== null && resumed.commentProgress === 'VERIFIED') ||
           (resumed.wantShareToStory && resumed.storyShareProgress === 'VERIFIED')),
-      reportQuota = () => {
+      reportQuota = (reason?: string | null) => {
         stats.quotaReached = true;
-        callbacks.status(`今日已达上限 (${q.today}/${settings.dailyMaxLikesPerAccount})`, q.today);
+        callbacks.status(reason ?? '今日已达浏览器安全日限额，自动跳过保护', q.today);
         return 'quota_reached' as const;
       };
-    if (!resumingAlreadyCredited && q.today >= settings.dailyMaxLikesPerAccount)
-      return reportQuota();
+    if (!resumingAlreadyCredited) {
+      const riskCap = await checkBumperSessionRiskQuota(stats, profileId);
+      if (!riskCap.allowed) return reportQuota(riskCap.reason);
+    }
     if (!resumingAlreadyCredited && !q.allowed) {
       stats.skippedByQuotaPosts++;
       return 'continue';
@@ -677,17 +686,6 @@ export async function executeBumperPostActions(
       if (isResumingCurrentPost) resumableRef.current = null;
       return 'continue';
     }
-    if (
-      !resumingAlreadyCredited &&
-      !inFlightCoordinator.tryReserveDailyQuota(
-        accountId,
-        sourceMode,
-        q.today,
-        settings.dailyMaxLikesPerAccount,
-      )
-    )
-      return reportQuota();
-    quotaReserved = !resumingAlreadyCredited;
     const postBase = {
       groupId: group.id,
       groupName: group.name,
@@ -741,15 +739,10 @@ export async function executeBumperPostActions(
         session.resetNoProgressRecoveries();
         if (!credited) {
           credited = activePostState.credited = true;
-          if (quotaReserved) {
-            quotaReserved = false;
-            inFlightCoordinator.releaseDailyQuota(accountId, sourceMode);
-          }
           stats.sessionBumped++;
           const latestToday = (
             await repo.eligibility(accountId, profileId, post.postId, Date.now(), sourceMode)
           ).today;
-          if (latestToday >= settings.dailyMaxLikesPerAccount) stats.quotaReached = true;
           callbacks.added(latestToday);
         }
         return saved;
@@ -835,7 +828,6 @@ export async function executeBumperPostActions(
         await groupHelpers.dismissWelcomeDialogIfNeeded();
       }
     } finally {
-      if (quotaReserved) inFlightCoordinator.releaseDailyQuota(accountId, sourceMode);
       if (postClaimed) inFlightCoordinator.releasePost(accountId, post.postId);
       if (chosen) commentClaims.delete(chosen.id);
     }

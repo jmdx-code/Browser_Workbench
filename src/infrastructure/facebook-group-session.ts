@@ -9,11 +9,7 @@ import type { Core, KernelProfileIdleInspection, Peer } from '../bridge/core.js'
 import type { Awaitable } from '../domain/persistence.js';
 import { classifyFacebookAbnormalUrl } from '../shared/facebook-browse-route.js';
 import { extractFacebookGroupId } from '../shared/facebook-target-id.js';
-import {
-  isCompleteNumericId,
-  isPlaceholderTargetName,
-  type BumperScope,
-} from '../shared/group-bumper.js';
+import { isCompleteNumericId, isPlaceholderTargetName } from '../shared/group-bumper.js';
 import { kernelOperationPending } from '../shared/kernel-state.js';
 import { sameNotice } from '../shared/settlement.js';
 import { sameBinding, type Binding, type StopReceipt } from '../shared/task-execution.js';
@@ -480,12 +476,8 @@ export class FacebookGroupSessionHelper {
 }
 export class InFlightBumperCoordinator {
   private readonly activeAccountPosts = new Set<string>();
-  private readonly inFlightQuotaByAccountScope = new Map<string, number>();
   private postKey(actingAccountId: string, postId: string): string {
     return `${actingAccountId.trim()}::${postId.trim()}`;
-  }
-  private quotaKey(actingAccountId: string, sourceMode: BumperScope = 'group'): string {
-    return `${actingAccountId.trim()}::${sourceMode}`;
   }
   tryAcquirePost(actingAccountId: string, postId: string): boolean {
     const key = this.postKey(actingAccountId, postId);
@@ -495,23 +487,5 @@ export class InFlightBumperCoordinator {
   }
   releasePost(actingAccountId: string, postId: string): void {
     this.activeAccountPosts.delete(this.postKey(actingAccountId, postId));
-  }
-  tryReserveDailyQuota(
-    actingAccountId: string,
-    sourceMode: BumperScope,
-    dbTodayCount: number,
-    dailyMaxLikesPerAccount: number,
-  ): boolean {
-    const key = this.quotaKey(actingAccountId, sourceMode);
-    const currentInFlight = this.inFlightQuotaByAccountScope.get(key) ?? 0;
-    if (dbTodayCount + currentInFlight >= dailyMaxLikesPerAccount) return false;
-    this.inFlightQuotaByAccountScope.set(key, currentInFlight + 1);
-    return true;
-  }
-  releaseDailyQuota(actingAccountId: string, sourceMode: BumperScope = 'group'): void {
-    const key = this.quotaKey(actingAccountId, sourceMode);
-    const current = this.inFlightQuotaByAccountScope.get(key) ?? 0;
-    if (current <= 1) this.inFlightQuotaByAccountScope.delete(key);
-    else this.inFlightQuotaByAccountScope.set(key, current - 1);
   }
 }

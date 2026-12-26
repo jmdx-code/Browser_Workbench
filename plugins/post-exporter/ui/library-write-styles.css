@@ -1,0 +1,119 @@
+/* Stage 2A Sandbox, 5-Stage Stepper & Exception Detail — Crisp Daylight Light Mode */
+
+.pl-pill-sandbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--tint-ok-bg);
+  border: 1px solid var(--accent-border);
+  color: var(--tint-ok-ink);
+  white-space: nowrap;
+}
+
+.pl-stage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.pl-stage-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.pl-stage-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+  font-size: 11px;
+  border: 1px solid var(--pl-line-strong);
+  color: var(--pl-muted);
+  background: var(--pl-panel);
+}
+
+.pl-stage-dot.is-done {
+  border-color: var(--accent-border);
+  background: var(--tint-ok-bg);
+  color: var(--tint-ok-ink);
+}
+
+.pl-stage-dot.is-running {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.pl-stage-dot.is-warn {
+  border-color: rgba(217, 119, 6, 0.4);
+  background: var(--tint-warn-bg);
+  color: var(--tint-warn-ink);
+}
+
+.pl-stage-dot.is-error {
+  border-color: rgba(220, 38, 38, 0.4);
+  background: var(--tint-err-bg);
+  color: var(--tint-err-ink);
+}
+
+.pl-kv-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-tint);
+  border: 1px solid var(--pl-line);
+  font-size: 12.5px;
+}
+
+.pl-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pl-kv-label {
+  color: var(--pl-muted);
+}
+
+.pl-kv-val {
+  color: var(--pl-text);
+  font-weight: 500;
+  text-align: right;
+  word-break: break-all;
+}
+
+.pl-amber-alert {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--tint-warn-bg);
+  border: 1px solid rgba(217, 119, 6, 0.3);
+  color: var(--tint-warn-ink);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pl-stage-hero {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-tint);
+  border: 1px solid var(--pl-line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}

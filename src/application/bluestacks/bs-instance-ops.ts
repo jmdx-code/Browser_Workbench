@@ -24,6 +24,7 @@ import {
   getDiscoverySnapshot,
   hasActiveExecution,
   hasExtraExecution,
+  hasProtectedAbnormalStatus,
   isExternallyBusy,
   isInstanceBusyInOtherWorker,
   isProfileRunning,
@@ -169,7 +170,10 @@ export async function closeInstancesOp(
     toClose.map((id) =>
       withTrackedDeviceOp(ctx, ctx.closingIds, id, async () => {
         await ctx.devices.closeInstance(id);
-        await saveLastStatusSafe(ctx, id, '已关闭');
+        const existing = await Promise.resolve(ctx.repo.getInstance(id)).catch(() => null);
+        if (!hasProtectedAbnormalStatus(existing)) {
+          await saveLastStatusSafe(ctx, id, '已关闭');
+        }
         deleteAllBsStats(ctx, id);
       }),
     ),
@@ -194,6 +198,13 @@ export async function inspectInstancesOp(
     async (id, saveText, signal) => {
       await ensureInstanceOnlineForManualAction(ctx, id, signal, saveText);
       const updated = await ctx.devices.inspectAccount(id, signal);
+      if (
+        (updated.accountState === 'verification' || updated.accountState === 'restricted') &&
+        updated.lastStatus &&
+        /异常|受限|验证|Checkpoint|停用|封禁|熔断/i.test(updated.lastStatus)
+      ) {
+        return;
+      }
       const label =
         updated.accountState === 'verification'
           ? '账号需验证 (Checkpoint)'
@@ -488,7 +499,7 @@ export async function buildServiceState(ctx: BluestacksServiceContext, forceDisc
     folders,
     config,
     bumperSettings: saved.bumperSettings,
-    pageBumperSettings: saved.pageBumperSettings ?? saved.bumperSettings,
+    pageBumperSettings: saved.bumperSettings,
     running: hasActiveExecution(ctx, 'group'),
     pageBumperRunning: hasActiveExecution(ctx, 'page'),
     activeRunning: hasExtraExecution(ctx, 'active'),

@@ -12,10 +12,15 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { IconBack, IconChevron, IconChevronDown } from './icons.js';
-import type { FeatureModuleId, FeatureNavItem } from './modules/module-contracts.js';
+import type {
+  FeatureModuleId,
+  FeatureNavIconId,
+  FeatureNavItem,
+} from './modules/module-contracts.js';
+import { ToolboxEmblemIcon } from './modules/toolbox/toolbox-icons.js';
 const RAIL_COLLAPSED_KEY = 'workbench.nav-rail-collapsed.v1';
 const RAIL_CLOSED_KEY = 'workbench.nav-rail-closed-groups.v1';
-const ICON_MAP: Record<FeatureNavItem['icon'], LucideIcon> = {
+const ICON_MAP: Record<FeatureNavIconId, LucideIcon> = {
   'auto-scheduler': CalendarClock,
   records: ClipboardList,
   'window-layout': LayoutGrid,
@@ -61,11 +66,15 @@ export function FeatureNavRail({
   carrier = 'browser',
   items,
   onSelectModule,
+  onOpenToolbox,
+  toolboxRunningCount = 0,
 }: {
   activeModule: FeatureModuleId;
   carrier?: 'browser' | 'bluestacks' | undefined;
   items: readonly FeatureNavItem[];
   onSelectModule: (moduleId: FeatureModuleId) => void;
+  onOpenToolbox?: (() => void) | undefined;
+  toolboxRunningCount?: number | undefined;
 }) {
   const [collapsed, setCollapsed] = useState(() => {
     try {
@@ -246,6 +255,31 @@ export function FeatureNavRail({
           );
         })}
       </div>
+      {onOpenToolbox && (
+        <div
+          className={`flex shrink-0 items-center border-t border-white/[0.08] p-2 ${
+            collapsed ? 'justify-center' : 'justify-start'
+          }`}
+        >
+          <button
+            type="button"
+            data-testid="toolbox-launcher-btn"
+            aria-label="打开插件工具箱"
+            title={
+              toolboxRunningCount > 0
+                ? `插件工具箱（${toolboxRunningCount} 个工具运行中）`
+                : '打开独立插件工具箱'
+            }
+            onClick={onOpenToolbox}
+            className="relative inline-grid h-8 w-8 shrink-0 place-content-center rounded-[8px] border border-[#C2591A]/40 bg-[#C2591A]/15 text-[#F6B287] transition-all hover:border-[#C2591A]/70 hover:bg-[#C2591A]/25 hover:text-white active:translate-y-px"
+          >
+            <ToolboxEmblemIcon size={16} />
+            {toolboxRunningCount > 0 && (
+              <span className="absolute -top-1 -right-1 h-2.5 w-2.5 rounded-full border-2 border-[#1f242c] bg-[#C2591A]" />
+            )}
+          </button>
+        </div>
+      )}
     </nav>
   );
 }

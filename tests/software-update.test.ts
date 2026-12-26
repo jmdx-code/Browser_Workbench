@@ -372,6 +372,7 @@ test('old idle extensions reload once per target, busy accounts are skipped, man
       'browser-window-reveal-v1',
       'browser-window-close-v1',
       'kernel-passive-page-reveal-v1',
+      'browser-tabs-list-v1',
     ];
     await manager.automatic(peer);
     assert.equal(manager.autoReloadAttempted.has(id), false);
