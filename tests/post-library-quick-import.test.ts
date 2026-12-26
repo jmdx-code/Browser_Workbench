@@ -77,9 +77,9 @@ interface FixtureSpec {
 
 const FIXTURE_PATH = path.resolve(
   process.cwd(),
-  '..',
-  '贴文库设计方案',
-  '导新一期-离线验收样例.json',
+  'tests',
+  'fixtures',
+  'post-library-quick-import-sample.json',
 );
 const FIXTURE = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8')) as FixtureSpec;
 

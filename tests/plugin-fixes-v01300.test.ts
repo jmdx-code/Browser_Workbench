@@ -147,8 +147,11 @@ describe('v0.1.300 plugin & reference architecture fixes', () => {
       for (const pySrc of [bundle.code, fullSource]) {
         const out = execFileSync(
           pythonCmd,
-          ['-c', 'import sys, ast; ast.parse(sys.stdin.read()); print("PY_AST_OK")'],
-          { input: pySrc, encoding: 'utf-8' },
+          [
+            '-c',
+            'import sys, ast; ast.parse(sys.stdin.buffer.read().decode("utf-8")); print("PY_AST_OK")',
+          ],
+          { input: pySrc, encoding: 'utf-8', env: { ...process.env, PYTHONUTF8: '1' } },
         );
         expect(out.trim()).toBe('PY_AST_OK');
       }

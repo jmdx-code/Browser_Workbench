@@ -1,0 +1,125 @@
+{
+  "fixtureVersion": 1,
+  "purpose": "离线测试数据，键名并非真实工作表、账号或传输协议。每案重置。",
+  "clock": "2026-12-15T10:00:00+08:00",
+  "timeZone": "Asia/Taipei",
+  "account": "test@example.invalid",
+  "directory": "mock_directory",
+  "master": {
+    "file": "mock_master",
+    "gid": 0
+  },
+  "group": {
+    "name": "每天看",
+    "members": ["A", "B", "C", "D"]
+  },
+  "pages": [
+    {
+      "key": "A",
+      "platform": "YouTube",
+      "name": "山野日记",
+      "subFile": "mock_children_A",
+      "gid": 0,
+      "lastSuccessfulCheck": "2026-12-14T09:00:00+08:00",
+      "existing": ["#Aold"],
+      "candidates": ["#Aold", "#001Ab", "#001ab", "#SHARED"],
+      "expected": ["#001Ab", "#001ab", "#SHARED"]
+    },
+    {
+      "key": "B",
+      "platform": "Facebook",
+      "name": "湖边来信",
+      "subFile": "mock_children_B",
+      "gid": 7,
+      "lastSuccessfulCheck": "2026-12-14T09:00:00+08:00",
+      "existing": ["#Bold", "#SHARED"],
+      "candidates": ["#Bold", "#B02", "#B03"],
+      "expected": ["#B02", "#B03"]
+    },
+    {
+      "key": "C",
+      "platform": "Instagram",
+      "name": "夜行电台",
+      "subFile": "mock_children_C",
+      "gid": 12,
+      "lastSuccessfulCheck": "2026-12-15T08:41:00+08:00",
+      "existing": ["#C01"],
+      "candidates": ["#C01", "#C02"],
+      "expected": []
+    },
+    {
+      "key": "D",
+      "platform": "TikTok",
+      "name": "林间手记",
+      "subFile": "mock_children_D",
+      "gid": 0,
+      "lastSuccessfulCheck": "2026-12-14T09:00:00+08:00",
+      "existing": ["#D01"],
+      "candidates": ["#D01"],
+      "expected": []
+    },
+    {
+      "key": "E",
+      "platform": "YouTube",
+      "name": "同号对照页",
+      "subFile": "mock_children_E",
+      "gid": 0,
+      "lastSuccessfulCheck": "2026-12-14T09:00:00+08:00",
+      "existing": ["#SHARED", "#001Ab"],
+      "candidates": [],
+      "expected": []
+    }
+  ],
+  "expect": {
+    "selected": ["A", "B", "D"],
+    "candidateFetches": {
+      "A": 1,
+      "B": 1,
+      "C": 0,
+      "D": 1,
+      "E": 0
+    },
+    "resultPairs": [
+      ["A", "#001Ab"],
+      ["A", "#001ab"],
+      ["A", "#SHARED"],
+      ["B", "#B02"],
+      ["B", "#B03"]
+    ],
+    "unchangedContent": [
+      "A/#Aold",
+      "B/#Bold",
+      "B/#SHARED",
+      "C/#C01",
+      "D/#D01",
+      "E/#SHARED",
+      "E/#001Ab"
+    ],
+    "subsheetAppends": 5,
+    "subsheetCellOverwrites": 0,
+    "automaticEnrichCalls": 0,
+    "secondManualRunNewPosts": 0
+  },
+  "mutations": [
+    {
+      "case": "D04",
+      "change": "B 复用 A 的 subFile 与 gid，必须阻断二者，其他可选项仍需确认"
+    },
+    {
+      "case": "D06",
+      "change": "B 改绑后再绑回原表，bindingGeneration 递增，旧计划失效"
+    },
+    {
+      "case": "D08",
+      "change": "模拟 A 完成后预览超过 30 分钟，禁止旧计划启动 B 或 D"
+    },
+    {
+      "case": "D10",
+      "change": "B 追加后丢回执，重开库，先核对不重发"
+    },
+    {
+      "case": "D12",
+      "change": "C 候选依旧存在，通过今天未查发起不得把它带入组结果"
+    }
+  ]
+}
